@@ -22,6 +22,10 @@ const DELEGATE_ANCHOR =
 const ON_RESUME_ANCHOR = '    override fun onResume() {';
 const ON_CREATE_ANCHOR = '    override fun onCreate(savedInstanceState: Bundle?) {';
 const ON_CREATE_SUPER_ANCHOR = '        super.onCreate(savedInstanceState)';
+const ON_PAUSE_ANCHOR = '    override fun onPause() {\n        expectingForeignPause = false';
+const WINDOW_MANAGER_IMPORT = 'import android.view.WindowManager';
+const CLEAR_KEEP_SCREEN_ON =
+  '        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)';
 const DESTROY_CLEANUP_ANCHOR = [
   '        lifecycleCallbacks?.let { application.unregisterActivityLifecycleCallbacks(it) }',
   '        lifecycleCallbacks = null',
@@ -150,16 +154,13 @@ function patchQuestAndroidManifest(manifest) {
  * - VRActivity tracks active instances, handles singleTask onNewIntent, avoids restoring stale Fragments,
  *   reports native lifecycle state to JS, and removes stray app tasks on terminal finish/System Quit.
  */
-function patchVRActivitySource(source) {
-  const lineEnding = source.includes('\r\n') ? '\r\n' : '\n';
-  const normalized = source.replace(/\r\n/g, '\n');
-
-  if (normalized.includes(PATCH_MARKER) && normalized.includes(EXIT_TASK_PATCH_MARKER)) {
+function patchVRActivityLifecycle(source) {
+  if (source.includes(PATCH_MARKER) && source.includes(EXIT_TASK_PATCH_MARKER)) {
     return source;
   }
 
   let patched = replaceOnce(
-    normalized,
+    source,
     IMPORT_ANCHOR,
     [
       IMPORT_ANCHOR,
@@ -247,8 +248,7 @@ function patchVRActivitySource(source) {
       '        setIntent(intent)',
       '    }',
       '',
-      '    override fun onPause() {',
-      '        expectingForeignPause = false',
+      ON_PAUSE_ANCHOR,
       '        emitVRActivityState(if (isFinishing || isDestroyed) "finishing" else "paused")',
       '        super.onPause()',
       '    }',
@@ -318,6 +318,29 @@ function patchVRActivitySource(source) {
     'onDestroy cleanup'
   );
 
+  return patched;
+}
+
+function patchVRActivitySource(source) {
+  const lineEnding = source.includes('\r\n') ? '\r\n' : '\n';
+  let patched = patchVRActivityLifecycle(source.replace(/\r\n/g, '\n'));
+  if (!patched.includes(WINDOW_MANAGER_IMPORT)) {
+    patched = replaceOnce(
+      patched,
+      `${IMPORT_ANCHOR}\n`,
+      `${IMPORT_ANCHOR}\n${WINDOW_MANAGER_IMPORT}\n`,
+      'Activity import'
+    );
+  }
+  for (const [anchor, label] of [
+    ['        super.onCreate(null)', 'onCreate super call'],
+    [ON_PAUSE_ANCHOR, 'onPause override'],
+  ]) {
+    const replacement = anchor + '\n' + CLEAR_KEEP_SCREEN_ON;
+    if (!patched.includes(replacement)) {
+      patched = replaceOnce(patched, anchor, replacement, label);
+    }
+  }
   return lineEnding === '\r\n' ? patched.replace(/\n/g, '\r\n') : patched;
 }
 

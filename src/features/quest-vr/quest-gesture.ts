@@ -38,6 +38,12 @@ export interface QuestGestureThresholds {
   startSpeedMps: number;
   settleSpeedMps: number;
   peakReversalM?: number;
+  /** Live punch settle. Absent on the provisional corpus, which keeps the legacy gate. */
+  punchFastForwardMps?: number;
+  punchFastCaptures?: number;
+  punchReleaseSpeedMps?: number;
+  punchReleaseReversalM?: number;
+  punchTravelHoldNs?: number;
   discontinuityM: number;
   maxCaptureGapNs: number;
   maxSampleAgeNs: number;
@@ -82,15 +88,20 @@ export const PROVISIONAL_QUEST_GESTURE_THRESHOLDS: QuestGestureThresholds = {
 /** Responsive Quest headset combat thresholds used by live play sessions. */
 export const QUEST_COMBAT_GESTURE_THRESHOLDS: QuestGestureThresholds = {
   ...PROVISIONAL_QUEST_GESTURE_THRESHOLDS,
-  punchForwardM: 0.16,
+  punchForwardM: 0.14,
   punchMaxUpRatio: 0.6,
   punchMaxLateralM: 0.28,
   uppercutUpM: 0.12,
   uppercutMinUpRatio: 1.0,
   uppercutMaxLateralM: 0.22,
-  startSpeedMps: 0.45,
+  startSpeedMps: 0.4,
   settleSpeedMps: 0.32,
   peakReversalM: 0.035,
+  punchFastForwardMps: 0.55,
+  punchFastCaptures: 2,
+  punchReleaseSpeedMps: 0.5,
+  punchReleaseReversalM: 0.02,
+  punchTravelHoldNs: 80_000_000,
   rearmRetreatRatio: 0.45,
   guardHoldNs: 55_000_000,
   guardExitGraceNs: 75_000_000,
@@ -175,6 +186,9 @@ interface HandMemory {
     maxForwardWorld: Vec3;
     maxUp: BodyPoint;
     maxUpWorld: Vec3;
+    travelCrossedNs: number | null;
+    fastForwardStreak: number;
+    prevDeltaForward: number;
   } | null;
   usable: boolean;
   speed: number;
@@ -417,6 +431,9 @@ export function createQuestGestureClassifier(options?: {
         maxForwardWorld: prev.position,
         maxUp: blankPeak(),
         maxUpWorld: prev.position,
+        travelCrossedNs: null,
+        fastForwardStreak: 0,
+        prevDeltaForward: 0,
       };
     }
     const excursion = state.excursion;
@@ -431,6 +448,26 @@ export function createQuestGestureClassifier(options?: {
       excursion.maxUp = delta;
       excursion.maxUpWorld = position;
     }
+    const punchEase =
+      thresholds.punchFastForwardMps !== undefined ||
+      thresholds.punchReleaseSpeedMps !== undefined ||
+      thresholds.punchReleaseReversalM !== undefined ||
+      thresholds.punchTravelHoldNs !== undefined;
+    if (punchEase) {
+      const dtSeconds = dtNs / NS_PER_S;
+      const forwardVelocity =
+        dtSeconds > 0 ? (delta.forward - excursion.prevDeltaForward) / dtSeconds : 0;
+      excursion.prevDeltaForward = delta.forward;
+      const fastMps = thresholds.punchFastForwardMps ?? Number.POSITIVE_INFINITY;
+      excursion.fastForwardStreak =
+        forwardVelocity >= fastMps ? excursion.fastForwardStreak + 1 : 0;
+      if (
+        excursion.travelCrossedNs === null &&
+        excursion.maxForward.forward >= thresholds.punchForwardM
+      ) {
+        excursion.travelCrossedNs = capturedNs;
+      }
+    }
     const reversalM = thresholds.peakReversalM ?? 0;
     const reversedFromPeak =
       reversalM > 0 &&
@@ -438,26 +475,57 @@ export function createQuestGestureClassifier(options?: {
         delta.forward <= excursion.maxForward.forward - reversalM) ||
         (excursion.maxUp.up >= thresholds.uppercutUpM &&
           delta.up <= excursion.maxUp.up - reversalM));
-    if (speed >= thresholds.settleSpeedMps && !reversedFromPeak) return;
-    const intent = classify(hand, excursion, capturedNs);
-    state.excursion = null;
-    if (!intent) return;
-    state.armed = false;
-    state.strikeStart = excursion.start;
-    state.strikeStartWorld = excursion.startWorld;
-    state.strikeYaw = excursion.yaw;
-    const peakDelta = intent.type === 'uppercut' ? excursion.maxUp : excursion.maxForward;
-    state.strikePeakWorld =
-      intent.type === 'uppercut' ? excursion.maxUpWorld : excursion.maxForwardWorld;
-    state.strikePeak = {
-      forward: excursion.start.forward + peakDelta.forward,
-      lateral: excursion.start.lateral + peakDelta.lateral,
-      up: excursion.start.up + peakDelta.up,
+    const legacyHold = speed >= thresholds.settleSpeedMps && !reversedFromPeak;
+    const travelCrossed = excursion.maxForward.forward >= thresholds.punchForwardM;
+    const releaseReversal = thresholds.punchReleaseReversalM ?? Number.POSITIVE_INFINITY;
+    const punchReversal =
+      punchEase && travelCrossed && delta.forward <= excursion.maxForward.forward - releaseReversal;
+    const heldNs = excursion.travelCrossedNs === null ? 0 : capturedNs - excursion.travelCrossedNs;
+    const punchReady =
+      punchEase &&
+      travelCrossed &&
+      (excursion.fastForwardStreak >= (thresholds.punchFastCaptures ?? 2) ||
+        speed < (thresholds.punchReleaseSpeedMps ?? Number.NEGATIVE_INFINITY) ||
+        punchReversal ||
+        heldNs >= (thresholds.punchTravelHoldNs ?? Number.POSITIVE_INFINITY));
+    const finish = (intent: ReturnType<typeof classify>) => {
+      const done = state.excursion;
+      state.excursion = null;
+      if (!intent || !done) return;
+      state.armed = false;
+      state.strikeStart = done.start;
+      state.strikeStartWorld = done.startWorld;
+      state.strikeYaw = done.yaw;
+      const peakDelta = intent.type === 'uppercut' ? done.maxUp : done.maxForward;
+      state.strikePeakWorld = intent.type === 'uppercut' ? done.maxUpWorld : done.maxForwardWorld;
+      state.strikePeak = {
+        forward: done.start.forward + peakDelta.forward,
+        lateral: done.start.lateral + peakDelta.lateral,
+        up: done.start.up + peakDelta.up,
+      };
+      const travel = bodyDistance(peakDelta, { forward: 0, lateral: 0, up: 0 });
+      state.rearmDistance = travel * (1 - thresholds.rearmRetreatRatio);
+      state.rearmRetreatM = Math.max(0.06, travel * thresholds.rearmRetreatRatio);
+      if (allows(hand)) strikes.push(intent);
     };
-    const travel = bodyDistance(peakDelta, { forward: 0, lateral: 0, up: 0 });
-    state.rearmDistance = travel * (1 - thresholds.rearmRetreatRatio);
-    state.rearmRetreatM = Math.max(0.06, travel * thresholds.rearmRetreatRatio);
-    if (allows(hand)) strikes.push(intent);
+    if (!punchEase) {
+      if (legacyHold) return;
+      finish(classify(hand, excursion, capturedNs));
+      return;
+    }
+    const intent = classify(hand, excursion, capturedNs);
+    if (intent?.type === 'uppercut') {
+      if (legacyHold) return;
+      finish(intent);
+      return;
+    }
+    if (intent?.type === 'punch') {
+      if (!punchReady && legacyHold) return;
+      finish(intent);
+      return;
+    }
+    if (legacyHold) return;
+    state.excursion = null;
   }
 
   function inGuardBox(hand: QuestHand): boolean {

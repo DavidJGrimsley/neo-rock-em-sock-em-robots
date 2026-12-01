@@ -57,6 +57,8 @@ export interface QuestInputNative {
   hapticsVersion?(): number;
   triggerHaptic?(handMask: number, amplitude: number, durationMs: number): boolean;
   hapticsStatus?(): QuestHapticsStatus | null;
+  /** Controller lasers, origin spheres, hit dots, and the reticle. Shown until JS hides them. */
+  setPointersVisible?(visible: boolean): boolean;
 }
 
 export interface QuestHapticsStatus {

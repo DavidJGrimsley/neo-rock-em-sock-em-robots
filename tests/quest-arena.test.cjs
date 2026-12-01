@@ -29,6 +29,16 @@ const {
 } = require('../src/features/quest-vr/quest-menu-input.ts');
 const { ARENA_LAYOUT, ARENA_RULES } = require('../src/features/arena-fighter/arena-controller.ts');
 const {
+  DEFAULT_CALIBRATION,
+  QUEST_WORLD_SCALE,
+  ROBOT_EYE_MODEL,
+  applyRig,
+  eyeRingLocal,
+  questFirstPersonBodyTransform,
+  questRigTransform,
+  stanceMarkerRingLocal,
+} = require('../src/features/quest-vr/quest-head-rig.ts');
+const {
   QUEST_ASSET_TIMEOUT_MS,
   QUEST_LEAVING,
   createQuestArenaSession,
@@ -76,7 +86,7 @@ test('menu pixels and controller frames describe the same buttons', () => {
   assert.deepEqual(QUEST_MENU_SIZE, { widthM: 0.95, heightM: 0.3375 });
   assert.deepEqual(QUEST_MENU_ALERT_SIZE, { widthM: 0.95, heightM: 0.5625 });
   assert.deepEqual(QUEST_TITLE_POSE.menu, {
-    position: [0, 0.43, -1.5],
+    position: [0, 0.22, -1.5],
     rotation: [0, 0, 0],
   });
   assert.deepEqual(QUEST_TITLE_POSE.ring, {
@@ -84,7 +94,12 @@ test('menu pixels and controller frames describe the same buttons', () => {
     rotation: [0, 0, 0],
   });
   assert.deepEqual(QUEST_TITLE_POSE.pause, {
-    position: [0, 0.43, -1.5],
+    position: [0, 0.22, -1.5],
+    rotation: [0, 0, 0],
+  });
+  assert.deepEqual(QUEST_TITLE_POSE.settings, QUEST_TITLE_POSE.menu);
+  assert.deepEqual(QUEST_TITLE_POSE.result, {
+    position: [0, 0.14, -1.5],
     rotation: [0, 0, 0],
   });
 
@@ -294,6 +309,56 @@ test('menu pixels and controller frames describe the same buttons', () => {
 });
 
 const degrees = (radians) => (radians * 180) / Math.PI;
+
+test('uppercut lift raises the wearer eye and keeps the stance marker on the floor', () => {
+  const anchor = { x: -0.04, z: 0.06, yaw: 90 };
+  const lifted = { ...anchor, lift: 0.18 };
+  const eye = eyeRingLocal(anchor);
+  const liftedEye = eyeRingLocal(lifted);
+  assert.deepEqual([liftedEye[0], liftedEye[2]], [eye[0], eye[2]]);
+  assert.ok(Math.abs(liftedEye[1] - eye[1] - lifted.lift) < 1e-9);
+  const marker = stanceMarkerRingLocal(lifted);
+  assert.deepEqual(marker, [eye[0], ARENA_LAYOUT.floorHeight, eye[2]]);
+  const baseline = applyRig(questRigTransform(DEFAULT_CALIBRATION, anchor), marker);
+  const launched = applyRig(questRigTransform(DEFAULT_CALIBRATION, lifted), marker);
+  assert.ok(Math.abs(baseline[1] - launched[1] - lifted.lift * QUEST_WORLD_SCALE) < 1e-9);
+  for (const lift of [undefined, NaN, Infinity, -Infinity]) {
+    assert.deepEqual(eyeRingLocal({ ...anchor, lift }), eye);
+    assert.deepEqual(
+      questFirstPersonBodyTransform({ ...anchor, lift }, DEFAULT_CALIBRATION, 90),
+      questFirstPersonBodyTransform(anchor, DEFAULT_CALIBRATION, 90)
+    );
+  }
+});
+
+test('first-person body follows head yaw around the same scaled eye point', () => {
+  const anchor = { x: -0.04, z: 0.06, yaw: 155, lift: 0.18 };
+  const cal = { ...DEFAULT_CALIBRATION, yaw: 170 };
+  const eye = eyeRingLocal(anchor);
+  const eyeForward = ROBOT_EYE_MODEL[2] * ARENA_LAYOUT.fighterScale;
+  const eyeHeight = ROBOT_EYE_MODEL[1] * ARENA_LAYOUT.fighterScale;
+  const baseY = ARENA_LAYOUT.floorHeight + ARENA_LAYOUT.footOffset + anchor.lift;
+  const neutral = questFirstPersonBodyTransform(anchor, cal, cal.yaw);
+  assert.deepEqual(neutral.position, [anchor.x, baseY, anchor.z]);
+
+  for (const [liveYaw, expectedBodyYaw] of [
+    [170, 155],
+    [-150, -165],
+    [100, 85],
+  ]) {
+    const { position, rotation } = questFirstPersonBodyTransform(anchor, cal, liveYaw);
+    assert.deepEqual(rotation, [0, expectedBodyYaw, 0]);
+    assert.equal(position[1], baseY);
+    const r = (rotation[1] * Math.PI) / 180;
+    const reconstructedEye = [
+      position[0] + eyeForward * Math.sin(r),
+      position[1] + eyeHeight,
+      position[2] + eyeForward * Math.cos(r),
+    ];
+    assert.ok(reconstructedEye.every((coordinate, i) => Math.abs(coordinate - eye[i]) < 1e-9));
+    if (liveYaw !== cal.yaw) assert.notDeepEqual(position, neutral.position);
+  }
+});
 
 function panelView(pose, size = QUEST_MENU_SIZE) {
   const [x, y, z] = pose.position;
@@ -578,6 +643,16 @@ test('the Quest scene stays on the existing virtual navigator and stock assets',
   assert.doesNotMatch(scene, /ViroARScene|ViroXRSceneNavigator|setTracking|setPlacement/);
   assert.match(scene, /ViroGameLoop/);
   assert.match(scene, /ViroGameLoopUtils/);
+  assert.doesNotMatch(scene, /delay:\s*1/);
+  assert.match(
+    scene,
+    /name: applied\.name,\s*loop: applied\.loop,\s*run: true,\s*interruptible: false/
+  );
+  assert.match(scene, /name: clip,\s*loop,\s*run: true,\s*interruptible: true/);
+  assert.match(scene, /scheduleAnimationFrame\(\(\) =>/);
+  assert.doesNotMatch(scene, /interruptible:\s*true,\s*delay/);
+  assert.match(scene, /wrap180\(cal\.yaw - cache\.calYaw\)\) >= 12/);
+  assert.match(scene, /view\.stage === 'countdown'/);
   assert.match(navigator, /passthroughEnabled=\{false\}/);
   assert.doesNotMatch(navigator, /hdrEnabled=\{false\}/);
   assert.match(navigator, /\bhdrEnabled\b/);

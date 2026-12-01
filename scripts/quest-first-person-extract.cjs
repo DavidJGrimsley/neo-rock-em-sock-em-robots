@@ -809,6 +809,68 @@ function repairWinding(part) {
   return flipped;
 }
 
+function orientClosedShell(parts) {
+  // Smooth normals around a cut can disagree with a concave cap's winding.
+  // Propagate orientation across welded edges, including material and UV seams.
+  const faces = [];
+  const edges = new Map();
+  const welded = new Map();
+  for (const part of parts) {
+    const vertexIds = part.positions.map((point) => {
+      const key = point.map((value) => Math.round(Math.fround(value) * 1e5)).join(':');
+      if (!welded.has(key)) welded.set(key, welded.size);
+      return welded.get(key);
+    });
+    for (let offset = 0; offset < part.indices.length; offset += 3) {
+      const ids = part.indices.slice(offset, offset + 3).map((index) => vertexIds[index]);
+      if (new Set(ids).size !== 3) continue;
+      const face = faces.length;
+      faces.push({ part, offset, neighbors: [] });
+      for (let i = 0; i < 3; i += 1) {
+        const from = ids[i];
+        const to = ids[(i + 1) % 3];
+        const key = from < to ? `${from}:${to}` : `${to}:${from}`;
+        if (!edges.has(key)) edges.set(key, []);
+        edges.get(key).push({ face, from });
+      }
+    }
+  }
+  for (const edge of edges.values()) {
+    if (edge.length !== 2) throw new Error('Arm shell has an open or non-manifold edge');
+    const [a, b] = edge;
+    const sameDirection = a.from === b.from;
+    faces[a.face].neighbors.push([b.face, sameDirection]);
+    faces[b.face].neighbors.push([a.face, sameDirection]);
+  }
+  const flips = new Map();
+  for (let start = 0; start < faces.length; start += 1) {
+    if (flips.has(start)) continue;
+    const component = [start];
+    flips.set(start, false);
+    for (const face of component) {
+      for (const [neighbor, sameDirection] of faces[face].neighbors) {
+        const flip = flips.get(face) !== sameDirection;
+        if (!flips.has(neighbor)) {
+          flips.set(neighbor, flip);
+          component.push(neighbor);
+        } else if (flips.get(neighbor) !== flip) {
+          throw new Error('Arm shell winding cannot be made consistent');
+        }
+      }
+    }
+    const reverseComponent =
+      component.filter((face) => flips.get(face)).length > component.length / 2;
+    for (const face of component) {
+      if (flips.get(face) === reverseComponent) continue;
+      const { part, offset } = faces[face];
+      [part.indices[offset + 1], part.indices[offset + 2]] = [
+        part.indices[offset + 2],
+        part.indices[offset + 1],
+      ];
+    }
+  }
+}
+
 function assertOutward(parts, label) {
   const winding = invertedTriangles(parts);
   if (winding.inverted !== 0) {
@@ -2063,6 +2125,9 @@ function main() {
   };
   const library = materialLibrary(blue, TEXTURE_EDGE);
   const armLibrary = materialLibrary(blue, ARM_TEXTURE_EDGE);
+  for (const entry of armLibrary.materials) {
+    entry.material = { ...entry.material, doubleSided: true };
+  }
   const alphaMin = assertDerivativeAlpha(library);
   const keepBodyVertex = (primitive) => (index) => {
     const name = skinned.jointNames[primitive.dominant[index]];
@@ -2210,6 +2275,7 @@ function main() {
       }
       for (const part of parts) repairWinding(part);
       assertOutward(parts, `${side} ${label}`);
+      if (label !== 'fist') orientClosedShell(parts);
     }
     const fistPositions = fistParts.flatMap((part) => part.positions);
     const fist = mean(fistPositions);
@@ -2331,6 +2397,7 @@ function main() {
         'Same origin as the Combat GLB. Scene scale is fighterScale under quest-rig-outer.',
     },
     arms: {
+      shellDoubleSided: true,
       upperStartT: UPPER_START_T,
       upperEndT: UPPER_END_T,
       forearmWristOverlapT: FOREARM_WRIST_OVERLAP_T,
@@ -2357,4 +2424,14 @@ function main() {
   );
 }
 
-main();
+if (require.main === module) main();
+
+module.exports = {
+  readGlb,
+  readElements,
+  readIndices,
+  nodeWorlds,
+  localMatrix,
+  multiply,
+  slerpQuat,
+};

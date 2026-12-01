@@ -487,7 +487,6 @@ export function evaluateQuestTurnInput(
   if (input.status !== 'live' || !input.sample) return disarm();
   const { sample } = input;
   if (!sample.focused || !sample.actionsReady || sample.right.tracking === 'lost') return disarm();
-  if (!sample.right.thumbstick.active) return disarm();
   if (
     typeof sample.refEpoch === 'number' &&
     typeof input.head?.refEpoch === 'number' &&
@@ -497,20 +496,22 @@ export function evaluateQuestTurnInput(
   }
   if (input.head?.recentering) return disarm();
 
-  const x = sample.right.thumbstick.x;
-  if (!Number.isFinite(x)) return disarm();
-
   const mode = input.turnMode ?? 'snap';
+  const hold = (): QuestTurnInputEvaluation => ({ nextState: prevState, deltaYawDeg: 0 });
+  // Smooth yaw is continuous: an inactive stick yields no delta and keeps the latch.
+  // Snap still disarms when the stick goes inactive so the next deflection can re-arm.
+  if (!sample.right.thumbstick.active) return mode === 'smooth' ? hold() : disarm();
+
+  const x = sample.right.thumbstick.x;
+  if (!Number.isFinite(x)) return mode === 'smooth' ? hold() : disarm();
+
   const deadzone = QUEST_TUNING.turn.deadzone;
   if (mode === 'smooth') {
     const dt =
       typeof input.dtSeconds === 'number' && Number.isFinite(input.dtSeconds) && input.dtSeconds > 0
         ? Math.min(0.1, input.dtSeconds)
         : 0;
-    if (Math.abs(x) <= deadzone) {
-      return { nextState: { snapArmed: true }, deltaYawDeg: 0 };
-    }
-    if (!prevState.snapArmed || dt <= 0) return { nextState: prevState, deltaYawDeg: 0 };
+    if (Math.abs(x) <= deadzone || dt <= 0) return hold();
     const mag = (Math.min(1, Math.abs(x)) - deadzone) / (1 - deadzone);
     const rate = input.smoothDegPerSec ?? 120;
     return {

@@ -60,6 +60,11 @@ export interface QuestCombatHudState {
   incomingAttack: { kind: 'punch' | 'uppercut'; hand: 'L' | 'R' } | null;
   telegraphAttack?: { kind: 'punch' | 'uppercut'; hand: 'L' | 'R'; remaining: number } | null;
   event: QuestCombatHudEvent | null;
+  announcement?: { id: string; key: string } | null;
+  countdown?: number;
+  roundNumber?: number;
+  wins?: { blue: number; red: number };
+  countdownActive?: boolean;
 }
 
 const COLORS = {
@@ -165,6 +170,57 @@ export function questCombatHudViewPose(): {
     widthM: QUEST_TUNING.hud.widthM,
     heightM: QUEST_TUNING.hud.heightM,
   };
+}
+
+/**
+ * Same raised view lock as the compact HUD, with the quad grown downward so
+ * Round / Ready / Fight artwork sits below the health bars. The top edge stays put.
+ */
+export function questCombatHudCueViewPose(): {
+  position: Vec3;
+  rotation: [number, number, number];
+  pose: QuestPanelPose;
+  widthM: number;
+  heightM: number;
+} {
+  const base = questCombatHudViewPose();
+  const pitch = (base.rotation[0] * Math.PI) / 180;
+  const alongLocalY = -0.225;
+  const x = base.position[0];
+  const y = base.position[1] + alongLocalY * Math.cos(pitch);
+  const z = base.position[2] + alongLocalY * Math.sin(pitch);
+  const halfX = (base.rotation[0] * Math.PI) / 360;
+  return {
+    position: [x, y, z],
+    rotation: [...base.rotation],
+    pose: [x, y, z, Math.sin(halfX), 0, 0, Math.cos(halfX)],
+    widthM: base.widthM,
+    heightM: 0.72,
+  };
+}
+
+/** Round / Ready / Fight cue, or a 3-2-1 numeral. Null keeps the generic banner. */
+export function questAnnouncementText(hud: QuestCombatHudState): string | null {
+  const key = hud.announcement?.key ?? null;
+  if (key?.startsWith('round')) {
+    const round = Number(key.slice('round'.length));
+    if (Number.isFinite(round) && round >= 1) return `Round ${round}`;
+  }
+  if (key === 'ready') return 'Ready';
+  if (key === 'fight') return 'Fight!';
+  if (key) return null;
+  if (hud.countdownActive && typeof hud.roundNumber === 'number' && hud.roundNumber >= 1) {
+    return `Round ${Math.min(5, Math.round(hud.roundNumber))}`;
+  }
+  if (typeof hud.countdown === 'number' && hud.countdown > 0) {
+    const numeral = Math.ceil(hud.countdown);
+    if (numeral >= 1 && numeral <= 3) return String(numeral);
+  }
+  return null;
+}
+
+function questCueArtworkPhrase(text: string | null): text is string {
+  return text !== null && (text.startsWith('Round ') || text === 'Ready' || text === 'Fight!');
 }
 
 function guardLabel(hud: QuestCombatHudState) {
@@ -303,8 +359,15 @@ function bannerSpec(hud: QuestCombatHudState): { text: string; bg: string } {
  * Builds an OpenXR QuestPanel draw spec for the immersive combat HUD.
  * Stays compact (< 40 ops vs 160 op cap) with high contrast and transparent framing.
  */
-export function buildQuestCombatHud(hud: QuestCombatHudState, fonts: QuestMenuFonts = {}) {
-  const { widthPx, heightPx } = QUEST_COMBAT_HUD_TEXTURE;
+export function buildQuestCombatHud(
+  hud: QuestCombatHudState,
+  fonts: QuestMenuFonts = {},
+  art: { cueUri?: string | null; cueAspect?: number | null } = {}
+) {
+  const { widthPx } = QUEST_COMBAT_HUD_TEXTURE;
+  const cueText = questAnnouncementText(hud);
+  const showCueArt = questCueArtworkPhrase(cueText) && Boolean(art.cueUri);
+  const heightPx = showCueArt ? 960 : QUEST_COMBAT_HUD_TEXTURE.heightPx;
   const bodyFont = fonts.body ?? '';
   const boldFont = fonts.button ?? fonts.body ?? '';
 
@@ -338,8 +401,8 @@ export function buildQuestCombatHud(hud: QuestCombatHudState, fonts: QuestMenuFo
       font: opts.font ?? (opts.bold ? boldFont : bodyFont),
     });
 
-  // Outer transparent shell.
-  pushRect(0, 0, widthPx, heightPx, COLORS.panelBg, 28);
+  // Health stays in the top 360px. Cue artwork extends the canvas below that, transparent.
+  pushRect(0, 0, widthPx, showCueArt ? 360 : heightPx, COLORS.panelBg, 28);
 
   // Player (Blue) panel — left.
   pushRect(16, 16, 520, 142, COLORS.cardBg, 18);
@@ -459,14 +522,50 @@ export function buildQuestCombatHud(hud: QuestCombatHudState, fonts: QuestMenuFo
     maxWidth: 484,
   });
 
-  // Action & Combat Event Banner.
-  const banner = bannerSpec(hud);
-  pushRect(16, 174, widthPx - 32, 86, banner.bg, 16);
-  pushText(banner.text, widthPx / 2, 198, 30, COLORS.paper, {
-    align: 'center',
-    bold: true,
-    maxWidth: widthPx - 72,
-  });
+  // Action banner. Stylized Round / Ready / Fight art replaces the plain cue text.
+  if (showCueArt && art.cueUri) {
+    const aspect = art.cueAspect && art.cueAspect > 0 ? art.cueAspect : 4;
+    const areaTop = 360;
+    const areaHeight = heightPx - areaTop;
+    let imageWidth = widthPx - 80;
+    let imageHeight = Math.round(imageWidth / aspect);
+    if (imageHeight > areaHeight - 48) {
+      imageHeight = areaHeight - 48;
+      imageWidth = Math.round(imageHeight * aspect);
+    }
+    ops.push({
+      op: 'image',
+      uri: art.cueUri,
+      x: Math.round((widthPx - imageWidth) / 2),
+      y: areaTop + Math.round((areaHeight - imageHeight) / 2),
+      width: imageWidth,
+      height: imageHeight,
+      text: cueText ?? undefined,
+    });
+  } else if (questCueArtworkPhrase(cueText)) {
+    const label = cueText === 'Ready' ? 'Ready!' : cueText;
+    pushRect(16, 174, widthPx - 32, 86, COLORS.eventInfo, 16);
+    pushText(label, widthPx / 2, 192, 64, COLORS.paper, {
+      align: 'center',
+      bold: true,
+      maxWidth: widthPx - 72,
+    });
+  } else if (cueText === '1' || cueText === '2' || cueText === '3') {
+    pushRect(16, 174, widthPx - 32, 86, COLORS.eventInfo, 16);
+    pushText(cueText, widthPx / 2, 186, 72, COLORS.paper, {
+      align: 'center',
+      bold: true,
+      maxWidth: widthPx - 72,
+    });
+  } else {
+    const banner = bannerSpec(hud);
+    pushRect(16, 174, widthPx - 32, 86, banner.bg, 16);
+    pushText(banner.text, widthPx / 2, 198, 30, COLORS.paper, {
+      align: 'center',
+      bold: true,
+      maxWidth: widthPx - 72,
+    });
+  }
 
   // Bottom Dodge & Controls Defense Strip.
   const evade = evadeBanner(hud);
@@ -499,8 +598,9 @@ export function buildQuestCombatHud(hud: QuestCombatHudState, fonts: QuestMenuFo
   return {
     widthPx,
     heightPx,
-    widthM: QUEST_COMBAT_HUD_SIZE.widthM,
-    heightM: QUEST_COMBAT_HUD_SIZE.heightM,
+    widthM: showCueArt ? QUEST_TUNING.hud.widthM : QUEST_COMBAT_HUD_SIZE.widthM,
+    heightM: showCueArt ? 0.72 : QUEST_COMBAT_HUD_SIZE.heightM,
+    expanded: showCueArt,
     ops,
   };
 }

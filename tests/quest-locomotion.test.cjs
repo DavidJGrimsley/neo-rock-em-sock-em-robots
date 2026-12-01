@@ -9,6 +9,7 @@ const {
   QUEST_HEAD_SAMPLE_STALE_MS,
   QUEST_STICK_DEADZONE,
   evaluateQuestDashInput,
+  evaluateQuestTurnInput,
   mapLeftThumbstick,
   mapViewRelativeThumbstick,
   questLocomotionFromInput,
@@ -526,7 +527,7 @@ test('QuestArenaSession drives real-time substepped locomotion, neutralizes clea
   assert.ok(fc.pendingFrames > 0, 'loop schedules frame callbacks once started');
 
   // Step through countdown into fighting; clamp oversized dt (> 0.1s) cleanly.
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 80; i++) {
     fc.stepFrame(120); // Tests 0.1s frame cap + <=0.05s substepping
     if (session.getSnapshot().stage === 'fighting') break;
   }
@@ -605,7 +606,7 @@ test('Quest Stage 06 restores active CPU combat in solo while preserving ring co
   session.assetLoaded(open.lease, open.token, open.placementVersion, 'red');
   assert.equal(session.ready().reason, 'started');
 
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 80; i++) {
     fc.stepFrame(120);
     if (session.getSnapshot().stage === 'fighting') break;
   }
@@ -1042,7 +1043,7 @@ test('QuestArenaScene drives native transforms via ViroGameLoop and ViroGameLoop
   findHit('ready').props.onClickState(1, [0, 0, 0], 1);
   findHit('ready').props.onClickState(2, [0, 0, 0], 1);
   all = render();
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 80; i++) {
     fc.stepFrame(120);
     if (sessionInstance.getSnapshot().stage === 'fighting') break;
   }
@@ -1080,13 +1081,21 @@ test('QuestArenaScene drives native transforms via ViroGameLoop and ViroGameLoop
     [-1, 'left'],
     [1, 'right'],
   ]) {
+    // Let the idle CPU yaw slew settle on the current bearing before each pass.
+    // Track A pursuit (gain 6) lags a moving target, so a reverse pass measured
+    // from the previous lag does not accumulate a full two degrees.
+    for (const cb of calls.inputSampleHandlers) {
+      cb(makeSample({ stick: [0, 0] }), 'live');
+    }
+    for (let s = 0; s < 72; s++) stepOpenXrFrame(1 / 72);
     for (const cb of calls.inputSampleHandlers) {
       cb(makeSample({ stick: [stickX, 0] }), 'live');
     }
     let prevRedYaw = sessionInstance.getLiveTransforms().red.yaw;
     let monotonicYawUpdates = 0;
     let totalDeltaYaw = 0;
-    for (let f = 0; f < 10; f++) {
+    const yawFrames = 24;
+    for (let f = 0; f < yawFrames; f++) {
       stepOpenXrFrame(1 / 72);
       const rigPosCmds = calls.transformCommands.filter(
         (c) => c.tag === 'rigOuter' && c.cmd === 'setPosition'
@@ -1131,7 +1140,7 @@ test('QuestArenaScene drives native transforms via ViroGameLoop and ViroGameLoop
       prevRedYaw = curYaw;
       monotonicYawUpdates += 1;
     }
-    assert.equal(monotonicYawUpdates, 10);
+    assert.equal(monotonicYawUpdates, yawFrames);
     assert.ok(
       stickX < 0 ? totalDeltaYaw < -2 : totalDeltaYaw > 2,
       `${label} strafe turns red yaw monotonically (${totalDeltaYaw})`
@@ -1191,7 +1200,7 @@ test('QuestArenaScene drives native transforms via ViroGameLoop and ViroGameLoop
   findHit('resume').props.onClickState(1, [0, 0, 0], 1);
   findHit('resume').props.onClickState(2, [0, 0, 0], 1);
   all = render();
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 80; i++) {
     fc.stepFrame(120);
     if (sessionInstance.getSnapshot().stage === 'fighting') break;
   }
@@ -1238,7 +1247,7 @@ test('Quest view-relative locomotion moves on horizontal plane along live head l
   session.assetLoaded(open.lease, open.token, open.placementVersion, 'blue');
   session.assetLoaded(open.lease, open.token, open.placementVersion, 'red');
   assert.equal(session.ready().reason, 'started');
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 80; i++) {
     fc.stepFrame(120);
     tracker.onCameraTransform(makeHeadViroPose(135, 0, 0, [0.3, 1.5, -0.2]));
     if (session.getSnapshot().stage === 'fighting') break;
@@ -1376,6 +1385,11 @@ test('Quest view-relative locomotion moves on horizontal plane along live head l
   fc.stepFrame(16.6667);
   near(session.getLiveTransforms().blue.x, atRecenter.x, 1e-9, 'zero X drift on recenter tick');
   near(session.getLiveTransforms().blue.z, atRecenter.z, 1e-9, 'zero Z drift on recenter tick');
+  assert.equal(tracker.getLiveHeadState().recentering, true, 'epoch sample waits for a fresh pose');
+
+  // The same-callback sample is not the anchor. The next fresh sample in the epoch commits yaw 180.
+  tracker.onCameraTransform(makeHeadViroPose(180, 0, 0, [0, 1.5, 0]));
+  assert.equal(tracker.getLiveHeadState().recentering, false);
 
   // After a settled post-recenter sample and matching input refEpoch, moving stick up moves along new head look (90 deg).
   const recenteredCal = tracker.getLiveHeadState().calibration;
@@ -1492,7 +1506,6 @@ test('Quest boundary fits inside Fight_Arena.glb ropes and Quest separation pres
   const idleFrames = collision.clips.IdleAggro.frames[0];
   const idleHead = idleFrames[collision.groups.indexOf('head_01')];
   const idleHeadFrontSim = boxFrontZ(idleHead);
-  const idleHeadCenterSim = idleHead[2];
   const idleChestFrontSim = boxFrontZ(idleFrames[collision.groups.indexOf('spine_03')]);
   const idleFootFrontSim = boxFrontZ(idleFrames[collision.groups.indexOf('foot_l')]);
   const idleGloveFrontSim = boxFrontZ(idleFrames[collision.groups.indexOf('glove_l')]);
@@ -1517,7 +1530,7 @@ test('Quest boundary fits inside Fight_Arena.glb ropes and Quest separation pres
   assert.ok(gloveClearanceM > 0, `gloveClearanceM=${gloveClearanceM}`);
   assert.ok(toeClearanceM > 0.35, `toeClearanceM=${toeClearanceM}`);
 
-  // Verify realistic standing left jab (controller grip 0.50 m ahead of calibrated eyes) reaches Red's face & Stage 06 targets.
+  // The extended grip still builds an attached jab. Quest spacing now keeps the CPU hold band inside punch reach.
   const gripReachSample = makeSample({ seq: 99, timestampNs: 1_000_000 });
   gripReachSample.t = 100;
   gripReachSample.capturedNs = 1_000_000;
@@ -1543,22 +1556,17 @@ test('Quest boundary fits inside Fight_Arena.glb ropes and Quest separation pres
     armsFrame.left.upper && armsFrame.left.forearm,
     'extended jab keeps arm segments attached'
   );
-  const palmToFistTipM =
-    (-extractMeta.arms.left.fistBounds.min[2] - -QUEST_HAND_PALM_CENTER_MODEL.left[2]) *
-    QUEST_FIRST_PERSON_ARM_SCALE;
-  const extendedFistFrontM = 0.5 + palmToFistTipM;
-  const eyeToRedHeadCenterM =
-    (QUEST_ARENA_RULES.separation - eyeForward - idleHeadCenterSim) * QUEST_WORLD_SCALE;
-  const eyeToRedChestFrontM =
-    (QUEST_ARENA_RULES.separation - eyeForward - idleChestFrontSim) * QUEST_WORLD_SCALE;
-  assert.ok(
-    extendedFistFrontM > neutralEyeToHeadFrontM && extendedFistFrontM >= eyeToRedHeadCenterM,
-    `extendedFistFrontM=${extendedFistFrontM} must reach face [${neutralEyeToHeadFrontM}, ${eyeToRedHeadCenterM}]`
-  );
-  assert.ok(
-    extendedFistFrontM > eyeToRedChestFrontM,
-    `extendedFistFrontM=${extendedFistFrontM} must reach Stage 06 chest target ${eyeToRedChestFrontM}`
-  );
+  const holdBand = QUEST_ARENA_RULES.cpuPreferredRange + QUEST_ARENA_RULES.cpuHoldRangeTolerance;
+  assert.equal(QUEST_ARENA_RULES.separation, 0.09);
+  assert.equal(QUEST_ARENA_RULES.reach, 0.114);
+  assert.equal(QUEST_ARENA_RULES.uppercutReach, 0.096);
+  assert.equal(QUEST_ARENA_RULES.questAttackClipSuffix, '_Q');
+  assert.equal(QUEST_ARENA_RULES.uppercutContactPadding, 0.016);
+  assert.equal(QUEST_ARENA_RULES.cpuPreferredRange, 0.096);
+  assert.equal(QUEST_ARENA_RULES.cpuMinimumRange, 0.09);
+  assert.equal(QUEST_ARENA_RULES.cpuHoldRangeTolerance, 0.006);
+  assert.ok(holdBand <= QUEST_ARENA_RULES.reach, `hold band ${holdBand} must sit inside reach`);
+  assert.ok(QUEST_ARENA_RULES.cpuMinimumRange <= holdBand);
 
   // Verify Phone AR & shared combat defaults stay untouched and Quest AI/punch rules stay valid.
   assert.equal(ARENA_RULES.separation, 0.055);
@@ -1569,7 +1577,7 @@ test('Quest boundary fits inside Fight_Arena.glb ropes and Quest separation pres
   assert.equal(ARENA_RULES.stableFacing, false);
   assert.equal(ARENA_RULES.cpuEnabled, true);
   assert.equal(ARENA_RULES.dashEnabled, false);
-  assert.ok(QUEST_ARENA_RULES.cpuMinimumRange > QUEST_ARENA_RULES.separation);
+  assert.ok(QUEST_ARENA_RULES.cpuMinimumRange >= QUEST_ARENA_RULES.separation);
   assert.ok(QUEST_ARENA_RULES.cpuPreferredRange >= QUEST_ARENA_RULES.cpuMinimumRange);
   assert.ok(QUEST_ARENA_RULES.reach >= QUEST_ARENA_RULES.separation);
   const c = new ArenaController(
@@ -1634,7 +1642,11 @@ test('QuestArenaSession external render-loop stepping stays smooth across left/r
   });
 
   // Left and right movement driven 1:1 at 72Hz.
+  // Settle the CPU yaw slew on the current bearing first so the return pass
+  // starts aligned instead of chasing the previous strafe's lag.
   for (const stickX of [-1, 1]) {
+    session.setInputState({ ...makeSample({ stick: [0, 0] }), refEpoch: 1 }, 'live');
+    for (let i = 0; i < 72; i++) session.stepExternalFrame(1 / 72);
     session.setInputState({ ...makeSample({ stick: [stickX, 0] }), refEpoch: 1 }, 'live');
     frameNotifications = 0;
     const redStart = { ...session.getLiveTransforms().red };
@@ -1658,7 +1670,7 @@ test('QuestArenaSession external render-loop stepping stays smooth across left/r
   assert.equal(frameNotifications, 0);
   session.setAppActive(true);
   assert.equal(session.ready().reason, 'resumed');
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 80; i++) {
     fc.stepFrame(120);
     if (session.getSnapshot().stage === 'fighting') break;
   }
@@ -1938,7 +1950,7 @@ test('QuestRigSync path bypasses ViroGameLoop and ViroGameLoopUtils, tags rig/fi
   findHit('ready').props.onClickState(1, [0, 0, 0], 1);
   findHit('ready').props.onClickState(2, [0, 0, 0], 1);
   all = render();
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 80; i++) {
     fc.stepFrame(120);
     if (sessionInstance.getSnapshot().stage === 'fighting') break;
   }
@@ -2150,7 +2162,7 @@ test('QuestArenaSession executes Quest A-button directional dash across cardinal
     makeSample({ seq: 1, stick: [0, 1], rightPrimary: true, refEpoch }),
     'live'
   );
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 80; i++) {
     fc.stepFrame(120);
     tracker.onCameraTransform(makeHeadViroPose(180, 0, 0, [0, 1.5, 0]));
     if (session.getSnapshot().stage === 'fighting') break;
@@ -2312,6 +2324,7 @@ test('QuestArenaSession executes Quest A-button directional dash across cardinal
         makeSample({ seq: 302, stick: dashStick, rightPrimary: null, focused: false, refEpoch }),
         'unfocused'
       );
+      assert.equal(session.getSnapshot().paused, true, 'unfocused: meta pause');
     } else if (interruptCase === 'recenter') {
       refEpoch += 1;
       tracker.onCameraTransform(makeHeadViroPose(180, 0, 0, [0, 1.5, 0]));
@@ -2327,6 +2340,14 @@ test('QuestArenaSession executes Quest A-button directional dash across cardinal
     if (interruptCase === 'menuFocus') session.setMenuFocus(false);
     if (interruptCase === 'pause') {
       session.setAppActive(true);
+      assert.equal(session.ready().reason, 'resumed');
+    }
+    if (interruptCase === 'unfocused') {
+      session.setInputState(
+        makeSample({ seq: 304, stick: [0, 0], rightPrimary: false, refEpoch }),
+        'live'
+      );
+      assert.equal(session.getSnapshot().paused, true, 'unfocused: refocus does not auto-resume');
       assert.equal(session.ready().reason, 'resumed');
     }
     session.setInputState(
@@ -2486,7 +2507,10 @@ test('opponent-relative stick and dash share a normalized opponent bearing indep
   assert.equal(dash.triggered, true);
   near(dash.direction.advance, move.advance);
   near(dash.direction.strafe, move.strafe);
-  assert.equal(questLocomotionFromInput({ ...input, opponentYawRelative: undefined }).active, false);
+  assert.equal(
+    questLocomotionFromInput({ ...input, opponentYawRelative: undefined }).active,
+    false
+  );
   assert.equal(questLocomotionFromInput({ ...input, menuFocused: true }).active, false);
   assert.equal(questLocomotionFromInput({ ...input, status: 'stale' }).active, false);
 });
@@ -2517,7 +2541,7 @@ test('switching movement modes requires a fresh tracked neutral stick and keeps 
   for (const asset of ['arena', 'blue', 'red'])
     session.assetLoaded(opened.lease, opened.token, opened.placementVersion, asset);
   assert.equal(session.ready().started, true);
-  for (let i = 0; i < 40 && session.getSnapshot().stage !== 'fighting'; i++) fc.stepFrame(120);
+  for (let i = 0; i < 80 && session.getSnapshot().stage !== 'fighting'; i++) fc.stepFrame(120);
   assert.equal(session.getSnapshot().stage, 'fighting');
   session.setInputState(makeSample({ stick: [0, 1] }), 'live');
   assert.equal(session.getLocomotion().active, true);
@@ -2576,4 +2600,390 @@ test('Quest solo ticks the result announcement to unlock a multi-round rematch',
   until(() => match.getSnapshot().stage === 'fighting');
   assert.deepEqual(match.getSnapshot().wins, { blue: 0, red: 0 });
   session.dispose();
+});
+
+test('smooth turn integrates continuously without snap arming, and setInputState does not integrate it', () => {
+  const head = {
+    sample: makeHeadSample(1000, 0),
+    calibration: { yaw: 0 },
+    refEpoch: 1,
+    nowMs: 1005,
+    recentering: false,
+  };
+  const base = {
+    status: 'live',
+    inActiveFight: true,
+    menuFocused: false,
+    appActive: true,
+    recenterNeutral: false,
+    paused: false,
+    head,
+  };
+  const withStick = (x, active = true) => {
+    const sample = makeSample({ seq: 1, stick: [0, 0], refEpoch: 1 });
+    sample.right.thumbstick = { active, x, y: 0 };
+    return sample;
+  };
+
+  const armed = { snapArmed: true };
+  const smooth = evaluateQuestTurnInput(armed, {
+    ...base,
+    sample: withStick(1),
+    turnMode: 'smooth',
+    smoothDegPerSec: 120,
+    dtSeconds: 0.1,
+  });
+  assert.equal(smooth.deltaYawDeg, 12);
+  assert.equal(smooth.nextState.snapArmed, true);
+
+  const unarmed = evaluateQuestTurnInput(
+    { snapArmed: false },
+    { ...base, sample: withStick(1), turnMode: 'smooth', smoothDegPerSec: 120, dtSeconds: 0.1 }
+  );
+  assert.equal(unarmed.deltaYawDeg, 12);
+  assert.equal(unarmed.nextState.snapArmed, false);
+
+  const idle = evaluateQuestTurnInput(armed, {
+    ...base,
+    sample: withStick(1, false),
+    turnMode: 'smooth',
+    dtSeconds: 0.1,
+  });
+  assert.equal(idle.deltaYawDeg, 0);
+  assert.equal(idle.nextState.snapArmed, true);
+
+  const noDt = evaluateQuestTurnInput(armed, {
+    ...base,
+    sample: withStick(1),
+    turnMode: 'smooth',
+  });
+  assert.equal(noDt.deltaYawDeg, 0);
+  assert.equal(noDt.nextState.snapArmed, true);
+
+  const paused = evaluateQuestTurnInput(armed, {
+    ...base,
+    sample: withStick(1),
+    turnMode: 'smooth',
+    paused: true,
+    dtSeconds: 0.1,
+  });
+  assert.equal(paused.deltaYawDeg, 0);
+  assert.equal(paused.nextState.snapArmed, false);
+
+  const snap = evaluateQuestTurnInput(armed, {
+    ...base,
+    sample: withStick(0.9),
+    turnMode: 'snap',
+    snapAngleDeg: 30,
+  });
+  assert.equal(snap.deltaYawDeg, 30);
+  assert.equal(snap.nextState.snapArmed, false);
+
+  const fc = makeFrameClock();
+  const tracker = createQuestHeadTracker({
+    now: fc.now,
+    schedule: fc.clock.schedule,
+    cancel: fc.clock.cancel,
+    entries: () => 1,
+    refSpaceEpoch: () => 1,
+  });
+  const session = createQuestArenaSession(fc.clock, tracker, { cpuEnabled: false });
+  for (let i = 0; i < 8; i++) {
+    tracker.onCameraTransform(makeHeadViroPose(180, 0, 0, [0, 1.5, 0]));
+    fc.stepFrame(16);
+  }
+  assert.equal(session.solo(), true);
+  const open = session.getSnapshot();
+  tracker.calibrateForSolo(open.transforms.blue);
+  for (const asset of ['arena', 'blue', 'red']) {
+    session.assetLoaded(open.lease, open.token, open.placementVersion, asset);
+  }
+  assert.equal(session.ready().started, true);
+  for (let i = 0; i < 300 && session.getSnapshot().stage !== 'fighting'; i++) {
+    tracker.onCameraTransform(makeHeadViroPose(180, 0, 0, [0, 1.5, 0]));
+    session.stepExternalFrame(1 / 72);
+  }
+  assert.equal(session.getSnapshot().stage, 'fighting');
+  assert.equal(session.getSnapshot().presentation, 'eyes');
+  const yawBefore = tracker.getLiveHeadState().calibration.yaw;
+  const held = makeSample({ seq: 20, stick: [0, 0], refEpoch: 1 });
+  held.right.thumbstick.x = 1;
+  session.setInputState(held, 'live');
+  assert.equal(tracker.getLiveHeadState().calibration.yaw, yawBefore);
+  tracker.onCameraTransform(makeHeadViroPose(180, 0, 0, [0, 1.5, 0]));
+  session.stepExternalFrame(0.05);
+  near(wrap180(tracker.getLiveHeadState().calibration.yaw - yawBefore), 6, 1e-6);
+  session.dispose();
+  tracker.dispose();
+});
+
+test('Meta unfocus pauses once after a focused live sample and refreshes the pause pose', () => {
+  const fc = makeFrameClock();
+  let epoch = 1;
+  const tracker = createQuestHeadTracker({
+    now: fc.now,
+    schedule: fc.clock.schedule,
+    cancel: fc.clock.cancel,
+    entries: () => 1,
+    refSpaceEpoch: () => epoch,
+  });
+  const session = createQuestArenaSession(fc.clock, tracker, { cpuEnabled: false });
+  const look = (yaw, position) => {
+    tracker.onCameraTransform(makeHeadViroPose(yaw, 0, 0, position));
+  };
+  for (let i = 0; i < 8; i++) {
+    look(180, [0, 1.5, 0]);
+    fc.stepFrame(16);
+  }
+  assert.equal(session.solo(), true);
+  const open = session.getSnapshot();
+  tracker.calibrateForSolo(open.transforms.blue);
+  for (const asset of ['arena', 'blue', 'red']) {
+    session.assetLoaded(open.lease, open.token, open.placementVersion, asset);
+  }
+
+  const push = (seq, status, extra = {}) => {
+    const sample = makeSample({
+      seq,
+      refEpoch: epoch,
+      focused: extra.focused ?? true,
+    });
+    sample.generation = extra.generation;
+    session.setInputState(sample, status);
+  };
+
+  push(1, 'live', { generation: 1 });
+  push(2, 'unfocused', { generation: 1, focused: false });
+  assert.equal(session.getSnapshot().paused, false);
+  assert.equal(session.getSnapshot().stage, 'lobby');
+
+  assert.equal(session.ready().reason, 'started');
+  assert.equal(session.getSnapshot().stage, 'countdown');
+  assert.equal(session.getSnapshot().presentation, 'side');
+
+  push(3, 'unfocused', { generation: 2, focused: false });
+  assert.equal(session.getSnapshot().paused, false);
+  push(4, 'live', { generation: 2, focused: false });
+  assert.equal(session.getSnapshot().paused, false);
+  push(5, 'live', { generation: 2, focused: true });
+  assert.equal(session.getSnapshot().paused, false);
+
+  const hud = session.getSnapshot().combatHud;
+  assert.ok(hud);
+  assert.equal(hud.stage, 'countdown');
+  assert.equal(hud.countdownActive, true);
+  assert.equal(hud.roundNumber, 1);
+  assert.equal(session.getSnapshot().introActive, true);
+  assert.equal(hud.announcement, null);
+  assert.deepEqual(hud.wins, { blue: 0, red: 0 });
+  assert.equal(typeof hud.countdown, 'number');
+
+  push(6, 'live', { generation: 2, focused: false });
+  assert.equal(session.getSnapshot().paused, false);
+  push(7, 'unfocused', { generation: 2, focused: false });
+  assert.equal(session.getSnapshot().paused, true);
+  assert.equal(session.getSnapshot().combatHud, null);
+
+  look(90, [0.4, 1.4, -0.3]);
+  fc.stepFrame(16);
+  push(8, 'live', { generation: 2, focused: true });
+  assert.equal(session.getSnapshot().paused, true);
+  assert.deepEqual(session.getSnapshot().pauseCalibration.origin, [0.4, 1.4, -0.3]);
+  near(session.getSnapshot().pauseCalibration.yaw, 90, 1e-6);
+
+  epoch = 2;
+  look(180, [0.1, 1.5, 0.2]);
+  assert.deepEqual(session.getSnapshot().pauseCalibration.origin, [0.4, 1.4, -0.3]);
+  look(45, [0.25, 1.45, -0.15]);
+  assert.deepEqual(session.getSnapshot().pauseCalibration.origin, [0.25, 1.45, -0.15]);
+  near(session.getSnapshot().pauseCalibration.yaw, 45, 1e-6);
+  assert.equal(session.ready().reason, 'resumed');
+  assert.equal(session.getSnapshot().paused, false);
+  session.dispose();
+  tracker.dispose();
+});
+
+test('Round 2 and rematch countdown re-anchors once, retries while stale, and freezes analog movement', () => {
+  const fc = makeFrameClock();
+  let epoch = 1;
+  const tracker = createQuestHeadTracker({
+    now: fc.now,
+    schedule: fc.clock.schedule,
+    cancel: fc.clock.cancel,
+    entries: () => 1,
+    refSpaceEpoch: () => epoch,
+  });
+  const calibrates = [];
+  tracker.subscribeLive((event) => {
+    if (event === 'calibrate') calibrates.push(tracker.getSnapshot().calibration.origin.slice());
+  });
+  const session = createQuestArenaSession(fc.clock, tracker, {
+    cpuEnabled: false,
+    health: 8,
+    spawn: QUEST_ARENA_RULES.separation / 2,
+    punchHitstop: 0,
+  });
+  const poseA = [0, 1.5, 0];
+  const poseB = [0.3, 1.4, -0.2];
+  const poseC = [0.15, 1.35, 0.25];
+  const poseD = [-0.2, 1.55, 0.1];
+  const poseE = [0.55, 1.25, -0.35];
+  let head = { yaw: 180, position: poseA };
+  const feed = () => {
+    tracker.onCameraTransform(makeHeadViroPose(head.yaw, 0, 0, head.position));
+  };
+  for (let i = 0; i < 8; i++) {
+    feed();
+    fc.stepFrame(16);
+  }
+  assert.equal(session.solo(), true);
+  const open = session.getSnapshot();
+  tracker.calibrateForSolo(open.transforms.blue);
+  for (const asset of ['arena', 'blue', 'red']) {
+    session.assetLoaded(open.lease, open.token, open.placementVersion, asset);
+  }
+  const originA = tracker.getSnapshot().calibration.origin.slice();
+  const yawA = tracker.getSnapshot().calibration.yaw;
+  calibrates.length = 0;
+
+  assert.equal(session.ready().started, true);
+  session.stepExternalFrame(1 / 60);
+  const match = session.getMatch();
+  assert.equal(match.getSnapshot().stage, 'countdown');
+  assert.ok(match.getSnapshot().roundId < 2);
+  assert.equal(calibrates.length, 0);
+
+  const walkHead = (yaw, position) => {
+    const startYaw = head.yaw;
+    const start = head.position;
+    const yawDelta = wrap180(yaw - startYaw);
+    const distanceM = Math.hypot(
+      position[0] - start[0],
+      position[1] - start[1],
+      position[2] - start[2]
+    );
+    const steps = Math.max(8, Math.ceil(Math.abs(yawDelta) / 8), Math.ceil(distanceM / 0.02));
+    for (let s = 1; s <= steps; s++) {
+      const k = s / steps;
+      head = {
+        yaw: wrap180(startYaw + yawDelta * k),
+        position: [
+          start[0] + (position[0] - start[0]) * k,
+          start[1] + (position[1] - start[1]) * k,
+          start[2] + (position[2] - start[2]) * k,
+        ],
+      };
+      feed();
+      fc.stepFrame(16);
+    }
+  };
+  // A physical walk during Round 1 must not re-anchor or confirm a sample-jump recenter.
+  // Return to the calibrated pose before the punch so combat yaw still faces red.
+  walkHead(20, poseB);
+  assert.deepEqual(tracker.getSnapshot().calibration.origin, originA);
+  assert.equal(tracker.getSnapshot().calibration.yaw, yawA);
+  walkHead(yawA, poseA);
+  assert.deepEqual(tracker.getSnapshot().calibration.origin, originA);
+  assert.equal(tracker.getSnapshot().calibration.yaw, yawA);
+
+  const until = (predicate, { max = 1500, feedHead = true } = {}) => {
+    for (let i = 0; i < max && !predicate(); i++) {
+      if (feedHead) feed();
+      for (const id of ['blue', 'red']) {
+        session.animationApplied(id, match.getSnapshot()[id].animationId);
+      }
+      session.stepExternalFrame(1 / 60);
+    }
+    assert.ok(predicate());
+  };
+  until(() => match.getSnapshot().stage === 'fighting');
+  assert.deepEqual(tracker.getSnapshot().calibration.origin, originA);
+  assert.equal(tracker.getSnapshot().calibration.yaw, yawA);
+  assert.equal(calibrates.length, 0);
+
+  assert.equal(match.attack('punch'), true);
+  until(
+    () =>
+      match.getSnapshot().stage === 'intermission' ||
+      (match.getSnapshot().stage === 'countdown' && match.getSnapshot().roundId >= 2)
+  );
+  assert.deepEqual(tracker.getSnapshot().calibration.origin, originA);
+
+  fc.stepFrame(QUEST_HEAD_SAMPLE_STALE_MS + 20);
+  until(() => match.getSnapshot().stage === 'countdown' && match.getSnapshot().roundId >= 2, {
+    feedHead: false,
+  });
+  assert.deepEqual(tracker.getSnapshot().calibration.origin, originA);
+  assert.equal(calibrates.length, 0);
+
+  head = { yaw: -15, position: poseC };
+  feed();
+  session.stepExternalFrame(1 / 60);
+  assert.deepEqual(tracker.getSnapshot().calibration.origin, poseC);
+  near(tracker.getSnapshot().calibration.yaw, -15, 1e-6);
+  assert.equal(calibrates.length, 1);
+  const blue = session.getLiveTransforms().blue;
+  assert.deepEqual(tracker.getSnapshot().anchor, { x: blue.x, z: blue.z, yaw: blue.yaw });
+
+  walkHead(40, poseD);
+  assert.deepEqual(tracker.getSnapshot().calibration.origin, poseC);
+  assert.equal(calibrates.length, 1);
+
+  const stuck = makeSample({ seq: 40, stick: [0, -1], refEpoch: epoch });
+  const frozen = { ...session.getLiveTransforms().blue };
+  session.setInputState(stuck, 'live');
+  for (let i = 0; i < 8; i++) {
+    feed();
+    session.stepExternalFrame(1 / 60);
+  }
+  near(session.getLiveTransforms().blue.x, frozen.x, 1e-6);
+  near(session.getLiveTransforms().blue.z, frozen.z, 1e-6);
+  assert.equal(session.getLocomotion().active, false);
+
+  const roundHud = session.getSnapshot().combatHud;
+  assert.equal(roundHud.countdownActive, true);
+  assert.equal(roundHud.roundNumber, 2);
+  assert.equal(roundHud.announcement.key, 'round2');
+  assert.deepEqual(roundHud.wins, { blue: 1, red: 0 });
+
+  epoch = 2;
+  head = { yaw: 0, position: [1.2, 1.5, 1.2] };
+  feed();
+  assert.equal(tracker.getLiveHeadState().recentering, true);
+  assert.deepEqual(tracker.getSnapshot().calibration.origin, poseC);
+  head = { yaw: 70, position: poseE };
+  feed();
+  assert.equal(tracker.getLiveHeadState().recentering, false);
+  assert.deepEqual(tracker.getSnapshot().calibration.origin, poseE);
+  near(tracker.getSnapshot().calibration.yaw, 70, 1e-6);
+  assert.equal(calibrates.length, 2);
+  fc.stepFrame(16);
+  feed();
+
+  until(() => match.getSnapshot().stage === 'fighting');
+  const atFight = { ...session.getLiveTransforms().blue };
+  for (let i = 0; i < 6; i++) {
+    fc.stepFrame(16);
+    feed();
+    session.setInputState(makeSample({ seq: 50 + i, stick: [0, -1], refEpoch: epoch }), 'live');
+    session.stepExternalFrame(1 / 60);
+  }
+  near(session.getLiveTransforms().blue.x, atFight.x, 1e-6);
+  near(session.getLiveTransforms().blue.z, atFight.z, 1e-6);
+  session.setInputState(makeSample({ seq: 80, stick: [0, 0], refEpoch: epoch }), 'live');
+  session.setInputState(makeSample({ seq: 81, stick: [0, -1], refEpoch: epoch }), 'live');
+  for (let i = 0; i < 8; i++) {
+    fc.stepFrame(16);
+    feed();
+    session.stepExternalFrame(1 / 60);
+  }
+  assert.ok(
+    Math.hypot(
+      session.getLiveTransforms().blue.x - atFight.x,
+      session.getLiveTransforms().blue.z - atFight.z
+    ) > 0.001
+  );
+  assert.equal(calibrates.length, 2);
+  session.dispose();
+  tracker.dispose();
 });

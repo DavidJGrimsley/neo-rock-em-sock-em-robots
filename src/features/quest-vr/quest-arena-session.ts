@@ -29,6 +29,7 @@ import {
   gameplayHeadPose,
   yawFromForward,
   type Calibration,
+  type RigAnchor,
 } from './quest-head-rig.ts';
 import {
   questHeadTracker,
@@ -74,23 +75,24 @@ export const QUEST_LEAVING = 'Leaving the headset…';
  *   `Fight_Arena.glb` inner rope/post edge (`0.22326`), keeping a 180-degree turned
  *   eye anchor (`0.205 + 0.01522 = 0.22022`) inside the ropes while freeing ~0.48 m
  *   of ring space compared to phone AR (`0.175`).
- * - `separation: 0.065`: 1.04 m origin-to-origin at 16x VR scale, putting the
- *   opponent's head front at 0.349 m and head center at 0.595 m ahead of the
- *   wearer's eyes (0.675 m from shoulders) so a natural standing jab reaches
- *   the opponent's face and Stage 06 head/chest targets without leaning, while
- *   still preserving >= 0.149 m eye-to-idle-head clearance at full +0.20 m
- *   forward lean, >= 0.028 m chest-to-guard-glove clearance, >= 0.23 m walking
- *   toe-to-toe clearance, and `Combo_Punch` (`<= 0.114`) / AI reach (`0.095`).
+ * - `separation: 0.090`: origin-to-origin gap. The CPU holds at preferred range
+ *   0.096 ± 0.006, which sits inside punch reach 0.114, so Red closes into
+ *   range instead of camping outside it. Punch contact sweeps use stock
+ *   `Combo_Punch` clips. Quest uppercuts may use `_Q` samples plus
+ *   `uppercutContactPadding`.
+ * - `reach: 0.114` / `uppercutReach: 0.096`.
  * - `stableFacing: true`: keeps player ring/body yaw fixed without opponent-orbit
  *   auto-turning while `QuestArenaSession` translates left-stick inputs into
  *   view-relative horizontal movement from live headset yaw.
  */
 export const QUEST_ARENA_RULES = {
   boundary: 0.205,
-  separation: 0.065,
-  reach: 0.095,
-  uppercutReach: 0.073,
+  separation: 0.09,
+  reach: 0.114,
+  uppercutReach: 0.096,
   uppercutActiveEnd: 0.68,
+  questAttackClipSuffix: '_Q',
+  uppercutContactPadding: 0.016,
   uppercutWindow: QUEST_TUNING.cpu.uppercutWindow,
   cpuPreferredRange: QUEST_TUNING.cpu.preferredRange,
   cpuMinimumRange: QUEST_TUNING.cpu.minimumRange,
@@ -144,10 +146,19 @@ export const QUEST_ARENA_RULES = {
   cpuReaction: QUEST_TUNING.cpu.reaction,
   cpuGuardReaction: QUEST_TUNING.cpu.guardReaction,
   cpuRewardReaction: QUEST_TUNING.cpu.rewardReaction,
+  questImmediateBlueContact: true,
+  cpuGuardHoldSeconds: QUEST_TUNING.cpu.guardHoldSeconds ?? 0.8,
 } as const;
 const sessionLease = 1;
 const MAX_STEP_DT_S = 0.05;
 const MAX_FRAME_DT_S = 0.1;
+const QUEST_MENU_ANCHOR_PAGES: readonly QuestMenuPage[] = [
+  'menu',
+  'settings',
+  'ring',
+  'pause',
+  'result',
+];
 
 export type QuestReadyReason =
   'no-match' | 'loading' | 'started' | 'resumed' | 'rematched' | 'active';
@@ -180,6 +191,10 @@ export interface QuestArenaView {
   paused: boolean;
   appActive: boolean;
   pauseCalibration: Calibration | null;
+  /** Upright yaw-only anchor for every headset menu. Null while no menu is showing. */
+  menuAnchor: Calibration | null;
+  canRematch: boolean;
+  wins: { blue: number; red: number };
   menuVisible: boolean;
   menuButtonAvailable: boolean | null;
   message: string | null;
@@ -271,12 +286,7 @@ function menuLines(
         : []),
     ];
   }
-  if (stage === 'finished') {
-    if (outcome === 'blue') return ['You won! Select Rematch to fight again.'];
-    if (outcome === 'red') return ['Red Mike won. Select Rematch to fight again.'];
-    if (outcome === 'draw') return ['Draw! Select Rematch to fight again.'];
-    return ['Match finished. Select Rematch to fight again.'];
-  }
+  if (stage === 'finished') return [];
   if (stage === 'fighting')
     return [
       'Fight active. Punch, uppercut when ready, raise both hands to guard, duck or weave, and use the left thumbstick + A to move or dash.',
@@ -290,6 +300,7 @@ export interface QuestArenaHeadSource {
   getSnapshot?: () => { calibration: Calibration };
   subscribeLive?: (listener: (event: QuestHeadLiveEvent) => void) => () => void;
   applyTurnDelta?: (deltaYawDeg: number) => void;
+  reanchorForRound?: (anchor: RigAnchor) => boolean;
 }
 
 function noopHapticTrigger() {
@@ -345,10 +356,21 @@ export function createQuestArenaSession(
     menuAvailable: null,
   };
   let turnTriggerState: QuestTurnTriggerState = { snapArmed: false };
+  let hasFocusedLiveSample = false;
+  let focusLatchGeneration: number | null = null;
+  let awaitingPausePoseRefresh = false;
+  let roundAnchorRoundId: number | null = null;
+  let roundAnchorSettled = false;
+  let roundAnchorResets = 0;
+  let syncingRoundAnchor = false;
   let lastActionSample: QuestInputSample | null = null;
   let locomotionNeedsNeutral = false;
   let paused = false;
   let pauseCalibration: Calibration | null = null;
+  let menuAnchor: Calibration | null = null;
+  let lastValidMenuYaw: number | null = null;
+  let anchoredMenuPage: QuestMenuPage | null = null;
+  let awaitingMenuAnchorRefresh = false;
   let settings: QuestUserSettings = { ...DEFAULT_QUEST_SETTINGS };
   try {
     settings.movementMode = normalizeQuestMovementMode(movementPreference?.read());
@@ -356,10 +378,28 @@ export function createQuestArenaSession(
     // Missing or corrupt native preferences must never prevent entering the arena.
   }
   let damageTintOpacity = 0;
-  let damageTintFadePerSecond = 0;
+  let damageVignette: {
+    phase: 'rise' | 'hold' | 'fade' | 'launch';
+    phaseMs: number;
+    riseFrom: number;
+    peak: number;
+    holdMs: number;
+    fadeMs: number;
+  } | null = null;
   const feedbackStream = new QuestCombatFeedbackStream();
   const feedbackListeners = new Set<(event: QuestCombatFeedbackEvent) => void>();
   let view: QuestArenaView = emptyView();
+  if (computeMenuVisible(null)) {
+    const openedHead = readHeadState();
+    rememberHorizontalYaw(openedHead);
+    // A fresh open may look straight down and still uses calibration yaw.
+    // A stale sample must not lock the menu; the first upright pose latches later.
+    if (isHeadSampleFresh(openedHead) && openedHead.sample) {
+      menuAnchor = captureUprightMenuAnchor(openedHead);
+      anchoredMenuPage = page;
+    }
+    view = emptyView();
+  }
   const listeners = new Set<() => void>();
   const frameListeners = new Set<(dtSeconds: number) => void>();
 
@@ -461,7 +501,8 @@ export function createQuestArenaSession(
   function buildCombatHud(
     snapshot: ReturnType<ArenaMatch['getSnapshot']>
   ): QuestCombatHudState | null {
-    if (!match || presentation !== 'eyes') return null;
+    if (!match) return null;
+    if (snapshot.stage !== 'countdown' && presentation !== 'eyes') return null;
     const telemetry = match.getQuestCombatTelemetry();
     const blue = snapshot.blue;
     const red = snapshot.red;
@@ -506,7 +547,7 @@ export function createQuestArenaSession(
       opponentGuardState: red.guardState,
       opponentMode: red.mode,
       opponentAiState: telemetry.redAiState,
-      inPunchRange: telemetry.distance <= telemetry.reach + 0.002,
+      inPunchRange: telemetry.distance <= telemetry.reach,
       inUppercutRange: telemetry.distance <= telemetry.uppercutReach + 0.002,
       evadeStatus,
       evadeKind: lastEvadeKind,
@@ -522,6 +563,15 @@ export function createQuestArenaSession(
           }
         : null,
       event: activeHudEvent,
+      announcement: snapshot.announcement
+        ? { id: snapshot.announcement.id, key: snapshot.announcement.key }
+        : null,
+      countdown: snapshot.countdown,
+      roundNumber: snapshot.announcement?.key.startsWith('round')
+        ? Number(snapshot.announcement.key.slice(5))
+        : Math.max(1, snapshot.roundId || snapshot.wins.blue + snapshot.wins.red + 1),
+      wins: { blue: snapshot.wins.blue, red: snapshot.wins.red },
+      countdownActive: snapshot.stage === 'countdown',
     };
   }
 
@@ -552,6 +602,9 @@ export function createQuestArenaSession(
       paused,
       appActive,
       pauseCalibration: null,
+      menuAnchor,
+      canRematch: false,
+      wins: { blue: 0, red: 0 },
       menuVisible: computeMenuVisible(null),
       menuButtonAvailable: pauseTriggerState.menuAvailable,
       message: null,
@@ -698,6 +751,63 @@ export function createQuestArenaSession(
     gestureClassifier.updateFrame(nextFrame);
   }
 
+  function rememberHorizontalYaw(head: QuestHeadStateSnapshot) {
+    const sample = head.sample;
+    if (!sample || !isHeadSampleFresh(head)) return;
+    const yaw = yawFromForward(sample.forward);
+    if (yaw !== null) lastValidMenuYaw = yaw;
+  }
+
+  function captureUprightMenuAnchor(
+    head: QuestHeadStateSnapshot,
+    requireFresh = true
+  ): Calibration {
+    const baseCal = fullCalibrationFromHeadState(head) ?? DEFAULT_CALIBRATION;
+    const sample = head.sample;
+    const sampleOk =
+      !!sample &&
+      Number.isFinite(sample.t) &&
+      Array.isArray(sample.position) &&
+      sample.position.length >= 3 &&
+      sample.position.slice(0, 3).every(Number.isFinite) &&
+      (!requireFresh || isHeadSampleFresh(head));
+    const lookYaw = sampleOk && sample ? yawFromForward(sample.forward) : null;
+    if (lookYaw !== null) lastValidMenuYaw = lookYaw;
+    const yaw = lookYaw ?? lastValidMenuYaw ?? baseCal.yaw;
+    const origin = sampleOk && sample ? sample.position : baseCal.origin;
+    return {
+      ...baseCal,
+      origin: [origin[0], origin[1], origin[2]],
+      yaw,
+    };
+  }
+
+  function menuAnchorVisible(stage: string | null) {
+    return computeMenuVisible(stage) && QUEST_MENU_ANCHOR_PAGES.includes(page);
+  }
+
+  function syncDisplayedMenuAnchor() {
+    const stage = match?.getSnapshot().stage ?? null;
+    if (!menuAnchorVisible(stage)) {
+      menuAnchor = null;
+      anchoredMenuPage = null;
+      awaitingMenuAnchorRefresh = false;
+      return;
+    }
+    if (menuAnchor !== null && anchoredMenuPage === page) return;
+    const head = readHeadState();
+    rememberHorizontalYaw(head);
+    const sample = head.sample;
+    const uprightYaw = sample && isHeadSampleFresh(head) ? yawFromForward(sample.forward) : null;
+    if (uprightYaw === null) {
+      // Stale or non-upright fallback must not lock this page's card in place.
+      if (anchoredMenuPage !== page) menuAnchor = null;
+      return;
+    }
+    menuAnchor = captureUprightMenuAnchor(head);
+    anchoredMenuPage = page;
+  }
+
   function capturePauseCalibration(head: QuestHeadStateSnapshot): Calibration {
     const baseCal = fullCalibrationFromHeadState(head) ?? DEFAULT_CALIBRATION;
     const lookYaw = head.sample ? yawFromForward(head.sample.forward) : null;
@@ -730,7 +840,7 @@ export function createQuestArenaSession(
     locomotion = { advance: 0, strafe: 0, active: false, magnitude: 0 };
     turnTriggerState = { snapArmed: false };
     pauseTriggerState = { ...pauseTriggerState, armed: false };
-    damageTintOpacity = 0;
+    clearDamageVignette();
     activeHudEvent = null;
     lastEvadeKind = null;
     neutralizeDash();
@@ -957,6 +1067,7 @@ export function createQuestArenaSession(
 
   function recomputeLocomotion() {
     const head = readHeadState();
+    rememberHorizontalYaw(head);
     const resets =
       typeof head.referenceResets === 'number' ? head.referenceResets : lastReferenceResets;
     if (resets !== lastReferenceResets) {
@@ -1025,10 +1136,23 @@ export function createQuestArenaSession(
         recenterNeutral = true;
         recenterSampleT = head.sample?.t ?? null;
         recenterInputSeq = latestInput.sample?.seq ?? null;
-        if (paused) pauseCalibration = capturePauseCalibration(head);
+        rememberHorizontalYaw(head);
+        const menuShown = menuAnchorVisible(match?.getSnapshot().stage ?? null);
+        if (menuShown) {
+          menuAnchor = captureUprightMenuAnchor(head, false);
+          anchoredMenuPage = page;
+        }
+        if (paused && isHeadSampleFresh(head)) pauseCalibration = capturePauseCalibration(head);
+        const orientSnap = match?.getSnapshot();
+        if (orientSnap && !paused && !menuShown) syncRoundOrientation(orientSnap);
       }
       neutralizeCombatGestures(head);
-      if (paused) publish();
+      if (
+        paused ||
+        (event === 'recenter' && menuAnchorVisible(match?.getSnapshot().stage ?? null))
+      ) {
+        publish();
+      }
     } else if (event === 'turn') {
       updateGestureFrameForTurn(head);
     } else if (event === 'calibrate') {
@@ -1040,6 +1164,59 @@ export function createQuestArenaSession(
     }
     recomputeLocomotion();
   });
+
+  function resetRoundCarryState() {
+    locomotion = { advance: 0, strafe: 0, active: false, magnitude: 0 };
+    locomotionNeedsNeutral = true;
+    bodyTracker = createQuestFirstPersonBodyTrackerState();
+    desiredGuardHeld = false;
+    guardNeedsPhysicalRelease = false;
+    dispatchedGuardHeld = false;
+    dispatchedGuardRoundId = null;
+    dashTriggerState = { armed: false };
+    match?.cancelDash();
+    turnTriggerState = { snapArmed: false };
+    activeHudEvent = null;
+    hudEventExpiresAt = 0;
+    lastEvadeKind = null;
+    clearDamageVignette();
+    feedbackStream.reset();
+    neutralizeCombatGestures();
+    const roundId = match?.getSnapshot().roundId;
+    if (roundId !== undefined) {
+      match?.setAnalogMovement({ advance: 0, strafe: 0 }, roundId);
+      match?.setHeadEvasion(null, roundId);
+    }
+  }
+
+  function syncRoundOrientation(
+    snapshot: ReturnType<ArenaMatch['getSnapshot']> | null | undefined
+  ) {
+    if (syncingRoundAnchor || disposed || !snapshot || paused || leaving) return;
+    if (snapshot.stage !== 'countdown' || snapshot.roundId < 2) return;
+    syncingRoundAnchor = true;
+    try {
+      if (roundAnchorRoundId !== snapshot.roundId) {
+        roundAnchorRoundId = snapshot.roundId;
+        roundAnchorSettled = false;
+        roundAnchorResets = readHeadState().referenceResets ?? 0;
+        resetRoundCarryState();
+      }
+      const resets = readHeadState().referenceResets ?? 0;
+      if (resets !== roundAnchorResets) {
+        roundAnchorResets = resets;
+        roundAnchorSettled = false;
+      }
+      if (roundAnchorSettled) return;
+      const reanchor = headSource.reanchorForRound;
+      if (typeof reanchor !== 'function' || !match) return;
+      const blue = match.getTransform('blue');
+      const blueSpawn: RigAnchor = { x: blue.x, z: blue.z, yaw: blue.yaw };
+      roundAnchorSettled = reanchor(blueSpawn) === true;
+    } finally {
+      syncingRoundAnchor = false;
+    }
+  }
 
   function publish() {
     const snapshot = match?.getSnapshot();
@@ -1059,6 +1236,10 @@ export function createQuestArenaSession(
       neutralizePausedInput();
       notifyFrame(0);
     }
+    if (snapshot?.stage === 'finished' || page === 'result') clearDamageVignette();
+    rememberHorizontalYaw(readHeadState());
+    syncDisplayedMenuAnchor();
+    if (!paused) syncRoundOrientation(snapshot);
     if (
       !match ||
       !snapshot ||
@@ -1107,6 +1288,9 @@ export function createQuestArenaSession(
             paused,
             appActive,
             pauseCalibration,
+            menuAnchor,
+            canRematch: snapshot.canRematch,
+            wins: { blue: snapshot.wins.blue, red: snapshot.wins.red },
             menuVisible: computeMenuVisible(snapshot.stage),
             menuButtonAvailable: pauseTriggerState.menuAvailable,
             message: snapshot.message,
@@ -1122,19 +1306,14 @@ export function createQuestArenaSession(
             animationsRunning: snapshot.animationsRunning && snapshot.impactPauseRemaining === 0,
             outcome: snapshot.outcome,
             lastReady,
-            lines: [
-              ...menuLines(
-                page,
-                snapshot.stage,
-                acknowledged,
-                leaving,
-                snapshot.outcome,
-                pauseTriggerState.menuAvailable
-              ),
-              ...(snapshot.stage === 'finished' && !snapshot.canRematch && !leaving
-                ? ['Rematch unlocks after the result announcement.']
-                : []),
-            ],
+            lines: menuLines(
+              page,
+              snapshot.stage,
+              acknowledged,
+              leaving,
+              snapshot.outcome,
+              pauseTriggerState.menuAvailable
+            ),
             presentation,
             introActive: intro !== null,
             combatHud: paused || page === 'pause' ? null : buildCombatHud(snapshot),
@@ -1245,7 +1424,7 @@ export function createQuestArenaSession(
           emitHudEvent('guard-break', 'CPU GUARD BROKEN!', 'positive', 1.1);
         } else {
           emitHudEvent('player-guard-break', 'GUARD BROKEN!', 'danger', 1.15);
-          flashDamage(QUEST_TUNING.damageVignette.guardBreakOpacity);
+          flashDamage(QUEST_TUNING.damageVignette.guardBreakOpacity, true);
         }
       } else if (evt.kind === 'PLAYER_RECEIVED_HIT' || evt.kind === 'HEAVY_STAGGER') {
         emitHudEvent('took-hit', uppercut ? 'HIT BY UPPERCUT!' : 'TOOK HIT!', 'danger', 1.0);
@@ -1270,10 +1449,119 @@ export function createQuestArenaSession(
     }
   }
 
-  function flashDamage(opacity: number) {
-    if (!settings.damageTintEnabled || opacity < damageTintOpacity) return;
-    damageTintOpacity = opacity;
-    damageTintFadePerSecond = opacity / (QUEST_TUNING.damageVignette.fadeDurationMs / 1000);
+  function clearDamageVignette() {
+    damageTintOpacity = 0;
+    damageVignette = null;
+  }
+
+  function smoothstep01(t: number) {
+    const u = Math.max(0, Math.min(1, t));
+    return u * u * (3 - 2 * u);
+  }
+
+  function flashDamage(opacity: number, heavy = false) {
+    if (!settings.damageTintEnabled || !(opacity > 0) || damageVignette?.phase === 'launch') return;
+    const spec = QUEST_TUNING.damageVignette;
+    const current = damageTintOpacity;
+    const peak = Math.max(current, opacity);
+    const useHeavyTiming = heavy || peak > spec.ordinaryOpacity + 1e-4;
+    const windows = {
+      holdMs: useHeavyTiming ? spec.heavyHoldDurationMs : spec.holdDurationMs,
+      fadeMs: useHeavyTiming ? spec.heavyFadeDurationMs : spec.fadeDurationMs,
+    };
+    if (current + 1e-4 >= peak) {
+      damageVignette = {
+        phase: 'hold',
+        phaseMs: 0,
+        riseFrom: current,
+        peak,
+        holdMs: windows.holdMs,
+        fadeMs: windows.fadeMs,
+      };
+      damageTintOpacity = current;
+      return;
+    }
+    damageVignette = {
+      phase: 'rise',
+      phaseMs: 0,
+      riseFrom: current,
+      peak,
+      holdMs: windows.holdMs,
+      fadeMs: windows.fadeMs,
+    };
+  }
+
+  function syncDamageVignetteLaunch(airborne: boolean) {
+    if (!settings.damageTintEnabled) return;
+    if (!airborne) {
+      if (damageVignette?.phase === 'launch') damageVignette.phase = 'fade';
+      return;
+    }
+    if (damageVignette?.phase === 'launch') return;
+    const { heavyOpacity, heavyFadeDurationMs } = QUEST_TUNING.damageVignette;
+    const peak = Math.max(damageTintOpacity, heavyOpacity);
+    damageTintOpacity = peak;
+    damageVignette = {
+      phase: 'launch',
+      phaseMs: 0,
+      riseFrom: peak,
+      peak,
+      holdMs: 0,
+      fadeMs: heavyFadeDurationMs,
+    };
+  }
+
+  function advanceDamageVignette(dtSeconds: number) {
+    if (!damageVignette || !(dtSeconds > 0)) return;
+    let ms = dtSeconds * 1000;
+    const riseMs = QUEST_TUNING.damageVignette.riseDurationMs;
+    while (damageVignette && damageVignette.phase !== 'launch' && ms > 1e-4) {
+      const env = damageVignette;
+      if (env.phase === 'rise') {
+        const dur = Math.max(0, riseMs);
+        if (dur <= 0) {
+          damageTintOpacity = env.peak;
+          env.phase = 'hold';
+          env.phaseMs = 0;
+          continue;
+        }
+        const step = Math.min(ms, Math.max(0, dur - env.phaseMs));
+        env.phaseMs += step;
+        ms -= step;
+        damageTintOpacity =
+          env.riseFrom + (env.peak - env.riseFrom) * smoothstep01(env.phaseMs / dur);
+        if (env.phaseMs + 1e-4 >= dur) {
+          damageTintOpacity = env.peak;
+          env.phase = 'hold';
+          env.phaseMs = 0;
+        }
+      } else if (env.phase === 'hold') {
+        const dur = Math.max(0, env.holdMs);
+        const step = Math.min(ms, Math.max(0, dur - env.phaseMs));
+        env.phaseMs += step;
+        ms -= step;
+        damageTintOpacity = env.peak;
+        if (env.phaseMs + 1e-4 >= dur) {
+          env.phase = 'fade';
+          env.phaseMs = 0;
+        }
+      } else {
+        const dur = Math.max(0, env.fadeMs);
+        if (dur <= 0) {
+          clearDamageVignette();
+          break;
+        }
+        const step = Math.min(ms, Math.max(0, dur - env.phaseMs));
+        env.phaseMs += step;
+        ms -= step;
+        damageTintOpacity = env.peak * (1 - smoothstep01(env.phaseMs / dur));
+        if (env.phaseMs + 1e-4 >= dur) clearDamageVignette();
+      }
+    }
+  }
+
+  function tickMatch(active: ArenaMatch, activeToken: number, dt: number) {
+    active.tick(activeToken, dt, { holdRoundCue: intro !== null });
   }
 
   function advanceSessionDt(token: number, rawDtSeconds: number) {
@@ -1285,12 +1573,12 @@ export function createQuestArenaSession(
       const stepDt = Math.min(MAX_STEP_DT_S, remaining);
       remaining -= stepDt;
       hudClockS += stepDt;
-      if (damageTintOpacity > 0) {
-        damageTintOpacity = Math.max(0, damageTintOpacity - damageTintFadePerSecond * stepDt);
-      }
+      advanceDamageVignette(stepDt);
       if (activeHudEvent && hudClockS >= hudEventExpiresAt) {
         activeHudEvent = null;
       }
+      const orientSnap = match?.getSnapshot();
+      if (orientSnap) syncRoundOrientation(orientSnap);
       const head = recomputeLocomotion();
       if (
         settings.turnMode === 'smooth' &&
@@ -1320,7 +1608,7 @@ export function createQuestArenaSession(
         }
       }
       const before = match?.getTransform('blue') ?? null;
-      match?.tick(token, stepDt);
+      if (match) tickMatch(match, token, stepDt);
       if (match) {
         const impacts = match.takeImpacts().map(({ fighter, impact }) => ({
           ...impact,
@@ -1337,6 +1625,9 @@ export function createQuestArenaSession(
       }
       const after = match?.getTransform('blue') ?? null;
       const snapshot = match?.getSnapshot();
+      if (appActive && !paused && snapshot && isActiveMatchStage(snapshot.stage)) {
+        syncDamageVignetteLaunch(snapshot.blue.mode === 'launch' || (after?.lift ?? 0) > 0.002);
+      }
       const bodyActive = isBodyLocomotionActive(snapshot, head);
       let forwardSpeed = 0;
       let leftSpeed = 0;
@@ -1438,8 +1729,14 @@ export function createQuestArenaSession(
       menuAvailable: pauseTriggerState.menuAvailable,
     };
     turnTriggerState = { snapArmed: false };
+    hasFocusedLiveSample = false;
+    focusLatchGeneration = null;
+    awaitingPausePoseRefresh = false;
+    roundAnchorRoundId = null;
+    roundAnchorSettled = false;
+    roundAnchorResets = 0;
     locomotionNeedsNeutral = false;
-    damageTintOpacity = 0;
+    clearDamageVignette();
     feedbackStream.reset();
     desiredGuardHeld = false;
     guardNeedsPhysicalRelease = false;
@@ -1479,11 +1776,11 @@ export function createQuestArenaSession(
       if (snap.canReady) {
         const started = match.ready();
         if (started) {
+          beginViewpointIntro();
           const token = match.getSessionToken();
-          if (token !== null) match.tick(token, 1 / 60);
+          if (token !== null) tickMatch(match, token, 1 / 60);
           acknowledged = true;
           readyQueued = false;
-          beginViewpointIntro();
           startLoop();
           notifyFrame();
           return { called: true, started: true, reason: 'started' };
@@ -1500,7 +1797,7 @@ export function createQuestArenaSession(
       const started = match.rematch();
       if (started) {
         const token = match.getSessionToken();
-        if (token !== null) match.tick(token, 1 / 60);
+        if (token !== null) tickMatch(match, token, 1 / 60);
         acknowledged = true;
         readyQueued = false;
         spawnRoundKey = '';
@@ -1531,9 +1828,10 @@ export function createQuestArenaSession(
     if (!match.resume()) return false;
     neutralizePausedInput();
     const token = match.getSessionToken();
-    if (token !== null) match.tick(token, 1 / 60);
+    if (token !== null) tickMatch(match, token, 1 / 60);
     paused = false;
     pauseCalibration = null;
+    awaitingPausePoseRefresh = false;
     page = 'ring';
     menuFocused = false;
     acknowledged = true;
@@ -1584,7 +1882,7 @@ export function createQuestArenaSession(
           // Keep the current-session setting if native storage is unavailable.
         }
       }
-      if (!settings.damageTintEnabled) damageTintOpacity = 0;
+      if (!settings.damageTintEnabled) clearDamageVignette();
       if (partial.turnMode) turnTriggerState = { snapArmed: false };
       publish();
       return { ...settings };
@@ -1613,7 +1911,7 @@ export function createQuestArenaSession(
       const created = new ArenaMatch('solo', 3, undefined, {
         ...QUEST_ARENA_RULES,
         ...rulesOverride,
-      });
+      } as Partial<typeof ARENA_RULES>);
       unsubscribe = created.subscribe(() => publish());
       const token = created.attachSession(sessionLease);
       // Immersive VRActivity is already playable orientation and virtual ring; never assert AR tracking/placement.
@@ -1687,6 +1985,64 @@ export function createQuestArenaSession(
         if (fresh && nextSample) lastActionSample = nextSample;
         const inputStatus = status === 'live' && !fresh ? 'stale' : status;
         latestInput = { sample: nextSample, status: inputStatus };
+        const sampleGeneration =
+          nextSample && typeof nextSample.generation === 'number' ? nextSample.generation : null;
+        if (sampleGeneration !== null && sampleGeneration !== focusLatchGeneration) {
+          focusLatchGeneration = sampleGeneration;
+          hasFocusedLiveSample = false;
+        }
+        if (inputStatus === 'live' && nextSample?.focused === true) hasFocusedLiveSample = true;
+        const stageNow = match?.getSnapshot().stage ?? null;
+        const metaPause =
+          inputStatus === 'unfocused' &&
+          hasFocusedLiveSample &&
+          !paused &&
+          !leaving &&
+          isActiveMatchStage(stageNow);
+        if (metaPause) pauseActiveMatch();
+        if (inputStatus === 'unfocused' && menuAnchorVisible(match?.getSnapshot().stage ?? null)) {
+          awaitingMenuAnchorRefresh = true;
+        }
+        if (inputStatus === 'unfocused' && paused) {
+          awaitingPausePoseRefresh = true;
+          continue;
+        }
+        if (
+          awaitingMenuAnchorRefresh &&
+          inputStatus === 'live' &&
+          nextSample?.focused === true &&
+          menuAnchorVisible(match?.getSnapshot().stage ?? null)
+        ) {
+          const refreshHead = readHeadState();
+          const epochsMatch =
+            typeof nextSample.refEpoch !== 'number' ||
+            typeof refreshHead.refEpoch !== 'number' ||
+            nextSample.refEpoch === refreshHead.refEpoch;
+          if (epochsMatch && isHeadSampleFresh(refreshHead)) {
+            rememberHorizontalYaw(refreshHead);
+            menuAnchor = captureUprightMenuAnchor(refreshHead);
+            anchoredMenuPage = page;
+            awaitingMenuAnchorRefresh = false;
+            publish();
+          }
+        }
+        if (
+          paused &&
+          awaitingPausePoseRefresh &&
+          inputStatus === 'live' &&
+          nextSample?.focused === true
+        ) {
+          const refreshHead = readHeadState();
+          const epochsMatch =
+            typeof nextSample.refEpoch !== 'number' ||
+            typeof refreshHead.refEpoch !== 'number' ||
+            nextSample.refEpoch === refreshHead.refEpoch;
+          if (epochsMatch && isHeadSampleFresh(refreshHead)) {
+            pauseCalibration = capturePauseCalibration(refreshHead);
+            awaitingPausePoseRefresh = false;
+            publish();
+          }
+        }
         if (
           locomotionNeedsNeutral &&
           !duplicateActionSample &&
@@ -1702,6 +2058,10 @@ export function createQuestArenaSession(
         )
           locomotionNeedsNeutral = false;
         const head = recomputeLocomotion();
+        const anchorBefore = menuAnchor;
+        const anchoredBefore = anchoredMenuPage;
+        syncDisplayedMenuAnchor();
+        if (menuAnchor !== anchorBefore || anchoredMenuPage !== anchoredBefore) publish();
         const prevMenuAvailable = pauseTriggerState.menuAvailable;
         const currentStage = match?.getSnapshot().stage ?? null;
         const canTogglePause =
@@ -1738,7 +2098,8 @@ export function createQuestArenaSession(
             snapAngleDeg: settings.snapTurnAngleDeg,
           });
           turnTriggerState = turnEval.nextState;
-          if (turnEval.deltaYawDeg !== 0) {
+          // Smooth yaw is integrated only in advanceSessionDt. setInputState omits dt.
+          if (settings.turnMode !== 'smooth' && turnEval.deltaYawDeg !== 0) {
             headSource.applyTurnDelta?.(turnEval.deltaYawDeg);
             updateGestureFrameForTurn(readHeadState());
           }

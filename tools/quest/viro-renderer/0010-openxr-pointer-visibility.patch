@@ -1,0 +1,144 @@
+diff --git a/android/sharedCode/src/main/cpp/QuestPointerVisibility.h b/android/sharedCode/src/main/cpp/QuestPointerVisibility.h
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/android/sharedCode/src/main/cpp/QuestPointerVisibility.h
+@@ -0,0 +1,18 @@
++// App-owned addition to ReactVision/virocore v3.0.3 (MIT) for the Neo Rock 'Em
++// Sock 'Em Robots Quest menu-only controller pointers. The presenter and the
++// renderer translation unit share this flag. It starts shown so boot menus have
++// lasers before the first JS call. Scene swaps do not reset it.
++#pragma once
++#include <atomic>
++
++namespace quest_pointers {
++extern std::atomic<bool> gVisible;
++
++inline bool pointersVisible() {
++    return gVisible.load(std::memory_order_acquire);
++}
++
++inline void setPointersVisible(bool visible) {
++    gVisible.store(visible, std::memory_order_release);
++}
++}  // namespace quest_pointers
+diff --git a/android/sharedCode/src/main/cpp/VROInputPresenterOpenXR.h b/android/sharedCode/src/main/cpp/VROInputPresenterOpenXR.h
+index 793eb97..7f5f4dd 100644
+--- a/android/sharedCode/src/main/cpp/VROInputPresenterOpenXR.h
++++ b/android/sharedCode/src/main/cpp/VROInputPresenterOpenXR.h
+@@ -42,6 +42,8 @@
+ #include "VROPolyline.h"
+ #include "VROSphere.h"
+ #include "VROMaterial.h"
++#include "VROTransaction.h"
++#include "QuestPointerVisibility.h"
+ 
+ class VROInputPresenterOpenXR : public VROInputPresenter {
+ public:
+@@ -60,6 +62,8 @@ public:
+      * forward to onReticleGazeHit() which moves the reticle to hit world pos.
+      */
+     void onGazeHit(int source, std::shared_ptr<VRONode> node, const VROHitTestResult &hit) override {
++        applyPointerVisibility();
++        if (!quest_pointers::pointersVisible()) return;
+         if (source == ViroOculus::EyeGaze) {
+             if (anyRayVisible()) return;
+         } else if (source != reticleSource()) {
+@@ -78,11 +82,20 @@ public:
+             _reticleSource = source;
+         }
+         VROInputPresenter::onClick(source, node, clickState, position);
+-        if (clickState == ClickState::ClickUp && getReticle()) {
++        applyPointerVisibility();
++        if (quest_pointers::pointersVisible() && clickState == ClickState::ClickUp && getReticle()) {
+             getReticle()->trigger();
+         }
+     }
+ 
++    // Fuse events still reach delegates. A hidden reticle must not keep pulsing.
++    void onFuse(int source, std::shared_ptr<VRONode> node, float timeToFuseRatio) override {
++        VROInputPresenter::onFuse(source, node, timeToFuseRatio);
++        if (!quest_pointers::pointersVisible() && getReticle()) {
++            getReticle()->stopFuseAnimation();
++        }
++    }
++
+     /**
+      * Update one source's aim ray each frame. Each source (right pointer,
+      * left pointer) keeps its own polyline so both can be visible at once.
+@@ -102,11 +115,13 @@ public:
+     void updateAimRay(int source, const VROVector3f &origin,
+                       const VROVector3f &hitPoint, bool visible,
+                       bool surfaceHit = false) {
++        applyPointerVisibility();
++        const bool showRay = visible && quest_pointers::pointersVisible();
+         Laser &laser = getOrCreateLaser(source);
+         // Defensive: a zero-length segment (origin == hitPoint, e.g. degenerate
+         // forward direction or a hit reported exactly at the controller pose)
+         // produces an invisible polyline. Treat as "no aim available".
+-        if (!visible || (hitPoint - origin).magnitude() < 0.001f) {
++        if (!showRay || (hitPoint - origin).magnitude() < 0.001f) {
+             laser.visible = false;
+             laser.node->setHidden(true);
+             laser.origin->setHidden(true);
+@@ -215,8 +230,24 @@ private:
+         return _lasers.emplace(source, std::move(laser)).first->second;
+     }
+ 
++    void applyPointerVisibility() {
++        const bool show = quest_pointers::pointersVisible();
++        if (show == _pointersShown) return;
++        _pointersShown = show;
++        auto reticle = getReticle();
++        if (!reticle) return;
++        if (!show) reticle->stopFuseAnimation();
++        // setHidden animates opacity. A zero-duration transaction snaps both ways.
++        VROTransaction::begin();
++        VROTransaction::setAnimationDuration(0);
++        reticle->setEnabled(show);
++        VROTransaction::commit();
++    }
++
+     std::unordered_map<int, Laser> _lasers;
+     int _reticleSource = ViroOculus::Controller;
++    // Matches the boot default. The first update snaps if JS already hid pointers.
++    bool _pointersShown = true;
+ };
+ 
+ #endif // ANDROID_VROINPUTPRESENTEROPENXR_H
+diff --git a/android/sharedCode/src/main/cpp/VROInputControllerOpenXR.cpp b/android/sharedCode/src/main/cpp/VROInputControllerOpenXR.cpp
+index 470bc60..9cb8dc7 100644
+--- a/android/sharedCode/src/main/cpp/VROInputControllerOpenXR.cpp
++++ b/android/sharedCode/src/main/cpp/VROInputControllerOpenXR.cpp
+@@ -1143,7 +1143,7 @@ void VROInputControllerOpenXR::updateLaserViz(int source,
+     auto presenter = std::dynamic_pointer_cast<VROInputPresenterOpenXR>(getPresenter());
+     if (!presenter) return;
+ 
+-    if (!visible) {
++    if (!visible || !quest_pointers::pointersVisible()) {
+         presenter->updateAimRay(source, {}, {}, false);
+         return;
+     }
+diff --git a/android/sharedCode/src/main/cpp/VROSceneRendererOpenXR.cpp b/android/sharedCode/src/main/cpp/VROSceneRendererOpenXR.cpp
+index eaa3a1c..805ff66 100644
+--- a/android/sharedCode/src/main/cpp/VROSceneRendererOpenXR.cpp
++++ b/android/sharedCode/src/main/cpp/VROSceneRendererOpenXR.cpp
+@@ -10,6 +10,18 @@
+ #include "QuestRigSync.h"
+ #include "QuestHandsRenderer.h"
+ #include "QuestHaptics.h"
++#include "QuestPointerVisibility.h"
++#include <jni.h>
++
++namespace quest_pointers {
++std::atomic<bool> gVisible{true};
++}
++
++extern "C" JNIEXPORT void JNICALL
++Java_expo_modules_questinput_QuestInputModule_nativeSetPointersVisible(
++        JNIEnv *, jobject, jboolean visible) {
++    quest_pointers::setPointersVisible(visible == JNI_TRUE);
++}
+ 
+ #include <android/log.h>
+ #include <sys/prctl.h>

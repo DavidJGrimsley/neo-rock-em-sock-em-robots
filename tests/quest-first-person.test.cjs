@@ -431,6 +431,7 @@ function createSceneHarness(
   const mocks = {
     react: {
       memo: (component) => component,
+      useCallback: (callback) => callback,
       useState: (initial) => {
         const index = stateIndex++;
         if (!(index in states)) {
@@ -511,6 +512,7 @@ function createSceneHarness(
     '../../../assets/arena/ui/quest-lettering/neo.png': 'neo.png',
     '../../../assets/arena/ui/quest-lettering/rock.png': 'rock.png',
     '../../../assets/arena/ui/quest-lettering/robots.png': 'robots.png',
+    '../../../assets/arena/quest/quest-damage-vignette.png': 'quest-damage-vignette.png',
     '../../../modules/quest-panel/src/index.ts': {
       questPanelAvailable: () => panel.native.isAvailable(),
       questPanelNative: panel.native,

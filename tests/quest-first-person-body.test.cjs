@@ -423,6 +423,17 @@ test('stepQuestFirstPersonBodyClip maps all 8 directions with angular hysteresis
     assert.equal(state.clip, 'WalkForward');
   }
 
+  // 36 deg sits outside the old 28.5 deg band and inside 22.5 + 18, so WalkForward holds.
+  const wideDrift = (36 * Math.PI) / 180;
+  state = stepQuestFirstPersonBodyClip(state, {
+    active: true,
+    running: true,
+    forwardSpeed: 0.07 * Math.cos(wideDrift),
+    leftSpeed: 0.07 * Math.sin(wideDrift),
+    dtSeconds: 0.02,
+  });
+  assert.equal(state.clip, 'WalkForward');
+
   // Clear 45-degree diagonal switches smoothly to WalkForwardLeft after dwell.
   state = stepQuestFirstPersonBodyClip(state, {
     active: true,
@@ -442,7 +453,9 @@ test('stepQuestFirstPersonBodyClip maps all 8 directions with angular hysteresis
   assert.equal(state.clip, 'WalkForwardLeft');
 
   // Boundary hysteresis holds WalkForwardLeft across minor 20-deg and 70-deg wobble without chattering.
-  assert.ok(QUEST_BODY_DIRECTION_HYSTERESIS_DEG >= 5);
+  assert.equal(QUEST_BODY_DIRECTION_HYSTERESIS_DEG, 18);
+  assert.equal(QUEST_BODY_CLIP_SWITCH_DWELL_S, 0.15);
+  assert.equal(QUEST_BODY_STOP_DWELL_S, 0.045);
   for (const wobbleDeg of [20, 70, 45]) {
     const wRad = (wobbleDeg * Math.PI) / 180;
     state = stepQuestFirstPersonBodyClip(state, {
@@ -455,11 +468,11 @@ test('stepQuestFirstPersonBodyClip maps all 8 directions with angular hysteresis
     assert.equal(state.clip, 'WalkForwardLeft');
   }
 
-  // Clear lateral dominance switches from WalkForwardLeft to StrafeLeft after brief dwell.
+  // Clear lateral dominance (outside the 40.5 deg hold band) switches to StrafeLeft after dwell.
   state = stepQuestFirstPersonBodyClip(state, {
     active: true,
     running: true,
-    forwardSpeed: 0.01,
+    forwardSpeed: 0,
     leftSpeed: 0.07,
     dtSeconds: QUEST_BODY_CLIP_SWITCH_DWELL_S / 2,
   });
@@ -467,7 +480,7 @@ test('stepQuestFirstPersonBodyClip maps all 8 directions with angular hysteresis
   state = stepQuestFirstPersonBodyClip(state, {
     active: true,
     running: true,
-    forwardSpeed: 0.01,
+    forwardSpeed: 0,
     leftSpeed: 0.07,
     dtSeconds: QUEST_BODY_CLIP_SWITCH_DWELL_S,
   });
@@ -570,6 +583,8 @@ test('QuestArenaSession drives diagonal translation and all 8 bodyClip direction
   assert.equal(session.getSnapshot().bodyClip, 'IdleAggro');
 
   const startBlueYaw = session.getLiveTransforms().blue.yaw;
+  // Clip changes between moving directions wait out QUEST_BODY_CLIP_SWITCH_DWELL_S (0.15s).
+  const bodySwitchFrames = Math.ceil(QUEST_BODY_CLIP_SWITCH_DWELL_S / 0.016) + 2;
 
   // Walking backward first gives open ring room behind and to the sides for diagonal tests.
   pushStick(0, -1);
@@ -643,21 +658,21 @@ test('QuestArenaSession drives diagonal translation and all 8 bodyClip direction
   assert.equal(session.getLiveTransforms().blue.yaw, startBlueYaw);
 
   mocks.setHeadYaw(90);
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < bodySwitchFrames; i++) {
     advanceBy(16);
     session.stepExternalFrame(0.016);
   }
   assert.equal(session.getSnapshot().bodyClip, 'StrafeLeft');
 
   mocks.setHeadYaw(-45);
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < bodySwitchFrames; i++) {
     advanceBy(16);
     session.stepExternalFrame(0.016);
   }
   assert.equal(session.getSnapshot().bodyClip, 'WalkForwardRight');
 
   mocks.setHeadYaw(-90);
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < bodySwitchFrames; i++) {
     advanceBy(16);
     session.stepExternalFrame(0.016);
   }
@@ -670,11 +685,23 @@ test('QuestArenaSession drives diagonal translation and all 8 bodyClip direction
   session.stepExternalFrame(0.016);
   assert.equal(session.getSnapshot().bodyClip, 'StrafeRight');
   pushStick(0, 1);
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < bodySwitchFrames; i++) {
     advanceBy(16);
     session.stepExternalFrame(0.016);
   }
   assert.equal(session.getSnapshot().bodyClip, 'WalkForward');
+
+  // Direction dwells walk Blue off Red's line. Strafe back to a head-on approach so a forward push stops.
+  mocks.setHeadYaw(0);
+  for (let i = 0; i < 40; i++) {
+    const live = session.getLiveTransforms();
+    const lateral = live.blue.z - live.red.z;
+    if (Math.abs(lateral) <= 0.001) break;
+    pushStick(-Math.sign(lateral), 0);
+    advanceBy(16);
+    session.stepExternalFrame(0.016);
+  }
+  pushStick(0, 1);
 
   // Pushing forward until blocked at minimum separation stops walking in place and settles to IdleAggro,
   // and pushing forward-left while pressed against the opponent slides tangentially left as StrafeLeft.
@@ -685,7 +712,7 @@ test('QuestArenaSession drives diagonal translation and all 8 bodyClip direction
   assert.equal(session.getSnapshot().bodyClip, 'IdleAggro');
 
   pushStick(-0.707, 0.707);
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < bodySwitchFrames; i++) {
     advanceBy(16);
     session.stepExternalFrame(0.016);
   }
@@ -693,7 +720,7 @@ test('QuestArenaSession drives diagonal translation and all 8 bodyClip direction
 
   // Steer backward into open space, then verify focus loss, menu focus, recenter, and app pause stop immediately.
   pushStick(0, -1);
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < bodySwitchFrames; i++) {
     advanceBy(16);
     session.stepExternalFrame(0.016);
   }
@@ -1019,34 +1046,34 @@ test('extracted quest-blue-body.glb has valid 20-joint skin, 9 locomotion clips 
   assert.equal(extractMeta.body.maxLegOverlapVol, 0);
   assert.ok(extractMeta.body.maxShoulderDriftModel <= 1e-5);
 
-  // Original Combat GLBs and all 6 extracted arm/fist GLBs remain byte-for-byte unchanged.
+  // Pin the Combat packs and the six extracted arm and fist assets.
   assert.deepEqual(sha256File('assets/arena/Mike_Player1_Blue_Combat_AR.glb'), {
-    bytes: 19978136,
-    sha256: 'ac3afd1fa615a2ea5b34de72f22a5780a158369e7b425d619dfcc5cd3b69833f',
+    bytes: 20278960,
+    sha256: '8a0a20c7104819dc3110798eb7dce95f42e4ca48eff8a5cf5b953e29c911784c',
   });
   assert.deepEqual(sha256File('assets/arena/Mike_Player2_RedOrange_Combat_AR.glb'), {
-    bytes: 19087388,
-    sha256: 'a8436e15934cfc82c0f1bbc8c10b63d07289b9787656d5ffcfcf49a362bd7ba5',
+    bytes: 19388208,
+    sha256: '51c8a18d57bb8a4a7f8302339f3036a39053397f6654c93084f218eafde13a42',
   });
   assert.deepEqual(sha256File('assets/arena/quest/quest-blue-upper-left.glb'), {
-    bytes: 110260,
-    sha256: '8de7c87d173ed5690f58d4ea4970efd3260b1fdec642fa0d03edb7ff597a074f',
+    bytes: 110280,
+    sha256: '25f6720dd1c39fcc4857c1e08659223939d452856a00cec40612009d724bb4fb',
   });
   assert.deepEqual(sha256File('assets/arena/quest/quest-blue-forearm-left.glb'), {
-    bytes: 168444,
-    sha256: '2c731dc9a6f755a26b9409dbe730f36f76ef3f718e533977ec08477707aaac46',
+    bytes: 168480,
+    sha256: '0e000e3f15e4052ca43f934b0b2557d685d09f3781da8b09597ab854c5c026c8',
   });
   assert.deepEqual(sha256File('assets/arena/quest/quest-blue-hand-left.glb'), {
     bytes: 514656,
     sha256: 'ee05db61829f3b5843b3209bdc2f4de6a599f179248a92366870cd70e6bb43c0',
   });
   assert.deepEqual(sha256File('assets/arena/quest/quest-blue-upper-right.glb'), {
-    bytes: 110256,
-    sha256: '1940859b77c238c018f90f60cc2b82f56c1748915204abf894f597c83784c343',
+    bytes: 110276,
+    sha256: '4d95eb1a56e3e2f660f819453942c40cef3e3bcef62e8315bed8ad5aae3b49cf',
   });
   assert.deepEqual(sha256File('assets/arena/quest/quest-blue-forearm-right.glb'), {
-    bytes: 168448,
-    sha256: '843ff7bfd4823ebe869c27a47dceea08dd45bc7146a0c19dc3acd3b6743223e5',
+    bytes: 168484,
+    sha256: '52d15fc3ce559bd7ad56cc21a742cd60238ac9d2a2dbed2c839b308fa1a79411',
   });
   assert.deepEqual(sha256File('assets/arena/quest/quest-blue-hand-right.glb'), {
     bytes: 514696,
@@ -1241,6 +1268,7 @@ test('QuestArenaScene body animation effect handles cancelled-rAF pause and sub-
     '../../../assets/arena/ui/quest-lettering/neo.png': 'neo.png',
     '../../../assets/arena/ui/quest-lettering/rock.png': 'rock.png',
     '../../../assets/arena/ui/quest-lettering/robots.png': 'robots.png',
+    '../../../assets/arena/quest/quest-damage-vignette.png': 'quest-damage-vignette.png',
     '../../../modules/quest-panel/src/index.ts': {
       questPanelAvailable: () => false,
       questPanelNative: noopPanel,

@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { test } = require('node:test');
 const manifest = require('../assets/arena/fighter-animation-manifest.json');
+const combatManifest = require('../assets/arena/combat-animation-manifest.json');
 const { ARENA_LAYOUT } = require('../src/features/arena-fighter/arena-controller.ts');
 
 const directory = path.resolve(__dirname, '../assets/arena');
@@ -16,8 +17,8 @@ const files = [
   ...manifest.files,
   {
     file: 'fighter-animation-manifest.json',
-    bytes: 11861,
-    sha256: 'c4de9f109460d7ee9bc7cd42168eb23d67b471bec46dc67217e88434a28228bc',
+    bytes: 13265,
+    sha256: combatManifest.originals['fighter-animation-manifest.json'],
   },
 ];
 function readGLB(file) {
@@ -34,7 +35,7 @@ function readGLB(file) {
   return { json, binary };
 }
 
-test('all curated assets and the original manifest retain their exact byte lengths and SHA-256 hashes', () => {
+test('all curated assets and the fighter manifest match their byte lengths and SHA-256 hashes', () => {
   for (const expected of files) {
     const bytes = fs.readFileSync(path.join(directory, expected.file));
     assert.equal(bytes.length, expected.bytes, expected.file);
@@ -68,8 +69,25 @@ test('Mike impact WAVs retain the source game bytes and standard PCM format', ()
   }
 });
 
-const combatManifest = require('../assets/arena/combat-animation-manifest.json');
 const collision = require('../assets/arena/combat-collision-data.json');
+
+test('combat manifest identifies all seven rebaked face-forward guard clips', () => {
+  const guards = combatManifest.clips.filter(({ name }) => name.startsWith('Block'));
+  assert.deepEqual(guards.map(({ name }) => name), [
+    'BlockEnter',
+    'BlockHold',
+    'BlockExit',
+    'BlockHit',
+    'BlockAdvance',
+    'BlockStrafeLeft',
+    'BlockStrafeRight',
+  ]);
+  for (const guard of guards) {
+    assert.match(guard.derivation, /face-forward/i);
+    assert.match(guard.originalSourceSampleSha256, /^[a-f0-9]{64}$/);
+    assert.notEqual(guard.sourceSampleSha256, guard.originalSourceSampleSha256, guard.name);
+  }
+});
 
 test('collision bake has complete 60Hz coverage, finite fitted boxes and matching pack hashes', () => {
   const bytes = fs.readFileSync(path.join(directory, 'combat-collision-data.json'));
@@ -81,6 +99,8 @@ test('collision bake has complete 60Hz coverage, finite fitted boxes and matchin
   assert.equal(collision.toleranceMeters, 0.001);
   assert.equal(collision.bothColorsPoseIdentical, true);
   assert.equal(collision.fighterScale, ARENA_LAYOUT.fighterScale);
+  assert.deepEqual(manifest.combatFiles, combatManifest.files);
+  assert.deepEqual(collision.originals, combatManifest.originals);
   for (const f of combatManifest.files) assert.equal(collision.packHashes[f.file], f.sha256);
   for (const clip of [...manifest.clips, ...combatManifest.clips]) {
     const bake = collision.clips[clip.name];
@@ -97,6 +117,56 @@ test('collision bake has complete 60Hz coverage, finite fitted boxes and matchin
         assert.ok(Math.abs(Math.hypot(...box.slice(6)) - 1) < 1e-6);
       }
     }
+  }
+});
+
+test('Phone AR stock punch and uppercut collision samples are byte-equivalent', () => {
+  const original = {
+    Combo_PunchL: 'd8b151911668a871a6c23d4948bf5736ccd74922d78cc4d5fb17e0bb748c4f1a',
+    Combo_PunchR: '0082f85a4040598ce7a31f3e422e0806734a853f8ee91fb93c28f10db35093ea',
+    Combo_UppercutL: '0c5e9176e5c74e9e2a47b199d29f448f89c8da3d52dc2e325c5f688b4d4ecc6d',
+    Combo_UppercutR: 'd41a34393d04c11c41a42e8d365373cff920c2fb2a86d5e31e1b52737b060158',
+  };
+  for (const [clip, sha256] of Object.entries(original)) {
+    assert.equal(
+      createHash('sha256').update(JSON.stringify(collision.clips[clip])).digest('hex'),
+      sha256,
+      clip
+    );
+  }
+});
+
+test('Quest guard rebakes preserve the existing Quest attack samples and contact times', () => {
+  const attacks = [
+    [
+      'Combo_PunchL_Q',
+      '70ab5ea11454e895b647d02b9275e44160aa9fae7a7f04827477ccc413292c44',
+      0.30000001192092896,
+    ],
+    [
+      'Combo_PunchR_Q',
+      'a41846ae870dc55e26aec6c5cedadc39918f26d006fd8385904735c46a5d6f3a',
+      0.30000001192092896,
+    ],
+    [
+      'Combo_UppercutL_Q',
+      'eefafe245985c99a3f22d922a0f86d24d3128d878e742748e292443ffd2ef535',
+      0.47999998927116394,
+    ],
+    [
+      'Combo_UppercutR_Q',
+      '925d43aaa12b75e08be6073572c737a90760170cddacfd20333e868fe9f2bfb3',
+      0.47999998927116394,
+    ],
+  ];
+  for (const [name, hash, contact] of attacks) {
+    assert.equal(combatManifest.clips.find((clip) => clip.name === name).sourceSampleSha256, hash);
+    const timing = manifest.questCombo.find((timing) => timing.clip === name);
+    assert.equal(timing.hitCheckSeconds, contact);
+    assert.equal(
+      manifest.combo.find((timing) => timing.clip === name.slice(0, -2)).hitCheckSeconds,
+      contact
+    );
   }
 });
 
@@ -266,11 +336,19 @@ for (const { file } of combatManifest.files) {
   });
 }
 for (const file of ['Mike_Player1_Blue_Combat_AR.glb', 'Mike_Player2_RedOrange_Combat_AR.glb']) {
-  test(`${file}: derived pack retains every original payload and appends ten clips while preserving all earlier samples`, () => {
+  test(`${file}: derived pack preserves original assets and includes seven updated guards and four Quest attacks`, () => {
     const original = file.replace('_Combat_AR.glb', '_AR.glb'),
       before = readGLB(original),
       after = readGLB(file);
-    assert.equal(after.json.animations.length, 33);
+    assert.equal(after.json.animations.length, 37);
+    assert.deepEqual(
+      after.json.animations.map(({ name }) => name),
+      [...before.json.animations, ...combatManifest.clips].map(({ name }) => name)
+    );
+    assert.deepEqual(
+      after.json.animations.slice(-4).map(({ name }) => name),
+      manifest.questCombo.map(({ clip }) => clip)
+    );
     for (const key of [
       'meshes',
       'skins',

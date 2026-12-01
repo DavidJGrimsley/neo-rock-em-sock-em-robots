@@ -17,6 +17,7 @@ const {
 const { questMenuLayer } = require('../src/features/quest-vr/quest-menu-layer.ts');
 const { DEFAULT_CALIBRATION, menuFrame } = require('../src/features/quest-vr/quest-head-rig.ts');
 const {
+  QUEST_MENU_ALERT_SHIFT_M,
   QUEST_MENU_POSE,
   QUEST_MENU_SIZE,
   QUEST_MENU_TEXTURE,
@@ -98,6 +99,23 @@ test('the layer pose is the panel node the scene builds, for any calibration', (
   const ringTitle = questMenuTitlePose(DEFAULT_CALIBRATION, 'ring');
   assert.ok(close(ringTitle.position, QUEST_TITLE_POSE.ring.position));
   assert.ok(close(ringTitle.pose.slice(3), [0, 0, 0, 1]));
+});
+
+test('only menu, pause, and settings titles rise with the alert card', () => {
+  const cal = { ...DEFAULT_CALIBRATION, origin: [0.4, 1.62, -0.3], yaw: 90 };
+  const frame = menuFrame(cal);
+  for (const page of ['menu', 'pause', 'settings', 'ring', 'result']) {
+    const compact = questMenuTitlePose(cal, page);
+    const alert = questMenuTitlePose(cal, page, true);
+    const local = rotateY(QUEST_TITLE_POSE[page].position, frame.rotationY);
+    assert.ok(close(compact.position, local.map((value, i) => value + frame.position[i])));
+    const shift = ['menu', 'pause', 'settings'].includes(page) ? QUEST_MENU_ALERT_SHIFT_M : 0;
+    const expected = [compact.position[0], compact.position[1] + shift, compact.position[2]];
+    assert.ok(close(alert.position, expected), page);
+    assert.deepEqual(alert.pose.slice(0, 3), alert.position);
+    assert.deepEqual(alert.pose.slice(3), compact.pose.slice(3));
+    assert.equal(alert.yaw, compact.yaw);
+  }
 });
 
 test('every screen fits the native panel limits and hover is never part of the image', () => {
@@ -383,6 +401,9 @@ test('QuestPanelModule and the renderer patch agree on the JNI contract', () => 
     '0006-openxr-skeletal-crossfade.patch',
     '0007-openxr-quest-haptics.patch',
     '0008-openxr-menu-pause-view-hud.patch',
+    '0009-openxr-near-plane.patch',
+    '0010-openxr-pointer-visibility.patch',
+    '0011-openxr-allow-headset-sleep.patch',
   ]);
   assert.match(kotlin, /^package expo\.modules\.questpanel$/m);
   assert.match(kotlin, /class QuestPanelModule : Module\(\)/);

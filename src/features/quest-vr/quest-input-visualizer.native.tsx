@@ -134,6 +134,13 @@ function HandMarker({
   );
 }
 
+export interface QuestInputMarkersProps {
+  source: QuestInputSource;
+  onPipelineChange?: (pipeline: 'render-thread' | 'js-fallback') => void;
+  /** Combat turns the white aim rays off. Defaults on for diagnostics. */
+  enabled?: boolean;
+}
+
 /**
  * World-space markers; mounted at the ViroScene root in OpenXR LOCAL.
  * Uses zero-lag C++ render-thread markers on patched Quest renderers and falls back
@@ -142,10 +149,8 @@ function HandMarker({
 export function QuestInputMarkers({
   source,
   onPipelineChange,
-}: {
-  source: QuestInputSource;
-  onPipelineChange?: (pipeline: 'render-thread' | 'js-fallback') => void;
-}) {
+  enabled = true,
+}: QuestInputMarkersProps) {
   const leftNode = useRef<ViroNode | null>(null);
   const leftInferred = useRef<ViroNode | null>(null);
   const rightNode = useRef<ViroNode | null>(null);
@@ -154,12 +159,13 @@ export function QuestInputMarkers({
   useEffect(() => {
     let usingNative = false;
     try {
-      usingNative = questInputAvailable() && questInputNative?.setMarkersEnabled?.(true) === true;
+      usingNative =
+        questInputAvailable() && questInputNative?.setMarkersEnabled?.(enabled) === true;
     } catch {
       usingNative = false;
     }
     onPipelineChange?.(usingNative ? 'render-thread' : 'js-fallback');
-    if (usingNative) {
+    if (!enabled || usingNative) {
       return () => {
         try {
           questInputNative?.setMarkersEnabled?.(false);
@@ -201,7 +207,9 @@ export function QuestInputMarkers({
       place(sample?.left ?? null, 'left');
       place(sample?.right ?? null, 'right');
     });
-  }, [onPipelineChange, source]);
+  }, [enabled, onPipelineChange, source]);
+
+  if (!enabled) return null;
 
   return (
     <>

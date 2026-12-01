@@ -1100,7 +1100,11 @@ test('Quest VRActivity prebuild plugin configures VR launcher manifest, system s
     assert.match(patched, /import com\.facebook\.react\.bridge\.Arguments/);
     assert.match(patched, /import com\.facebook\.react\.modules\.core\.DeviceEventManagerModule/);
     assert.match(patched, /override fun onNewIntent\(intent: Intent\)/);
-    assert.match(patched, /super\.onCreate\(null\)/);
+    assert.match(patched, /import android\.view\.WindowManager/);
+    assert.match(
+      patched,
+      /override fun onCreate\(savedInstanceState: Bundle\?\) \{\s*questAppTaskCleanup\.add\(this\)\s*super\.onCreate\(null\)\s*window\.clearFlags\(WindowManager\.LayoutParams\.FLAG_KEEP_SCREEN_ON\)/
+    );
     assert.match(patched, /questAppTaskCleanup\.add\(this\)/);
     assert.match(patched, /finishAndRemoveTask\(\)/);
     assert.match(
@@ -1109,7 +1113,7 @@ test('Quest VRActivity prebuild plugin configures VR launcher manifest, system s
     );
     assert.match(
       patched,
-      /override fun onPause\(\) \{\s*expectingForeignPause = false\s*emitVRActivityState\(if \(isFinishing \|\| isDestroyed\) "finishing" else "paused"\)\s*super\.onPause\(\)\s*\}/
+      /override fun onPause\(\) \{\s*expectingForeignPause = false\s*window\.clearFlags\(WindowManager\.LayoutParams\.FLAG_KEEP_SCREEN_ON\)\s*emitVRActivityState\(if \(isFinishing \|\| isDestroyed\) "finishing" else "paused"\)\s*super\.onPause\(\)\s*\}/
     );
     assert.match(
       patched,
@@ -1128,6 +1132,10 @@ test('Quest VRActivity prebuild plugin configures VR launcher manifest, system s
 
     // Re-running patchVRActivitySource, patchMainActivitySource, and the finalized mod is idempotent.
     assert.equal(withQuestVRActivity.patchVRActivitySource(patched), patched);
+    const previouslyPatched = patched
+      .replace(/^import android\.view\.WindowManager\r?\n/m, '')
+      .replace(/^ +window\.clearFlags\(WindowManager\.LayoutParams\.FLAG_KEEP_SCREEN_ON\)\r?\n/gm, '');
+    assert.equal(withQuestVRActivity.patchVRActivitySource(previouslyPatched), patched);
     const mainActivityPath = path.join(pkgDir, 'MainActivity.kt');
     const patchedMain = fs.readFileSync(mainActivityPath, 'utf8');
     assert.match(patchedMain, /override fun onNewIntent\(intent: Intent\)/);

@@ -1,5 +1,4 @@
 import { useEffect, useRef } from 'react';
-import { AppState } from 'react-native';
 import { Asset } from 'expo-asset';
 import { createAudioPlayer } from 'expo-audio';
 import type { ArenaMatch } from '../arena-fighter/arena-match.ts';
@@ -32,7 +31,12 @@ export function useQuestArenaAudio(
     audioEnabled ? match : null,
     audioEnabled && active,
     audioEnabled && titleVisible,
-    musicVolume
+    musicVolume,
+    {
+      voiceMode: 'serialized',
+      forceAppActive: active,
+      onDiagnostic: (message) => console.warn(`[QuestAudio] ${message}`),
+    }
   );
 
   const sfxRef = useRef<QuestCombatSfxController | null>(null);
@@ -60,15 +64,15 @@ export function useQuestArenaAudio(
             (clip) => {
               const uri = uris.get(clip);
               if (!uri) throw new Error(`Missing URI for ${clip}`);
-              return createAudioPlayer(uri, { updateInterval: 50, keepAudioSessionActive: true });
+              return createAudioPlayer(uri, { updateInterval: 50, keepAudioSessionActive: false });
             },
             {
-              poolSize: 3,
+              poolSize: 1,
               onDiagnostic: (msg) => console.warn(`[QuestAudio] ${msg}`),
             }
           );
           controller.setState({
-            enabled: stateRef.current.enabled && AppState.currentState === 'active',
+            enabled: stateRef.current.enabled,
             sfxVolume: stateRef.current.sfxVolume,
           });
           sfxRef.current = controller;
@@ -90,18 +94,11 @@ export function useQuestArenaAudio(
       session.onCombatFeedback?.((event) => {
         sfxRef.current?.trigger(event);
       }) ?? (() => {});
-    const appSub = AppState.addEventListener('change', (nextState) => {
-      sfxRef.current?.setState({
-        enabled: stateRef.current.enabled && nextState === 'active',
-        sfxVolume: stateRef.current.sfxVolume,
-      });
-    });
 
     return () => {
       mounted = false;
       sfxRef.current?.setState({ enabled: false, sfxVolume: stateRef.current.sfxVolume });
       stopFeedback();
-      appSub.remove();
       disposalRef.current = setTimeout(() => {
         sfxRef.current?.dispose();
         sfxRef.current = null;
@@ -113,7 +110,7 @@ export function useQuestArenaAudio(
     const baseEnabled = audioEnabled && active;
     stateRef.current = { enabled: baseEnabled, sfxVolume };
     sfxRef.current?.setState({
-      enabled: baseEnabled && AppState.currentState === 'active',
+      enabled: baseEnabled,
       sfxVolume,
     });
   }, [active, audioEnabled, sfxVolume]);

@@ -88,6 +88,9 @@ class QuestInputModule : Module() {
   private external fun nativeHapticsVersion(): Int
   private external fun nativeTriggerHaptic(handMask: Int, amplitude: Float, durationMs: Int): Boolean
   private external fun nativeHapticsStatus(outStats: LongArray): Boolean
+  // QuestPointerVisibility.h in tools/quest/viro-renderer/0010-openxr-pointer-visibility.patch.
+  // The native flag defaults to shown, so boot menus have lasers before the first JS call.
+  private external fun nativeSetPointersVisible(visible: Boolean)
 
   // Phone builds and renderers without patch 0003 have no QuestInputSampler symbols.
   private val available: Boolean by lazy {
@@ -567,6 +570,12 @@ class QuestInputModule : Module() {
       true
     }
 
+    Function("setPointersVisible") { visible: Boolean ->
+      if (!available) return@Function false
+      nativeSetPointersVisible(visible)
+      true
+    }
+
     Function("handsVisualNodesReady") {
       try { handsReady && nativeHandsVisualNodesReady() } catch (_: LinkageError) { false }
     }
@@ -660,7 +669,11 @@ class QuestInputModule : Module() {
 
     OnDestroy {
       if (handsReady) nativeSetHandsEnabled(false)
-      if (available) nativeSetMarkersEnabled(false)
+      if (available) {
+        nativeSetMarkersEnabled(false)
+        // Session teardown restores the boot-menu default. The next presenter snaps to it.
+        nativeSetPointersVisible(true)
+      }
       if (rigSyncReady) nativeClearRigState()
       synchronized(diagDrawLock) {
         ++diagOwner

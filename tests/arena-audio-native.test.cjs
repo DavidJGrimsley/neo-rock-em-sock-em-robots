@@ -7,11 +7,13 @@ const ts = require('typescript');
 const { ArenaAudio } = require('../src/features/arena-fighter/arena-audio.ts');
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
-function hookHarness() {
+function hookHarness(config = {}) {
   const players = [],
     listeners = new Set(),
     cleanups = [],
     timers = new Map();
+  const warnings = config.warnings ?? [];
+  const diagnostics = config.diagnostics ?? [];
   let finishCache, cachedSources, mode;
   const cache = new Promise((resolve) => {
     finishCache = resolve;
@@ -34,6 +36,7 @@ function hookHarness() {
   vm.runInNewContext(compiled, {
     module,
     exports: module.exports,
+    console: { warn: (message) => warnings.push(String(message)) },
     setInterval: () => 1,
     clearInterval: () => {},
     setTimeout: (fn) => {
@@ -63,6 +66,7 @@ function hookHarness() {
         return {
           setAudioModeAsync: async (value) => {
             mode = value;
+            if (config.failAudioMode) throw new Error('audio mode denied');
           },
           createAudioPlayer: (uri, options) => {
             const player = {
@@ -92,7 +96,16 @@ function hookHarness() {
       throw new Error('Missing mock: ' + name);
     },
   });
-  module.exports.useArenaAudio(null, true, false);
+  const passedOptions = config.audioOptions
+    ? {
+        ...config.audioOptions,
+        onDiagnostic: (message) => {
+          diagnostics.push(message);
+          config.audioOptions.onDiagnostic?.(message);
+        },
+      }
+    : undefined;
+  module.exports.useArenaAudio(null, true, false, 0.45, passedOptions);
   return {
     players,
     mode: () => mode,
@@ -147,4 +160,44 @@ test('a cache download completing after leaving the game never creates players o
   await flush();
   assert.equal(h.players.length, 0);
   assert.equal(h.listenerCount(), 0);
+});
+
+test('serialized voice mode creates only persistent music players', async () => {
+  const h = hookHarness({ audioOptions: { voiceMode: 'serialized', forceAppActive: true } });
+  await flush();
+  assert.equal(h.sources().length, 12);
+  assert.equal(h.players.length, 0);
+  h.finishCache();
+  await flush();
+  assert.equal(h.players.length, 2);
+  const menu = h.players.find((player) => player.uri.endsWith('menu.m4a'));
+  const battle = h.players.find((player) => player.uri.endsWith('battle.m4a'));
+  assert.equal(menu.playing, true);
+  assert.equal(menu.loop, true);
+  assert.equal(battle.playing, false);
+  h.state('background');
+  assert.equal(menu.playing, true);
+  h.unmount();
+  assert.ok(h.players.every((player) => player.releases === 1));
+});
+
+test('initialization errors are reported instead of swallowed', async () => {
+  const warnings = [];
+  const diagnostics = [];
+  const diagnosed = hookHarness({
+    failAudioMode: true,
+    warnings,
+    diagnostics,
+    audioOptions: { onDiagnostic: (message) => diagnostics.push(`hook:${message}`) },
+  });
+  await flush();
+  assert.equal(diagnosed.players.length, 0);
+  assert.ok(diagnostics.some((message) => message.includes('audio mode denied')));
+  assert.equal(warnings.length, 0);
+  diagnosed.unmount();
+
+  const warned = hookHarness({ failAudioMode: true, warnings });
+  await flush();
+  assert.ok(warnings.some((message) => message.includes('init failed: audio mode denied')));
+  warned.unmount();
 });

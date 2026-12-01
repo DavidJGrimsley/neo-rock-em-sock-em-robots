@@ -1,0 +1,27 @@
+diff --git a/android/sharedCode/src/main/java/com/viro/core/ViroViewOpenXR.java b/android/sharedCode/src/main/java/com/viro/core/ViroViewOpenXR.java
+index 81af0d5..c991cad 100644
+--- a/android/sharedCode/src/main/java/com/viro/core/ViroViewOpenXR.java
++++ b/android/sharedCode/src/main/java/com/viro/core/ViroViewOpenXR.java
+@@ -267,7 +267,7 @@ public class ViroViewOpenXR extends ViroView {
+             });
+         }
+ 
+-        activity.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
++        activity.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+         activity.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+     }
+ 
+@@ -637,10 +637,11 @@ public class ViroViewOpenXR extends ViroView {
+     /** @hide */
+     @Override
+     public void onActivityPaused(Activity activity) {
+-        if (mWeakActivity.get() != activity || mNativeRenderer == null) {
++        if (activity == null || mWeakActivity.get() != activity) {
+             return;
+         }
+-        if (!mResumed) {
++        activity.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
++        if (mNativeRenderer == null || !mResumed) {
+             return;
+         }
+         mResumed = false;

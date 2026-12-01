@@ -182,9 +182,18 @@ test('the release APK packages the compositor panel module, patched renderer, ti
       ['dump', 'xmltree', apk, '--file', 'AndroidManifest.xml'],
       { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 }
     );
-    assert.match(manifestTree, /com\.oculus\.ossplash" \(Raw: "com\.oculus\.ossplash"\)\s*\r?\n\s*A: http:\/\/schemas\.android\.com\/apk\/res\/android:value\(0x01010024\)=true/);
-    assert.match(manifestTree, /com\.oculus\.ossplash\.type" \(Raw: "com\.oculus\.ossplash\.type"\)\s*\r?\n\s*A: http:\/\/schemas\.android\.com\/apk\/res\/android:value\(0x01010024\)="alpha"/);
-    assert.match(manifestTree, /com\.oculus\.ossplash\.background" \(Raw: "com\.oculus\.ossplash\.background"\)\s*\r?\n\s*A: http:\/\/schemas\.android\.com\/apk\/res\/android:value\(0x01010024\)="passthrough-contextual"/);
+    assert.match(
+      manifestTree,
+      /com\.oculus\.ossplash" \(Raw: "com\.oculus\.ossplash"\)\s*\r?\n\s*A: http:\/\/schemas\.android\.com\/apk\/res\/android:value\(0x01010024\)=true/
+    );
+    assert.match(
+      manifestTree,
+      /com\.oculus\.ossplash\.type" \(Raw: "com\.oculus\.ossplash\.type"\)\s*\r?\n\s*A: http:\/\/schemas\.android\.com\/apk\/res\/android:value\(0x01010024\)="alpha"/
+    );
+    assert.match(
+      manifestTree,
+      /com\.oculus\.ossplash\.background" \(Raw: "com\.oculus\.ossplash\.background"\)\s*\r?\n\s*A: http:\/\/schemas\.android\.com\/apk\/res\/android:value\(0x01010024\)="passthrough-contextual"/
+    );
     const mainActivityStart = manifestTree.indexOf('"com.djleg.neorobots.MainActivity"');
     const vrActivityStart = manifestTree.indexOf('"com.djleg.neorobots.VRActivity"');
     assert.ok(mainActivityStart > -1 && vrActivityStart > mainActivityStart);
@@ -194,7 +203,11 @@ test('the release APK packages the compositor panel module, patched renderer, ti
     const mainActivitySection = manifestTree.slice(mainActivityStart, vrActivityStart);
     assert.doesNotMatch(mainActivitySection, /android\.intent\.category\.LAUNCHER/);
   }
-  assert.equal(entries.includes('assets/vr_splash.png'), true, 'assets/vr_splash.png must be packaged');
+  assert.equal(
+    entries.includes('assets/vr_splash.png'),
+    true,
+    'assets/vr_splash.png must be packaged'
+  );
   const vrSplashBytes = readZipEntry(apk, 'assets/vr_splash.png');
   const vrSplashSize = pngSize(vrSplashBytes);
   assert.equal(vrSplashSize.width, 1594);

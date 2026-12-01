@@ -34,7 +34,7 @@ export interface QuestUserSettings {
 
 export const DEFAULT_QUEST_SETTINGS: QuestUserSettings = {
   movementMode: 'view-relative',
-  turnMode: 'snap',
+  turnMode: 'smooth',
   snapTurnAngleDeg: 30,
   smoothTurnDegPerSec: 120,
   damageTintEnabled: true,
@@ -59,10 +59,10 @@ export const QUEST_TUNING = {
     maxSnapDeg: 45,
   },
 
-  // Top-of-view HUD in XR_REFERENCE_SPACE_TYPE_VIEW (~11 deg above horizon at 1.75 m).
+  // Top-of-view HUD in XR_REFERENCE_SPACE_TYPE_VIEW (raised, 16 deg pitch at 1.85 m).
   hud: {
-    position: [0, 0.35, -1.75] as const,
-    pitchDeg: 10,
+    position: [0, 0.56, -1.85] as const,
+    pitchDeg: 16,
     widthM: 0.96,
     heightM: 0.27,
   },
@@ -89,11 +89,12 @@ export const QUEST_TUNING = {
   cpu: {
     firstDelay: 0.85,
     maxSpeedRatio: 0.78, // slower than player + dash so wearer can disengage/reposition
-    preferredRange: 0.075,
-    minimumRange: 0.068,
-    holdRangeTolerance: 0.012,
+    preferredRange: 0.096,
+    minimumRange: 0.09,
+    holdRangeTolerance: 0.006,
     holdWindowMin: 0.22,
     holdWindowMax: 0.42,
+    guardHoldSeconds: 0.8,
     telegraphPunchWindow: 0.42, // readable 0.42s punch windup before swing commits
     telegraphUppercutWindow: 0.62, // readable 0.62s uppercut windup
     recoveryWindow: 0.55, // post-swing opening window
@@ -138,10 +139,14 @@ export const QUEST_TUNING = {
 
   // Phase 6: VR-safe peripheral edge vignette (never obstructs center FOV or moves camera).
   damageVignette: {
-    ordinaryOpacity: 0.38,
-    heavyOpacity: 0.62,
+    ordinaryOpacity: 0.72,
+    heavyOpacity: 0.9,
     guardBreakOpacity: 0.54,
-    fadeDurationMs: 210,
+    riseDurationMs: 35,
+    holdDurationMs: 260,
+    heavyHoldDurationMs: 420,
+    fadeDurationMs: 500,
+    heavyFadeDurationMs: 600,
   },
 } as const;
 

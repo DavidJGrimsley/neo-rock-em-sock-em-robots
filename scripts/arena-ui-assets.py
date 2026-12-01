@@ -8,21 +8,14 @@ Sources are pinned to a Google Fonts commit and accompanied by their OFL license
 import hashlib
 import argparse
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 from urllib.parse import quote
 from urllib.request import urlopen
-
-from blackrenderer.render import renderText
-from fontTools.ttLib import TTFont
-from fontTools.varLib.instancer import instantiateVariableFont
-from fontTools import subset
-from fontTools.pens.boundsPen import BoundsPen
-from fontTools.pens.svgPathPen import SVGPathPen
-from fontTools.pens.transformPen import TransformPen
-import uharfbuzz as hb
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "assets/arena/ui"
@@ -94,12 +87,103 @@ def normalize_svg(svg):
     return ET.tostring(root, encoding='unicode')
 
 
+QUEST_LETTERING_PRIMARY = "#60a5fa"
+QUEST_LETTERING_SECONDARY = "#a78bfa"
+QUEST_LETTERING_PRESERVE = {"neo.png", "rock.png", "robots.png", "quest-splash-title.png"}
+QUEST_LETTERING_NAMES = {
+    "Neo": "neo.png",
+    "Rock 'Em Sock 'Em": "rock.png",
+    "Robots": "robots.png",
+}
+
+
+def quest_lettering_filename(text):
+    """Stable Quest PNG name. Brand files keep the names already shipped on device."""
+    if text in QUEST_LETTERING_NAMES:
+        return QUEST_LETTERING_NAMES[text]
+    slug = re.sub(r"[^a-z0-9]+", "-", text.lower().replace("'", "")).strip("-")
+    return f"{slug}.png"
+
+
+def resvg_node_path():
+    """Locate a temp install of @resvg/resvg-js without adding it to this repo."""
+    candidates = []
+    if os.environ.get("QUEST_RESVG_NODE_PATH"):
+        candidates.append(Path(os.environ["QUEST_RESVG_NODE_PATH"]))
+    candidates.append(Path(tempfile.gettempdir()) / "quest-resvg" / "node_modules")
+    for candidate in candidates:
+        if (candidate / "@resvg" / "resvg-js").exists():
+            return candidate
+    raise SystemExit(
+        "@resvg/resvg-js was not found. Install it outside the repo and set QUEST_RESVG_NODE_PATH."
+    )
+
+
+def rasterize_quest_lettering():
+    """Write 2x Quest PNGs from lettering.json. Does not rewrite JSON, fonts, or splash art."""
+    lettering_path = OUT / "lettering.json"
+    if not lettering_path.exists():
+        raise SystemExit(f"Missing {lettering_path}")
+    data = json.loads(lettering_path.read_text(encoding="utf-8"))
+    dest = OUT / "quest-lettering"
+    dest.mkdir(parents=True, exist_ok=True)
+    written = 0
+    with tempfile.TemporaryDirectory(prefix="quest-lettering-") as temporary:
+        temp = Path(temporary)
+        jobs = []
+        index = 0
+        for items in data.values():
+            for text, spec in items.items():
+                filename = quest_lettering_filename(text)
+                if filename in QUEST_LETTERING_PRESERVE:
+                    continue
+                svg = (
+                    spec["svg"]
+                    .replace("__PRIMARY__", QUEST_LETTERING_PRIMARY)
+                    .replace("__SECONDARY__", QUEST_LETTERING_SECONDARY)
+                )
+                svg_path = temp / f"{index}.svg"
+                svg_path.write_text(svg, encoding="utf-8")
+                jobs.append({"svg": str(svg_path), "png": str(dest / filename)})
+                index += 1
+        renderer = temp / "render-quest-lettering.js"
+        renderer.write_text(
+            """
+const fs = require('fs');
+const { Resvg } = require('@resvg/resvg-js');
+const jobs = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+for (const job of jobs) {
+  const svg = fs.readFileSync(job.svg);
+  const png = new Resvg(svg, {
+    fitTo: { mode: 'zoom', value: 2 },
+    background: 'rgba(0,0,0,0)',
+  }).render().asPng();
+  fs.writeFileSync(job.png, png);
+}
+""".strip()
+            + "\n",
+            encoding="utf-8",
+        )
+        manifest = temp / "jobs.json"
+        manifest.write_text(json.dumps(jobs), encoding="utf-8")
+        env = os.environ.copy()
+        env["NODE_PATH"] = str(resvg_node_path())
+        subprocess.check_call(["node", str(renderer), str(manifest)], env=env)
+        written = len(jobs)
+    print(f"Rasterized {written} Quest lettering PNGs into {dest}.")
+
+
 def bitcount_svg(path, text):
     """Use the font's monochrome contours, avoiding thousands of COLR paint layers.
 
     Nabla retains its layered color renderer. Bitcount's glyph outlines preserve
     its ink/dot shapes and the requested variable slant with a single Arena paint.
     """
+    from fontTools.ttLib import TTFont
+    from fontTools.pens.boundsPen import BoundsPen
+    from fontTools.pens.svgPathPen import SVGPathPen
+    from fontTools.pens.transformPen import TransformPen
+    import uharfbuzz as hb
     font = TTFont(path)
     glyphs = font.getGlyphSet(location={"slnt": -8})
     shaping = hb.Font(hb.Face(path.read_bytes()))
@@ -131,7 +215,19 @@ def bitcount_svg(path, text):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--fetch-fonts', action='store_true', help='Bootstrap the pinned font cache; subsequent runs are offline.')
+    parser.add_argument(
+        '--quest-lettering',
+        action='store_true',
+        help='Rasterize Quest lettering PNGs from the existing lettering.json only.',
+    )
     args = parser.parse_args()
+    if args.quest_lettering:
+        rasterize_quest_lettering()
+        return
+    from blackrenderer.render import renderText
+    from fontTools.ttLib import TTFont
+    from fontTools.varLib.instancer import instantiateVariableFont
+    from fontTools import subset
     cache = ROOT / '.expo/arena-font-sources' / COMMIT
     def source(family, filename):
         path = cache / family / filename
@@ -209,6 +305,7 @@ def main():
         (OUT / "lettering.json").write_text(json.dumps(lettering, separators=(",", ":")), encoding="utf-8")
         (OUT / "font-provenance.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
         print(f"Baked {sum(map(len, phrases.values()))} display phrases and four static Noto fonts.")
+        rasterize_quest_lettering()
 
 
 if __name__ == "__main__":

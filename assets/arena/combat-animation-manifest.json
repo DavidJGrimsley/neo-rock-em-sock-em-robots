@@ -8,7 +8,9 @@
       "durationSeconds": 0.10000000149011612,
       "loopRecommended": false,
       "sourceExportSha256": "971c43381429fbeda90d05e4bd33a3eab78a47df5e431c4cde46e0a152ffc02b",
-      "sourceSampleSha256": "4f41f720a871ffa72e0e515acc34728b6cfa691e58da79a555f1c0c301a36f7b"
+      "sourceSampleSha256": "d75588262a37b390dccd400b89d30573cf5f20ceee6f22f71e8d5dd664cbf4ec",
+      "originalSourceSampleSha256": "4f41f720a871ffa72e0e515acc34728b6cfa691e58da79a555f1c0c301a36f7b",
+      "derivation": "Face-forward two-bone guard with tucked elbows and BlockHold fists"
     },
     {
       "name": "BlockHold",
@@ -17,7 +19,9 @@
       "durationSeconds": 1.0,
       "loopRecommended": true,
       "sourceExportSha256": "8bd441f8759300ac0d94118d8a0957c106de5f59e95e7921bdb2cf344707ff1a",
-      "sourceSampleSha256": "73396c9a0c9bbb4254de884c3c12140b267d28ad59c0a5e0833661899482d5aa"
+      "sourceSampleSha256": "4443da93419ebc5a308e8ed7f48afda16f0f45ab97fb2911ba6be75589c0ba70",
+      "originalSourceSampleSha256": "73396c9a0c9bbb4254de884c3c12140b267d28ad59c0a5e0833661899482d5aa",
+      "derivation": "Face-forward two-bone guard with tucked elbows and BlockHold fists"
     },
     {
       "name": "BlockExit",
@@ -26,7 +30,9 @@
       "durationSeconds": 0.10000000149011612,
       "loopRecommended": false,
       "sourceExportSha256": "9853989b9d328709f05adb357b597689d14936609125b18a980a6c610718b608",
-      "sourceSampleSha256": "60ed2370c3d44ea511eb2db42563637464045f0d06b515b569a09a6306799c94"
+      "sourceSampleSha256": "ee3788867c227e9f46873a25495faf472f78fa200489ddd07696d56e97f80340",
+      "originalSourceSampleSha256": "60ed2370c3d44ea511eb2db42563637464045f0d06b515b569a09a6306799c94",
+      "derivation": "Face-forward two-bone guard with tucked elbows and BlockHold fists"
     },
     {
       "name": "BlockHit",
@@ -35,7 +41,9 @@
       "durationSeconds": 0.13333334028720856,
       "loopRecommended": false,
       "sourceExportSha256": "f00d560f21dbb008fa5d791898c70f591ca9162f85eabbde55157b1a970e9e41",
-      "sourceSampleSha256": "1cd19d305965a86168d954a95112bae420dcb2171a3ccaadb5d50589622789a7"
+      "sourceSampleSha256": "ad78d852069daa39a2f6604646abc34cdda5c0fd9083842fbc620d5d0afee3e8",
+      "originalSourceSampleSha256": "1cd19d305965a86168d954a95112bae420dcb2171a3ccaadb5d50589622789a7",
+      "derivation": "Face-forward two-bone guard with tucked elbows and BlockHold fists"
     },
     {
       "name": "BlockAdvance",
@@ -44,7 +52,9 @@
       "durationSeconds": 1.4666666984558105,
       "loopRecommended": true,
       "sourceExportSha256": "447b5215b84f64ba04eaf42ea01aa50188a94a062707300bd131843c1ddd8eea",
-      "sourceSampleSha256": "748be5d2977bdda077b0a8cc47b6260bad7f49d2d9644c2333b26dbffad9725d"
+      "sourceSampleSha256": "ba4e3f130dc0374a6ba4d6e7b04f2b91e2487bd5c0a6fd74e5a2854cbfb79464",
+      "originalSourceSampleSha256": "748be5d2977bdda077b0a8cc47b6260bad7f49d2d9644c2333b26dbffad9725d",
+      "derivation": "Face-forward two-bone guard with tucked elbows and BlockHold fists"
     },
     {
       "name": "BlockStrafeLeft",
@@ -53,7 +63,9 @@
       "durationSeconds": 1.4666666984558105,
       "loopRecommended": true,
       "sourceExportSha256": "1e48ebdeddc688b57e787594d2961690cabd9b30b78b8a54b6d0633f40d59723",
-      "sourceSampleSha256": "98cc42791c653e328792d01aee8d72db68836f3d0d7b4f34d6645d1f09e59b80"
+      "sourceSampleSha256": "e1ee535f01aec6cdbf84c48aff1367d92305c9a58505fbbd8437fd5f574ced6a",
+      "originalSourceSampleSha256": "98cc42791c653e328792d01aee8d72db68836f3d0d7b4f34d6645d1f09e59b80",
+      "derivation": "Face-forward two-bone guard with tucked elbows and BlockHold fists"
     },
     {
       "name": "BlockStrafeRight",
@@ -62,7 +74,9 @@
       "durationSeconds": 1.4666666984558105,
       "loopRecommended": true,
       "sourceExportSha256": "51b0991b86fa2f0c35382fe373a774141a7bb8f41f315bacee48a23e4f389275",
-      "sourceSampleSha256": "a7b601518d2b2af01c0615ad1b9c9c3d5131256f6716551c9a7c8b33d0d1edcf"
+      "sourceSampleSha256": "913d1f59702c6288637c37b8a56e6a152f658ae655e3202cbff9af38649d734a",
+      "originalSourceSampleSha256": "a7b601518d2b2af01c0615ad1b9c9c3d5131256f6716551c9a7c8b33d0d1edcf",
+      "derivation": "Face-forward two-bone guard with tucked elbows and BlockHold fists"
     },
     {
       "name": "JumpBack",
@@ -89,18 +103,50 @@
       "derivation": "HitFront retimed to 200ms; final 50ms blend to IdleAggro start",
       "file": null,
       "sourceSampleSha256": "ba3acbfdf5887488253e6cd5878797a1f9e5990abf60ecf980f3ca5a0a2c1360"
+    },
+    {
+      "name": "Combo_PunchL_Q",
+      "durationSeconds": 0.65,
+      "loopRecommended": false,
+      "file": null,
+      "derivation": "Quest reach adjustment of Combo_PunchL",
+      "sourceSampleSha256": "70ab5ea11454e895b647d02b9275e44160aa9fae7a7f04827477ccc413292c44"
+    },
+    {
+      "name": "Combo_PunchR_Q",
+      "durationSeconds": 0.65,
+      "loopRecommended": false,
+      "file": null,
+      "derivation": "Quest reach adjustment of Combo_PunchR",
+      "sourceSampleSha256": "a41846ae870dc55e26aec6c5cedadc39918f26d006fd8385904735c46a5d6f3a"
+    },
+    {
+      "name": "Combo_UppercutL_Q",
+      "durationSeconds": 0.9,
+      "loopRecommended": false,
+      "file": null,
+      "derivation": "Quest reach adjustment of Combo_UppercutL",
+      "sourceSampleSha256": "eefafe245985c99a3f22d922a0f86d24d3128d878e742748e292443ffd2ef535"
+    },
+    {
+      "name": "Combo_UppercutR_Q",
+      "durationSeconds": 0.9,
+      "loopRecommended": false,
+      "file": null,
+      "derivation": "Quest reach adjustment of Combo_UppercutR",
+      "sourceSampleSha256": "925d43aaa12b75e08be6073572c737a90760170cddacfd20333e868fe9f2bfb3"
     }
   ],
   "files": [
     {
       "file": "Mike_Player1_Blue_Combat_AR.glb",
-      "bytes": 19978136,
-      "sha256": "ac3afd1fa615a2ea5b34de72f22a5780a158369e7b425d619dfcc5cd3b69833f"
+      "bytes": 20278960,
+      "sha256": "8a0a20c7104819dc3110798eb7dce95f42e4ca48eff8a5cf5b953e29c911784c"
     },
     {
       "file": "Mike_Player2_RedOrange_Combat_AR.glb",
-      "bytes": 19087388,
-      "sha256": "a8436e15934cfc82c0f1bbc8c10b63d07289b9787656d5ffcfcf49a362bd7ba5"
+      "bytes": 19388208,
+      "sha256": "51c8a18d57bb8a4a7f8302339f3036a39053397f6654c93084f218eafde13a42"
     }
   ],
   "preservesOriginalGeometrySkinningTexturesAndAnimationSamples": true,
@@ -118,7 +164,7 @@
     "Fight_Arena.glb": "a02bdcce1731f00381511dbf9e9d796d6707a536b771480eef8ce43f7b895735",
     "Mike_Player1_Blue_AR.glb": "906e8fa6902683cebc3850806353be117e92db8ab4b8118f5e638ee112b4696d",
     "Mike_Player2_RedOrange_AR.glb": "3dcbd37716c377d2314ab40c8f4542fc0d48905189f288ae5e7e455757e47948",
-    "fighter-animation-manifest.json": "c4de9f109460d7ee9bc7cd42168eb23d67b471bec46dc67217e88434a28228bc"
+    "fighter-animation-manifest.json": "23dee83a96444473b83e30e569666ae8f3f06cfa04db84ad9381e90101a75eef"
   },
   "previewInspection": {
     "packSha256": "1370c228d11a35d5ff02d2387823bbe4e9bf671a572208a1bac2923205682070",
@@ -144,8 +190,8 @@
     "Mike_Player1_Blue_Combat_AR.glb": "ac3afd1fa615a2ea5b34de72f22a5780a158369e7b425d619dfcc5cd3b69833f",
     "Mike_Player2_RedOrange_Combat_AR.glb": "a8436e15934cfc82c0f1bbc8c10b63d07289b9787656d5ffcfcf49a362bd7ba5"
   },
-  "collisionDataSha256": "d2c0cb91e8b18fcb5076f014ec6d74c95618690f601a39326e1f1a981f231d4f",
-  "contactPreviewInspection": {
+  "collisionDataSha256": "4085c5a774fc951f80cf26000702e5e25d62c750e585a66ad649b6f43baf6556",
+  "previousContactPreviewInspection": {
     "packHashes": {
       "Mike_Player1_Blue_Combat_AR.glb": "ac3afd1fa615a2ea5b34de72f22a5780a158369e7b425d619dfcc5cd3b69833f",
       "Mike_Player2_RedOrange_Combat_AR.glb": "a8436e15934cfc82c0f1bbc8c10b63d07289b9787656d5ffcfcf49a362bd7ba5"

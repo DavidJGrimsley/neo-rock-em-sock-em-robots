@@ -3,13 +3,13 @@
   "source": {
     "blue": {
       "file": "Mike_Player1_Blue_Combat_AR.glb",
-      "bytes": 19978136,
-      "sha256": "ac3afd1fa615a2ea5b34de72f22a5780a158369e7b425d619dfcc5cd3b69833f"
+      "bytes": 20278960,
+      "sha256": "8a0a20c7104819dc3110798eb7dce95f42e4ca48eff8a5cf5b953e29c911784c"
     },
     "red": {
       "file": "Mike_Player2_RedOrange_Combat_AR.glb",
-      "bytes": 19087388,
-      "sha256": "a8436e15934cfc82c0f1bbc8c10b63d07289b9787656d5ffcfcf49a362bd7ba5",
+      "bytes": 19388208,
+      "sha256": "51c8a18d57bb8a4a7f8302339f3036a39053397f6654c93084f218eafde13a42",
       "jointNamesMatchBlue": true
     }
   },
@@ -202,6 +202,7 @@
     "modelSpace": "Same origin as the Combat GLB. Scene scale is fighterScale under quest-rig-outer."
   },
   "arms": {
+    "shellDoubleSided": true,
     "upperStartT": 0.08,
     "upperEndT": 1.08,
     "forearmWristOverlapT": 1.12,
@@ -227,14 +228,14 @@
       },
       "upper": {
         "file": "quest-blue-upper-left.glb",
-        "bytes": 110260,
-        "sha256": "8de7c87d173ed5690f58d4ea4970efd3260b1fdec642fa0d03edb7ff597a074f",
+        "bytes": 110280,
+        "sha256": "25f6720dd1c39fcc4857c1e08659223939d452856a00cec40612009d724bb4fb",
         "triangles": 800
       },
       "forearm": {
         "file": "quest-blue-forearm-left.glb",
-        "bytes": 168444,
-        "sha256": "2c731dc9a6f755a26b9409dbe730f36f76ef3f718e533977ec08477707aaac46",
+        "bytes": 168480,
+        "sha256": "0e000e3f15e4052ca43f934b0b2557d685d09f3781da8b09597ab854c5c026c8",
         "triangles": 1874
       },
       "hand": {
@@ -258,14 +259,14 @@
       },
       "upper": {
         "file": "quest-blue-upper-right.glb",
-        "bytes": 110256,
-        "sha256": "1940859b77c238c018f90f60cc2b82f56c1748915204abf894f597c83784c343",
+        "bytes": 110276,
+        "sha256": "4d95eb1a56e3e2f660f819453942c40cef3e3bcef62e8315bed8ad5aae3b49cf",
         "triangles": 800
       },
       "forearm": {
         "file": "quest-blue-forearm-right.glb",
-        "bytes": 168448,
-        "sha256": "843ff7bfd4823ebe869c27a47dceea08dd45bc7146a0c19dc3acd3b6743223e5",
+        "bytes": 168484,
+        "sha256": "52d15fc3ce559bd7ad56cc21a742cd60238ac9d2a2dbed2c839b308fa1a79411",
         "triangles": 1874
       },
       "hand": {

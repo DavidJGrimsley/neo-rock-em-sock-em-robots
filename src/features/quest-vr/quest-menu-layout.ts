@@ -23,7 +23,7 @@ export const QUEST_TITLE_SIZE = {
   ring: { widthM: 1.2, heightM: 0.46875 },
   pause: { widthM: 0.96, heightM: 0.375 },
   settings: { widthM: 0.96, heightM: 0.375 },
-  result: { widthM: 0.96, heightM: 0.375 },
+  result: { widthM: 0.9, heightM: 0.22 },
 } as const;
 
 // Child of menuFrame(cal). Default calibration is the identity, so these metres
@@ -60,7 +60,7 @@ export const QUEST_MENU_POSE = {
 // - pause: matches menu position above the Pause button card.
 export const QUEST_TITLE_POSE = {
   menu: {
-    position: [0, 0.43, -1.5] as [number, number, number],
+    position: [0, 0.22, -1.5] as [number, number, number],
     rotation: [0, 0, 0] as [number, number, number],
   },
   ring: {
@@ -68,15 +68,15 @@ export const QUEST_TITLE_POSE = {
     rotation: [0, 0, 0] as [number, number, number],
   },
   pause: {
-    position: [0, 0.43, -1.5] as [number, number, number],
+    position: [0, 0.22, -1.5] as [number, number, number],
     rotation: [0, 0, 0] as [number, number, number],
   },
   settings: {
-    position: [0, 0.43, -1.5] as [number, number, number],
+    position: [0, 0.22, -1.5] as [number, number, number],
     rotation: [0, 0, 0] as [number, number, number],
   },
   result: {
-    position: [0, 0.43, -1.5] as [number, number, number],
+    position: [0, 0.14, -1.5] as [number, number, number],
     rotation: [0, 0, 0] as [number, number, number],
   },
 };
@@ -127,6 +127,7 @@ export interface QuestMenuButton {
   y: number;
   width: number;
   height: number;
+  enabled?: boolean;
 }
 
 export interface QuestMenuDrawOp {
@@ -183,6 +184,7 @@ export interface QuestMenuBuildOptions {
   fonts?: QuestMenuFonts;
   titles?: QuestMenuTitles;
   settings?: QuestUserSettings;
+  canRematch?: boolean;
 }
 
 const cardPaddingX = 48;
@@ -200,7 +202,7 @@ function buttonRowsY(hasMessages: boolean) {
 }
 
 function placeRow(
-  items: { action: QuestMenuAction; label: string }[],
+  items: { action: QuestMenuAction; label: string; enabled?: boolean }[],
   y: number
 ): QuestMenuButton[] {
   const gap = items.length >= 3 ? 28 : buttonGap;
@@ -213,7 +215,15 @@ function placeRow(
   const total = items.length * width + (items.length - 1) * gap;
   let x = Math.round((QUEST_MENU_TEXTURE.widthPx - total) / 2);
   return items.map((item) => {
-    const button = { ...item, x, y, width, height: buttonHeight };
+    const button: QuestMenuButton = {
+      action: item.action,
+      label: item.label,
+      x,
+      y,
+      width,
+      height: buttonHeight,
+    };
+    if (item.enabled === false) button.enabled = false;
     x += width + gap;
     return button;
   });
@@ -228,6 +238,7 @@ function resolveButtonArgs(
         posture?: QuestMenuPosture;
         hasMessages?: boolean;
         settings?: QuestUserSettings;
+        canRematch?: boolean;
       } = false,
   postureArg?: QuestMenuPosture
 ): {
@@ -235,6 +246,7 @@ function resolveButtonArgs(
   posture: QuestMenuPosture;
   hasMessages: boolean;
   settings?: QuestUserSettings;
+  canRematch?: boolean;
 } {
   if (typeof arg === 'boolean') {
     return {
@@ -251,6 +263,7 @@ function resolveButtonArgs(
     posture: arg.posture ?? postureArg ?? 'standing',
     hasMessages: arg.hasMessages === true,
     settings: arg.settings,
+    canRematch: arg.canRematch,
   };
 }
 
@@ -270,6 +283,7 @@ export function questMenuButtons(
         posture?: QuestMenuPosture;
         hasMessages?: boolean;
         settings?: QuestUserSettings;
+        canRematch?: boolean;
       } = false,
   postureArg?: QuestMenuPosture
 ): QuestMenuButton[] {
@@ -278,12 +292,13 @@ export function questMenuButtons(
     posture,
     hasMessages,
     settings = DEFAULT_QUEST_SETTINGS,
+    canRematch,
   } = resolveButtonArgs(acknowledgedOrOptions, postureArg);
   const postureButton = {
     action: 'posture' as const,
     label: posture === 'seated' ? 'Seated' : 'Standing',
   };
-  const items: { action: QuestMenuAction; label: string }[] =
+  const items: { action: QuestMenuAction; label: string; enabled?: boolean }[] =
     page === 'settings'
       ? [
           { action: 'music-volume', label: `Music ${Math.round(settings.musicVolume * 100)}%` },
@@ -315,7 +330,7 @@ export function questMenuButtons(
             ]
           : page === 'result'
             ? [
-                { action: 'ready' as const, label: 'Rematch' },
+                { action: 'ready' as const, label: 'Rematch', enabled: canRematch !== false },
                 { action: 'back' as const, label: 'Menu' },
                 { action: 'exit' as const, label: 'Exit' },
               ]
@@ -410,7 +425,10 @@ function pushButton(
   acknowledged: boolean,
   font?: string | null
 ) {
-  const colors = buttonColors(button.action, hovered, acknowledged);
+  const colors =
+    button.enabled === false
+      ? { fill: '#334155', text: '#64748b' }
+      : buttonColors(button.action, hovered, acknowledged);
   const inset = button.action === 'back' ? 6 : 0;
   if (inset > 0) {
     ops.push({
@@ -556,6 +574,7 @@ export function buildQuestMenu(
     posture,
     hasMessages,
     settings: options.settings,
+    canRematch: options.canRematch,
   });
   const { topRowY } = buttonRowsY(hasMessages);
 
@@ -615,6 +634,75 @@ export function buildQuestMenu(
     specKey: JSON.stringify({
       width: widthPx,
       height: heightPx,
+      ops,
+    }),
+  };
+}
+
+export function questOutcomePhrase(
+  outcome: 'blue' | 'red' | 'draw' | null | undefined,
+  wins?: { blue: number; red: number } | null
+): 'You Lost' | 'Draw' | `You Win ${number}-${number}` {
+  if (outcome === 'red') return 'You Lost';
+  if (outcome === 'draw' || outcome !== 'blue') return 'Draw';
+  const clamp = (value: number) => Math.max(0, Math.min(3, Math.round(value)));
+  const blue = clamp(wins?.blue ?? 0);
+  const red = clamp(wins?.red ?? 0);
+  return `You Win ${blue}-${red}`;
+}
+
+/** Transparent iOS outcome artwork sitting just above the compact Result buttons. */
+export function buildQuestOutcomeTitle(options: {
+  phrase: string;
+  uri?: string | null;
+  aspect?: number | null;
+  fonts?: QuestMenuFonts;
+}): QuestMenuTitleModel {
+  const aspect = options.aspect && options.aspect > 0 ? options.aspect : 8;
+  const maxWidth = QUEST_TITLE_TEXTURE.widthPx - 64;
+  const maxHeight = QUEST_TITLE_TEXTURE.heightPx - 48;
+  let width = maxWidth;
+  let height = Math.round(width / aspect);
+  if (height > maxHeight) {
+    height = maxHeight;
+    width = Math.round(height * aspect);
+  }
+  const x = Math.round((QUEST_TITLE_TEXTURE.widthPx - width) / 2);
+  const y = Math.round((QUEST_TITLE_TEXTURE.heightPx - height) / 2);
+  const titleFont = options.fonts?.button ?? options.fonts?.body;
+  const ops: QuestMenuDrawOp[] = options.uri
+    ? [
+        {
+          op: 'image',
+          uri: options.uri,
+          x,
+          y,
+          width,
+          height,
+          text: options.phrase,
+        },
+      ]
+    : [
+        {
+          op: 'text',
+          text: options.phrase,
+          x: QUEST_TITLE_TEXTURE.widthPx / 2,
+          y: y + Math.max(0, Math.round((height - 72) / 2)),
+          size: 72,
+          color: options.phrase === 'You Lost' ? SECONDARY : PRIMARY,
+          align: 'center',
+          bold: true,
+          ...(titleFont ? { font: titleFont } : {}),
+          maxWidth: QUEST_TITLE_TEXTURE.widthPx - 48,
+        },
+      ];
+  return {
+    widthPx: QUEST_TITLE_TEXTURE.widthPx,
+    heightPx: QUEST_TITLE_TEXTURE.heightPx,
+    ops,
+    specKey: JSON.stringify({
+      width: QUEST_TITLE_TEXTURE.widthPx,
+      height: QUEST_TITLE_TEXTURE.heightPx,
       ops,
     }),
   };

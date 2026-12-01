@@ -2,8 +2,14 @@ import { useEffect, useLayoutEffect, useRef } from 'react';
 import { AppState } from 'react-native';
 import { createAudioPlayer, setAudioModeAsync } from 'expo-audio';
 import { Asset } from 'expo-asset';
-import { ArenaAudio } from './arena-audio';
+import { ArenaAudio, type ArenaVoiceMode } from './arena-audio';
 import type { ArenaMatch } from './arena-match';
+
+export interface UseArenaAudioOptions {
+  voiceMode?: ArenaVoiceMode;
+  forceAppActive?: boolean;
+  onDiagnostic?: (message: string) => void;
+}
 
 const sources = {
   menu: require('../../../assets/arena/sounds/menu.m4a'),
@@ -20,25 +26,42 @@ const sources = {
   round5: require('../../../assets/arena/sounds/round5.wav'),
 };
 
+function audioErrorText(error: unknown) {
+  if (error instanceof Error) return error.message;
+  if (typeof error === 'object' && error !== null && 'message' in error) {
+    const message = error.message;
+    if (typeof message === 'string' && message.length > 0) return message;
+  }
+  return String(error);
+}
+
+function reportArenaAudio(options: UseArenaAudioOptions | undefined, message: string) {
+  if (options?.onDiagnostic) options.onDiagnostic(message);
+  else console.warn(message);
+}
+
 export function useArenaAudio(
   match: ArenaMatch | null,
   landscape: boolean,
   titleVisible: boolean,
-  musicVolumeCap = 0.45
+  musicVolumeCap = 0.45,
+  options?: UseArenaAudioOptions
 ) {
   const owner = useRef<ArenaAudio | null>(null);
-  const inputs = useRef({ match, landscape, titleVisible, musicVolumeCap });
+  const inputs = useRef({ match, landscape, titleVisible, musicVolumeCap, options });
   useLayoutEffect(() => {
-    inputs.current = { match, landscape, titleVisible, musicVolumeCap };
-  }, [match, landscape, titleVisible, musicVolumeCap]);
+    inputs.current = { match, landscape, titleVisible, musicVolumeCap, options };
+  }, [match, landscape, titleVisible, musicVolumeCap, options]);
   const disposal = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => {
     let attached = true;
     clearTimeout(disposal.current);
+    const appActive = () =>
+      inputs.current.options?.forceAppActive ? true : AppState.currentState === 'active';
     const sync = () => {
       owner.current?.connect(inputs.current.match);
       owner.current?.environment(
-        AppState.currentState === 'active',
+        appActive(),
         inputs.current.landscape,
         inputs.current.titleVisible
       );
@@ -64,12 +87,17 @@ export function useArenaAudio(
                   keepAudioSessionActive: true,
                 }
               ),
-            inputs.current.musicVolumeCap
+            inputs.current.musicVolumeCap,
+            {
+              voiceMode: inputs.current.options?.voiceMode,
+              onDiagnostic: (message) => reportArenaAudio(inputs.current.options, message),
+            }
           );
           sync();
         })
-        .catch(() => {
+        .catch((error: unknown) => {
           // Playback failure keeps the match's manifest-duration silent fallback available.
+          reportArenaAudio(inputs.current.options, `init failed: ${audioErrorText(error)}`);
         });
     } else sync();
     const appState = AppState.addEventListener('change', sync);
@@ -94,6 +122,10 @@ export function useArenaAudio(
   useEffect(() => {
     owner.current?.connect(match);
     owner.current?.setMusicVolume(musicVolumeCap);
-    owner.current?.environment(AppState.currentState === 'active', landscape, titleVisible);
-  }, [match, landscape, musicVolumeCap, titleVisible]);
+    owner.current?.environment(
+      options?.forceAppActive ? true : AppState.currentState === 'active',
+      landscape,
+      titleVisible
+    );
+  }, [match, landscape, musicVolumeCap, titleVisible, options?.forceAppActive]);
 }

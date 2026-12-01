@@ -63,10 +63,12 @@ export function questMenuPanelPose(cal: Calibration, page: QuestMenuPage, hasMes
 
 /**
  * The floating transparent branded title centre and orientation built from
- * menuFrame(cal) and QUEST_TITLE_POSE[page].
+ * menuFrame(cal) and QUEST_TITLE_POSE[page]. Menu, pause, and settings titles
+ * rise with the alert card.
  */
-export function questMenuTitlePose(cal: Calibration, page: QuestMenuPage) {
-  return worldPoseFromLocal(cal, QUEST_TITLE_POSE[page]);
+export function questMenuTitlePose(cal: Calibration, page: QuestMenuPage, hasMessages = false) {
+  const raiseTitle = hasMessages && (page === 'menu' || page === 'pause' || page === 'settings');
+  return worldPoseFromLocal(cal, QUEST_TITLE_POSE[page], raiseTitle ? QUEST_MENU_ALERT_SHIFT_M : 0);
 }
 
 export interface QuestMenuPanelFrame {

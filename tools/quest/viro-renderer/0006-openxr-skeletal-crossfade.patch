@@ -31,15 +31,14 @@ index 33042de..073fea6 100644
      /*
       The binding transformation to use when moving from model space into bone local
 diff --git a/ViroRenderer/VROSkeletalAnimation.cpp b/ViroRenderer/VROSkeletalAnimation.cpp
-index b3a60a9..26b3b19 100644
+index b3a60a9..98fade0 100644
 --- a/ViroRenderer/VROSkeletalAnimation.cpp
 +++ b/ViroRenderer/VROSkeletalAnimation.cpp
-@@ -32,9 +32,110 @@
+@@ -32,9 +32,145 @@
  #include "VROShaderModifier.h"
  #include "VROBone.h"
  #include "VROSkinner.h"
 +#include "VROQuaternion.h"
-+#include "VROMath.h"
 +#include <algorithm>
 +#include <cmath>
  #include <sstream>
@@ -59,18 +58,19 @@ index b3a60a9..26b3b19 100644
 +    if (out.s.x < 1e-6f || out.s.y < 1e-6f || out.s.z < 1e-6f) {
 +        return out;
 +    }
-+    float c0x = m[0] / out.s.x, c0y = m[1] / out.s.x, c0z = m[2] / out.s.x;
-+    float c1x = m[4] / out.s.y, c1y = m[5] / out.s.y, c1z = m[6] / out.s.y;
-+    float c2x = m[8] / out.s.z, c2y = m[9] / out.s.z, c2z = m[10] / out.s.z;
-+    float det = c0x * (c1y * c2z - c1z * c2y)
-+              - c1x * (c0y * c2z - c0z * c2y)
-+              + c2x * (c0y * c1z - c0z * c1y);
-+    if (det <= 0.0f) {
++    const VROVector3f x(m[0] / out.s.x, m[1] / out.s.x, m[2] / out.s.x);
++    const VROVector3f y(m[4] / out.s.y, m[5] / out.s.y, m[6] / out.s.y);
++    const VROVector3f z(m[8] / out.s.z, m[9] / out.s.z, m[10] / out.s.z);
++    const float determinant = x.dot(y.cross(z));
++    if (std::abs(determinant) < 1e-6f) {
 +        return out;
++    }
++    if (determinant < 0.0f) {
++        // Keep a reflection in the scale so the quaternion represents a proper rotation.
++        out.s.x = -out.s.x;
 +    }
 +    out.t = m.extractTranslation();
 +    out.q = m.extractRotation(out.s);
-+    out.q.normalize();
 +    out.valid = true;
 +    return out;
 +}
@@ -82,6 +82,29 @@ index b3a60a9..26b3b19 100644
 +    m[8] *= s.z; m[9] *= s.z; m[10] *= s.z;
 +    m[12] = t.x; m[13] = t.y; m[14] = t.z;
 +    return m;
++}
++
++VROMatrix4f interpolateBonePoses(const SkeletalPoseSample &from, const SkeletalPoseSample &to,
++                                float fraction) {
++    VROQuaternion endRotation = to.q;
++    if (from.q.dotProduct(endRotation) < 0.0f) {
++        endRotation *= -1.0f;
++    }
++    VROQuaternion rotation = VROQuaternion::slerp(from.q, endRotation, fraction);
++    rotation.normalize();
++    return composeBoneMatrix(from.t.interpolate(to.t, fraction), rotation,
++                             from.s.interpolate(to.s, fraction));
++}
++
++float clipBlendDuration(const std::string &name, float duration) {
++    if (name == "BlockHit" || name.compare(0, 3, "Hit") == 0) {
++        return std::min(0.02f, duration * 0.08f);
++    }
++    if (name.compare(0, 6, "Combo_") == 0 || name.compare(0, 5, "Punch") == 0 ||
++        name.compare(0, 8, "Uppercut") == 0 || name.compare(0, 5, "Block") == 0) {
++        return std::min(0.045f, duration * 0.08f);
++    }
++    return std::min(0.10f, duration * 0.15f);
 +}
 +
 +class VROSkeletalBoneAnimation : public VROAnimation {
@@ -99,25 +122,13 @@ index b3a60a9..26b3b19 100644
 +          _blendFraction(blendFraction) {}
 +
 +    void processAnimationFrame(float t) override {
-+        VROMatrix4f value = VROMathInterpolateKeyFrameMatrix4f(t, _keyTimes, _keyValues);
++        VROMatrix4f value = sampleKeyframes(t);
 +        if (_startPose.valid && _blendFraction > 0.0f && t < _blendFraction) {
-+            float u = std::max(0.0f, std::min(1.0f, t / _blendFraction));
-+            float w = u * u * (3.0f - 2.0f * u);
-+            SkeletalPoseSample targetPose = decomposeBoneMatrix(value);
++            const float u = std::max(0.0f, t / _blendFraction);
++            const float w = u * u * (3.0f - 2.0f * u);
++            const SkeletalPoseSample targetPose = decomposeBoneMatrix(value);
 +            if (targetPose.valid) {
-+                VROVector3f tBlend(
-+                    _startPose.t.x + (targetPose.t.x - _startPose.t.x) * w,
-+                    _startPose.t.y + (targetPose.t.y - _startPose.t.y) * w,
-+                    _startPose.t.z + (targetPose.t.z - _startPose.t.z) * w
-+                );
-+                VROQuaternion qBlend = VROQuaternion::slerp(_startPose.q, targetPose.q, w);
-+                qBlend.normalize();
-+                VROVector3f sBlend(
-+                    _startPose.s.x + (targetPose.s.x - _startPose.s.x) * w,
-+                    _startPose.s.y + (targetPose.s.y - _startPose.s.y) * w,
-+                    _startPose.s.z + (targetPose.s.z - _startPose.s.z) * w
-+                );
-+                value = composeBoneMatrix(tBlend, qBlend, sBlend);
++                value = interpolateBonePoses(_startPose, targetPose, w);
 +            }
 +        }
 +        std::shared_ptr<VROAnimatable> animatable = _animatable.lock();
@@ -134,6 +145,30 @@ index b3a60a9..26b3b19 100644
 +    }
 +
 +private:
++    VROMatrix4f sampleKeyframes(float time) const {
++        const auto upper = std::upper_bound(_keyTimes.begin(), _keyTimes.end(), time);
++        if (upper == _keyTimes.begin()) {
++            return _keyValues.front();
++        }
++        if (upper == _keyTimes.end()) {
++            return _keyValues.back();
++        }
++
++        const size_t next = upper - _keyTimes.begin();
++        const size_t previous = next - 1;
++        if (time == _keyTimes[previous]) {
++            return _keyValues[previous];
++        }
++        const float fraction = (time - _keyTimes[previous]) / (*upper - _keyTimes[previous]);
++        const SkeletalPoseSample from = decomposeBoneMatrix(_keyValues[previous]);
++        const SkeletalPoseSample to = decomposeBoneMatrix(_keyValues[next]);
++        if (!from.valid || !to.valid) {
++            // A singular transform has no unique rotation. Use an authored pose for this span.
++            return fraction < 0.5f ? _keyValues[previous] : _keyValues[next];
++        }
++        return interpolateBonePoses(from, to, fraction);
++    }
++
 +    std::vector<float> _keyTimes;
 +    std::vector<VROMatrix4f> _keyValues;
 +    std::function<void(VROAnimatable *const, VROMatrix4f)> _method;
@@ -145,34 +180,34 @@ index b3a60a9..26b3b19 100644
  std::shared_ptr<VROExecutableAnimation> VROSkeletalAnimation::copy() {
      std::vector<std::unique_ptr<VROSkeletalAnimationFrame>> frames;
      for (std::unique_ptr<VROSkeletalAnimationFrame> &origFrame : _frames) {
-@@ -94,6 +195,12 @@ void VROSkeletalAnimation::execute(std::shared_ptr<VRONode> node, std::function<
+@@ -94,6 +230,11 @@ void VROSkeletalAnimation::execute(std::shared_ptr<VRONode> node, std::function<
          }
      }
  
 +    std::shared_ptr<VROSkeleton> skeleton = _skinner->getSkeleton();
 +    const bool isClipSwitch = !skeleton->getActiveClipName().empty() && skeleton->getActiveClipName() != _name;
-+    skeleton->setActiveClipName(_name);
-+    const float blendDuration = isClipSwitch ? std::min(0.14f, _duration * 0.18f) : 0.0f;
++    const float blendDuration = isClipSwitch ? clipBlendDuration(_name, _duration) : 0.0f;
 +    const float blendFraction = (_duration > 1e-4f && blendDuration > 0.0f) ? (blendDuration / _duration) : 0.0f;
 +
      VROTransaction::begin();
      VROTransaction::setAnimationDuration(_duration);
      VROTransaction::setAnimationTimeOffset(_timeOffset);
-@@ -102,18 +209,27 @@ void VROSkeletalAnimation::execute(std::shared_ptr<VRONode> node, std::function<
+@@ -102,18 +243,33 @@ void VROSkeletalAnimation::execute(std::shared_ptr<VRONode> node, std::function<
  
      for (auto kv : boneKeyTimes) {
          int boneIndex = kv.first;
 -        std::shared_ptr<VROBone> bone = _skinner->getSkeleton()->getBone(boneIndex);
 +        std::shared_ptr<VROBone> bone = skeleton->getBone(boneIndex);
++        const bool isLegacy = bone->getTransformType() == VROBoneTransformType::Legacy;
 +        SkeletalPoseSample startPose;
-+        if (blendFraction > 0.0f && bone->hasPose() && bone->getTransformType() == VROBoneTransformType::Legacy) {
++        if (isLegacy && blendFraction > 0.0f && bone->hasPose()) {
 +            startPose = decomposeBoneMatrix(bone->getTransform());
 +        }
          
          std::vector<float> &keyTimes = kv.second;
          std::vector<VROMatrix4f> &keyValues = boneKeyValues[boneIndex];
 -        std::shared_ptr<VROAnimation> animation = std::make_shared<VROAnimationMatrix4f>([shared_w, boneIndex](VROAnimatable *const animatable, VROMatrix4f m) {
-+        auto applyBone = [shared_w, boneIndex](VROAnimatable *const animatable, VROMatrix4f m) {
++        auto applyBone = [shared_w](VROAnimatable *const animatable, VROMatrix4f m) {
              std::shared_ptr<VROSkeletalAnimation> shared = shared_w.lock();
              if (!shared) {
                  return;
@@ -180,15 +215,34 @@ index b3a60a9..26b3b19 100644
              VROBone *bone = ((VROBone *)animatable);
              bone->setTransform(m, bone->getTransformType());
 -        }, keyTimes, keyValues);
++            // Android can replace a newly queued animation before its first frame.
++            // Track the clip that actually wrote the pose so the replacement can still blend.
++            shared->_skinner->getSkeleton()->setActiveClipName(shared->_name);
 +        };
-+        std::shared_ptr<VROAnimation> animation = (startPose.valid && blendFraction > 0.0f)
-+            ? std::static_pointer_cast<VROAnimation>(
-+                std::make_shared<VROSkeletalBoneAnimation>(applyBone, keyTimes, keyValues, startPose, blendFraction))
-+            : std::static_pointer_cast<VROAnimation>(
-+                std::make_shared<VROAnimationMatrix4f>(applyBone, keyTimes, keyValues));
++        std::shared_ptr<VROAnimation> animation;
++        if (isLegacy) {
++            animation = std::make_shared<VROSkeletalBoneAnimation>(applyBone, keyTimes, keyValues,
++                                                                    startPose, blendFraction);
++        } else {
++            animation = std::make_shared<VROAnimationMatrix4f>(applyBone, keyTimes, keyValues);
++        }
          
          bone->animate(animation);
      }
+@@ -154,10 +310,11 @@ void VROSkeletalAnimation::resume() {
+     }
+ }
+ 
+-void VROSkeletalAnimation::terminate(bool jumpToEnd) {
++void VROSkeletalAnimation::terminate(bool /* jumpToEnd */) {
+     std::shared_ptr<VROTransaction> transaction = _transaction.lock();
+     if (transaction) {
+-        VROTransaction::terminate(transaction, jumpToEnd);
++        // An interrupted clip must leave the pose available for the next clip's crossfade.
++        VROTransaction::terminate(transaction, false);
+         _transaction.reset();
+     }
+ }
 diff --git a/ViroRenderer/VROSkeleton.h b/ViroRenderer/VROSkeleton.h
 index a3eec8c..e5d233b 100644
 --- a/ViroRenderer/VROSkeleton.h

@@ -496,5 +496,51 @@
   "unrealNotifiesRequireAppImplementation": true,
   "existingGeometrySkinMaterialsAndImagePayloadsPreservedInBlue": true,
   "rawExportCount": 23,
-  "nativePhoneValidationOfNewPack": "pending"
+  "nativePhoneValidationOfNewPack": "pending",
+  "questCombo": [
+    {
+      "clip": "Combo_PunchL_Q",
+      "baseClip": "Combo_PunchL",
+      "hand": "left",
+      "durationSeconds": 0.6499999761581421,
+      "hitCheckSeconds": 0.30000001192092896,
+      "comboCheckSeconds": 0.5199999809265137
+    },
+    {
+      "clip": "Combo_PunchR_Q",
+      "baseClip": "Combo_PunchR",
+      "hand": "right",
+      "durationSeconds": 0.6499999761581421,
+      "hitCheckSeconds": 0.30000001192092896,
+      "comboCheckSeconds": 0.5199999809265137
+    },
+    {
+      "clip": "Combo_UppercutL_Q",
+      "baseClip": "Combo_UppercutL",
+      "hand": "left",
+      "durationSeconds": 0.8999999761581421,
+      "hitCheckSeconds": 0.47999998927116394,
+      "comboCheckSeconds": 0.7799999713897705
+    },
+    {
+      "clip": "Combo_UppercutR_Q",
+      "baseClip": "Combo_UppercutR",
+      "hand": "right",
+      "durationSeconds": 0.8999999761581421,
+      "hitCheckSeconds": 0.47999998927116394,
+      "comboCheckSeconds": 0.7799999713897705
+    }
+  ],
+  "combatFiles": [
+    {
+      "file": "Mike_Player1_Blue_Combat_AR.glb",
+      "bytes": 20278960,
+      "sha256": "8a0a20c7104819dc3110798eb7dce95f42e4ca48eff8a5cf5b953e29c911784c"
+    },
+    {
+      "file": "Mike_Player2_RedOrange_Combat_AR.glb",
+      "bytes": 19388208,
+      "sha256": "51c8a18d57bb8a4a7f8302339f3036a39053397f6654c93084f218eafde13a42"
+    }
+  ]
 }

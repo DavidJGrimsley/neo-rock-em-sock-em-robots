@@ -43,6 +43,8 @@ import {
   type ArenaPlacement,
 } from './arena-protocol.ts';
 
+type RoundCue = Extract<AnnouncementKey, `round${number}`>;
+
 export interface MatchSnapshot extends ArenaSnapshot {
   mainAudioSource: MainAudioSource;
   announcement: ArenaAnnouncement | null;
@@ -97,6 +99,7 @@ export class ArenaMatch {
   private countdown = 0;
   private mainAudioSource: MainAudioSource;
   private announcement: ArenaAnnouncement | null = null;
+  private pendingRoundCue: RoundCue | null = null;
   private audioAvailable = false;
   private audioActive = true;
   private announcementDone: string | null = null;
@@ -695,29 +698,23 @@ export class ArenaMatch {
   abandon(message = 'The other player left. No winner awarded.') {
     this.stage = 'abandoned';
     this.localReady = false;
+    this.pendingRoundCue = null;
     this.networkMessage = message;
     this.clearInput();
     this.round.pauseRound();
     this.publish();
   }
-  private startCountdown() {
+  private startCountdown(holdRoundCue: boolean) {
     this.localReady = false;
     this.clearInput();
     this.epoch++;
-    this.countdown =
-      voiceDuration(
-        `round${Math.min(5, this.wins.blue + this.wins.red + 1)}` as Exclude<
-          AnnouncementKey,
-          'result'
-        >
-      ) +
-      voiceDuration('ready') +
-      AUDIO_BUFFER * 2;
+    const cue = `round${Math.min(5, this.wins.blue + this.wins.red + 1)}` as RoundCue;
+    this.countdown = voiceDuration(cue) + voiceDuration('ready') + AUDIO_BUFFER * 2;
     this.stage = 'countdown';
     this.battleMusicStarted = true;
-    this.beginAnnouncement(
-      `round${Math.min(5, this.wins.blue + this.wins.red + 1)}` as AnnouncementKey
-    );
+    this.pendingRoundCue = holdRoundCue ? cue : null;
+    if (holdRoundCue) this.announcement = null;
+    else this.beginAnnouncement(cue);
   }
   private acceptCommand(command: ArenaCommand, fighter: FighterId) {
     if (
@@ -732,7 +729,7 @@ export class ArenaMatch {
       fighter === this.localFighter && (rawHand === 'L' || rawHand === 'R') ? rawHand : undefined;
     this.round.command(command.kind, fighter, command.roundId, safeHand);
   }
-  tick = (token: number, dt: number) => {
+  tick = (token: number, dt: number, options?: { holdRoundCue?: boolean }) => {
     if (!this.isCurrent(token) || !Number.isFinite(dt) || dt <= 0 || dt > 0.1) return;
     this.checkReadiness();
     const simulate = !this.orientationPause() && this.capable() && this.peerCapable();
@@ -776,7 +773,7 @@ export class ArenaMatch {
       this.analog = null;
       this.round.clearHeldMovement();
     }
-    if (this.mode !== 'guest' && simulate) this.advanceMatch(dt);
+    if (this.mode !== 'guest' && simulate) this.advanceMatch(dt, options?.holdRoundCue ?? false);
     if (
       this.presentation &&
       this.stage === 'presenting' &&
@@ -786,7 +783,7 @@ export class ArenaMatch {
       this.presentation.tick(combatDt);
     this.publish();
   };
-  private advanceMatch(dt: number) {
+  private advanceMatch(dt: number, holdRoundCue: boolean) {
     const round = this.round.getSnapshot();
     const cueAtStart = this.announcement;
     if (this.stage === 'paused' && this.capable() && this.peerCapable() && this.bothReady()) {
@@ -797,15 +794,22 @@ export class ArenaMatch {
       this.clearInput();
       if (this.stage === 'fighting' || this.stage === 'presenting') this.round.resume();
     }
-    if (this.stage === 'lobby' && this.bothReady()) this.startCountdown();
+    if (this.stage === 'lobby' && this.bothReady()) this.startCountdown(holdRoundCue);
     else if (this.stage === 'finished' && this.bothReady() && this.resultsUnlocked()) {
       this.matchId++;
       this.wins = { blue: 0, red: 0 };
       this.knockout = null;
       this.presentation = null;
       this.round.prepareRound();
-      this.startCountdown();
+      this.startCountdown(holdRoundCue);
     } else if (this.stage === 'countdown') {
+      if (this.pendingRoundCue) {
+        if (!holdRoundCue) {
+          this.beginAnnouncement(this.pendingRoundCue);
+          this.pendingRoundCue = null;
+        }
+        return;
+      }
       this.countdown =
         Math.max(
           0,
@@ -877,7 +881,7 @@ export class ArenaMatch {
       if (nextRoundReady && this.round.prepareRound()) {
         this.knockout = null;
         this.presentation = null;
-        this.startCountdown();
+        this.startCountdown(holdRoundCue);
       }
     }
     if (
@@ -1119,6 +1123,7 @@ export class ArenaMatch {
   };
   dispose = () => {
     this.disposed = true;
+    this.pendingRoundCue = null;
     this.clearInput();
     this.round.dispose();
   };

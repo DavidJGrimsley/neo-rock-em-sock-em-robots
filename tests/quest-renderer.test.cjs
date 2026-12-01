@@ -1,5 +1,7 @@
+/* global __dirname */
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -20,8 +22,19 @@ test('the OpenXR pointer patch is pinned, depth-tested, and isolated from click 
     lock.stockRendererSha256,
     '2b3280493c4a788cc14319e263f1c2769bf3e54b22c9e4cc7673319967ccacd4'
   );
-  // The pointer patch applies first; 0002 (menu layer) is covered in quest-menu-compositor.
-  assert.equal(lock.patches[0], '0001-openxr-pointer-depth-origin-reticle.patch');
+  assert.deepEqual(lock.patches, [
+    '0001-openxr-pointer-depth-origin-reticle.patch',
+    '0002-openxr-quest-panel-layer.patch',
+    '0003-openxr-quest-input-sampler.patch',
+    '0004-openxr-quest-rig-sync.patch',
+    '0005-openxr-controller-attached-hands.patch',
+    '0006-openxr-skeletal-crossfade.patch',
+    '0007-openxr-quest-haptics.patch',
+    '0008-openxr-menu-pause-view-hud.patch',
+    '0009-openxr-near-plane.patch',
+    '0010-openxr-pointer-visibility.patch',
+    '0011-openxr-allow-headset-sleep.patch',
+  ]);
   const patch = read(`tools/quest/viro-renderer/${lock.patches[0]}`);
   assert.doesNotMatch(patch, /anthropic/i);
   assert.match(patch, /kHitSurfaceBias\s+=\s+0\.008f/);
@@ -134,16 +147,119 @@ test('a renderer built without the menu layer patch is rejected at prebuild', ()
   }
 });
 
-test('the skeletal crossfade patch blends clip switches smoothly without affecting loop restarts or JNI exports', () => {
+test('Legacy skeletal tracks interpolate rigid poses and interruptions preserve the current frame', () => {
   const lock = JSON.parse(read('tools/quest/viro-renderer/lock.json'));
   assert.equal(lock.patches[5], '0006-openxr-skeletal-crossfade.patch');
   const patch = read(`tools/quest/viro-renderer/${lock.patches[5]}`);
-  assert.match(patch, /getActiveClipName/);
-  assert.match(patch, /setActiveClipName/);
+  assert.match(
+    patch,
+    /const bool isClipSwitch = !skeleton->getActiveClipName\(\)\.empty\(\) && skeleton->getActiveClipName\(\) != _name;/
+  );
+  assert.match(patch, /blendDuration = isClipSwitch \? clipBlendDuration\(_name, _duration\) : 0\.0f;/);
+  assert.match(
+    patch,
+    /if \(name == "BlockHit" \|\| name\.compare\(0, 3, "Hit"\) == 0\) \{\r?\n\+\s+return std::min\(0\.02f, duration \* 0\.08f\);/
+  );
+  for (const prefix of ['Combo_', 'Punch', 'Uppercut', 'Block']) {
+    assert.ok(patch.includes(`name.compare(0, ${prefix.length}, "${prefix}") == 0`));
+  }
+  assert.match(patch, /return std::min\(0\.045f, duration \* 0\.08f\);/);
+  assert.match(patch, /return std::min\(0\.10f, duration \* 0\.15f\);/);
+  // A duplicate execute before the first frame must still see the outgoing clip.
+  assert.deepEqual(patch.match(/->setActiveClipName\([^\r\n]+\);/g), [
+    '->setActiveClipName(shared->_name);',
+  ]);
+  assert.match(
+    patch,
+    /auto applyBone = [^\r\n]+\{[\s\S]*?bone->setTransform\(m, bone->getTransformType\(\)\);[\s\S]*?shared->_skinner->getSkeleton\(\)->setActiveClipName\(shared->_name\);\r?\n\+\s+\};/
+  );
+  assert.match(
+    patch,
+    /void finish\(\) override \{[\s\S]*?_method\(animatable\.get\(\), _keyValues\.back\(\)\);/
+  );
+  assert.match(
+    patch,
+    /if \(isLegacy\) \{\r?\n\+\s+animation = std::make_shared<VROSkeletalBoneAnimation>\(applyBone,[\s\S]*?\} else \{\r?\n\+\s+animation = std::make_shared<VROAnimationMatrix4f>\(applyBone,/
+  );
   assert.match(patch, /hasPose/);
-  assert.match(patch, /VROQuaternion::slerp/);
-  assert.match(patch, /isClipSwitch/);
+  assert.match(patch, /value = sampleKeyframes\(t\);\r?\n\+\s+if \(_startPose\.valid/);
+  assert.match(patch, /std::upper_bound\(_keyTimes\.begin\(\), _keyTimes\.end\(\), time\)/);
+  assert.match(patch, /decomposeBoneMatrix\(_keyValues\[previous\]\)/);
+  assert.match(patch, /decomposeBoneMatrix\(_keyValues\[next\]\)/);
+  assert.match(patch, /return interpolateBonePoses\(from, to, fraction\);/);
+  assert.match(patch, /if \(from\.q\.dotProduct\(endRotation\) < 0\.0f\) \{\r?\n\+\s+endRotation \*= -1\.0f;/);
+  assert.match(patch, /VROQuaternion::slerp\(from\.q, endRotation, fraction\)/);
+  assert.match(patch, /composeBoneMatrix\(from\.t\.interpolate\(to\.t, fraction\), rotation,\r?\n\+\s+from\.s\.interpolate\(to\.s, fraction\)\)/);
+  assert.doesNotMatch(patch, /VROMathInterpolateKeyFrameMatrix4f/);
+  assert.match(patch, /^\+\s+VROTransaction::terminate\(transaction, false\);$/m);
   assert.doesNotMatch(patch, /Java_|JNIEXPORT/);
+});
+
+test('the skeletal and headset sleep patches match their pinned SHA-256 values', () => {
+  const lock = JSON.parse(read('tools/quest/viro-renderer/lock.json'));
+  for (const index of [5, 10]) {
+    const file = lock.patches[index];
+    const bytes = fs.readFileSync(path.join(repo, 'tools/quest/viro-renderer', file));
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), lock.patchSha256[file], file);
+  }
+});
+
+test('the OpenXR view clears the keep-screen-on flag at initialization and pause', () => {
+  const patch = read('tools/quest/viro-renderer/0011-openxr-allow-headset-sleep.patch');
+  const clear = /^\+\s+activity\.getWindow\(\)\.clearFlags\(WindowManager\.LayoutParams\.FLAG_KEEP_SCREEN_ON\);$/gm;
+  assert.equal([...patch.matchAll(clear)].length, 2);
+  assert.match(patch, /^-\s+activity\.getWindow\(\)\.addFlags\(WindowManager\.LayoutParams\.FLAG_KEEP_SCREEN_ON\);$/m);
+  assert.match(
+    patch,
+    /public void onActivityPaused\(Activity activity\) \{[\s\S]*?\+\s+if \(activity == null \|\| mWeakActivity\.get\(\) != activity\) \{[\s\S]*?return;[\s\S]*?\+\s+activity\.getWindow\(\)\.clearFlags/
+  );
+});
+
+test('OpenXR frame preparation and per-eye rendering both use a 0.05 m near plane', () => {
+  const patch = read('tools/quest/viro-renderer/0009-openxr-near-plane.patch');
+  assert.match(
+    patch,
+    /^\+\+\+ b\/android\/sharedCode\/src\/main\/cpp\/VROSceneRendererOpenXR\.cpp$/m
+  );
+  assert.match(patch, /^\+static constexpr float kOpenXRNearPlane = 0\.05f;$/m);
+  assert.match(
+    patch,
+    /^\+\s+VROMatrix4f leftProjMatrix\s+= xrFovToProjection\(fov0, kOpenXRNearPlane\);$/m
+  );
+  assert.match(
+    patch,
+    /^\+\s+VROMatrix4f projMatrix = xrFovToProjection\(view\.fov, kOpenXRNearPlane\);$/m
+  );
+});
+
+test('menu pointer visibility hides lasers and the reticle without gating hits or haptics', () => {
+  const lock = JSON.parse(read('tools/quest/viro-renderer/lock.json'));
+  assert.equal(lock.patches[8], '0009-openxr-near-plane.patch');
+  assert.equal(lock.patches[9], '0010-openxr-pointer-visibility.patch');
+  const patch = read('tools/quest/viro-renderer/0010-openxr-pointer-visibility.patch');
+  assert.match(patch, /std::atomic<bool> gVisible\{true\}/);
+  assert.match(patch, /memory_order_acquire/);
+  assert.match(patch, /memory_order_release/);
+  assert.match(patch, /Java_expo_modules_questinput_QuestInputModule_nativeSetPointersVisible/);
+  assert.match(patch, /if \(!visible \|\| !quest_pointers::pointersVisible\(\)\)/);
+  assert.match(patch, /presenter->updateAimRay\(source, \{\}, \{\}, false\)/);
+  assert.match(patch, /stopFuseAnimation\(\)/);
+  assert.match(patch, /setEnabled\(show\)/);
+  assert.match(patch, /getReticle\(\)->trigger\(\)/);
+  assert.match(patch, /VROInputPresenter::onClick\(source, node, clickState, position\)/);
+  assert.match(patch, /if \(!quest_pointers::pointersVisible\(\)\) return;/);
+  assert.doesNotMatch(
+    patch,
+    /updateHitNode|xrApplyHapticFeedback|XR_SESSION_STATE_FOCUSED|xrSyncActions/
+  );
+  const kotlin = read(
+    'modules/quest-input/native/src/main/java/expo/modules/questinput/QuestInputModule.kt'
+  );
+  assert.match(kotlin, /private external fun nativeSetPointersVisible\(visible: Boolean\)/);
+  assert.match(kotlin, /Function\("setPointersVisible"\)/);
+  assert.match(kotlin, /nativeSetPointersVisible\(true\)/);
+  const types = read('modules/quest-input/src/index.ts');
+  assert.match(types, /setPointersVisible\?\(visible: boolean\): boolean;/);
 });
 
 test('the OpenXR haptics patch uses the existing action set with bounded focused actuation', () => {

@@ -853,7 +853,7 @@ test('the Quest scene mounts world markers and the 45-degree sky diagnostics pan
   // Markers at the ViroScene root share OpenXR LOCAL with the samples; sky diagnostics mounts alongside QuestMenu.
   assert.match(
     scene,
-    /<ViroSkyBox[\s\S]*<QuestInputMarkers source=\{input\} onPipelineChange=\{setMarkerPipeline\} \/>[\s\S]*<QuestDiagnosticsPanel[\s\S]*<QuestMenu/
+    /<ViroSkyBox[\s\S]*<QuestInputMarkers source=\{input\} onPipelineChange=\{setMarkerPipeline\} enabled=\{false\} \/>[\s\S]*<QuestDiagnosticsPanel[\s\S]*<QuestMenu/
   );
   // Developer prose does not live inside the normal menuLines memo.
   assert.doesNotMatch(scene, /<QuestInputHud/);
@@ -864,7 +864,8 @@ test('the Quest scene mounts world markers and the 45-degree sky diagnostics pan
     /onClickState=\{\(clickState: number, _position: unknown, source: unknown\) =>/
   );
   // Patched renderer activates zero-lag native markers; unpatched falls back to setNativeProps.
-  assert.match(visualizer, /questInputNative\?\.setMarkersEnabled\?\.\(true\)/);
+  assert.match(visualizer, /questInputNative\?\.setMarkersEnabled\?\.\(enabled\)/);
+  assert.match(visualizer, /if \(!enabled\) return null;/);
   assert.match(
     visualizer,
     /setNodeProps\(state\.node, \{\s+position: \[\.\.\.h\.position\],\s+rotation: \[\.\.\.viroEulerDegrees\(h\.orientation\)\]/

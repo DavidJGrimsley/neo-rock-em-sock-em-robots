@@ -1,5 +1,6 @@
 import exportedManifest from '../../../assets/arena/fighter-animation-manifest.json' with { type: 'json' };
 import combatManifest from '../../../assets/arena/combat-animation-manifest.json' with { type: 'json' };
+import collisionData from '../../../assets/arena/combat-collision-data.json' with { type: 'json' };
 import {
   canFighterAttack,
   canFighterBeHit,
@@ -173,6 +174,11 @@ export const ARENA_RULES = {
   cpuTurnDegPerSec: 180,
 };
 
+type ArenaRules = typeof ARENA_RULES & {
+  questImmediateBlueContact?: boolean;
+  cpuGuardHoldSeconds?: number;
+};
+
 // GLB already rotates its source mesh into Y-up. Its base is at Y=-0.14273847.
 // Largest horizontal span=1.139190018m; the fighting floor is at about Y=-0.027.
 // Enlarge only X/Z from 60cm to 75cm, preserving the base and fighting floor height.
@@ -193,11 +199,36 @@ const clipDuration = (name: string) => {
 };
 const ids: FighterId[] = ['blue', 'red'];
 const epsilon = 1e-7;
+/** Continuous strafe/advance required before BlockHold yields to a guard locomotion clip. */
+const GUARD_CLIP_DWELL_S = 0.16;
+/** Red CPU walk clips follow displayed-axis displacement, with start/stop hysteresis. */
+const CPU_LOCO_START_SPEED = 0.012;
+const CPU_LOCO_STOP_SPEED = 0.006;
+const CPU_LOCO_SWITCH_DWELL_S = 0.15;
+/** Exponential pursuit gain (1/s). The per-frame step is still capped by cpuTurnDegPerSec. */
+const CPU_YAW_SLEW_GAIN = 6;
+const wrap180 = (degrees: number) => ((((degrees + 180) % 360) + 360) % 360) - 180;
+function slewYaw(current: number, desired: number, dt: number, maxDegPerSec: number) {
+  const diff = wrap180(desired - current);
+  if (Math.abs(diff) <= epsilon) return wrap180(desired);
+  const maxStep = Math.max(0, maxDegPerSec) * Math.max(0, dt);
+  const step = diff * (1 - Math.exp(-CPU_YAW_SLEW_GAIN * Math.max(0, dt)));
+  const capped = Math.abs(step) > maxStep ? Math.sign(diff) * maxStep : step;
+  return wrap180(current + capped);
+}
 const attackTimings = new Map(manifest.combo.map((entry) => [entry.clip, entry]));
 function attackTiming(clip: string) {
   const timing = attackTimings.get(clip);
   if (!timing) throw new Error(`Missing fighter attack timing: ${clip}`);
   return timing;
+}
+const collisionClips = collisionData.clips as Record<
+  string,
+  { frames?: readonly unknown[] } | undefined
+>;
+function collisionClipAvailable(name: string) {
+  const frames = collisionClips[name]?.frames;
+  return Array.isArray(frames) && frames.length > 0;
 }
 
 interface Attack {
@@ -386,7 +417,7 @@ export function sanitizeAnalogMovement(input: AnalogMovement): AnalogMovement {
 
 /** Owns every gameplay event. Native callbacks only supply readiness, never damage. */
 export class ArenaController {
-  private rules: typeof ARENA_RULES;
+  private rules: ArenaRules;
   private random: () => number;
   private fighters: Record<FighterId, Fighter>;
   private listeners = new Set<() => void>();
@@ -440,13 +471,28 @@ export class ArenaController {
     feinted: boolean;
   } | null = null;
   private cpuLockedAttackYaw: number | null = null;
+  private guardMoveSeconds: Record<FighterId, number> = { blue: 0, red: 0 };
+  private redLocoCandidate: string | null = null;
+  private redLocoCandidateSeconds = 0;
+  /** Quest-only. Phone AR leaves this undefined so attack clips stay on the stock names. */
+  private questAttackClipSuffix?: string;
+  /** Added only to Quest uppercut sweeps. Phone AR stays at `contactTolerance`. */
+  private uppercutContactPadding = 0;
   private redRecoil: { direction: ArenaPoint; travel: number; elapsed: number } | null = null;
   private preview: { fighter: FighterId; clip: string; elapsed: number } | null = null;
   private frameTotal = 0;
   private frameSamples = 0;
   private fps: number | null = null;
 
-  constructor(rules: Partial<typeof ARENA_RULES> = {}, random: () => number = Math.random) {
+  constructor(rules: Partial<ArenaRules> = {}, random: () => number = Math.random) {
+    const questRules = rules as Partial<ArenaRules> & {
+      questAttackClipSuffix?: string;
+      uppercutContactPadding?: number;
+    };
+    this.questAttackClipSuffix = questRules.questAttackClipSuffix === '_Q' ? '_Q' : undefined;
+    const padding = questRules.uppercutContactPadding;
+    this.uppercutContactPadding =
+      typeof padding === 'number' && Number.isFinite(padding) ? padding : 0;
     this.rules = { ...ARENA_RULES, ...rules };
     this.random = random;
     this.fighters = {
@@ -862,7 +908,9 @@ export class ArenaController {
       f.hop = { start: { x: f.x, z: f.z }, direction, travel };
     } else {
       f.hop = { start: { x: f.x, z: f.z }, direction, travel };
-      f.yaw = (Math.atan2(-direction.x, -direction.z) * 180) / Math.PI;
+      if (!(id === 'red' && this.rules.cpuStateMachineEnabled)) {
+        f.yaw = (Math.atan2(-direction.x, -direction.z) * 180) / Math.PI;
+      }
       f.hopReadyAt = this.clock + this.rules.hopDuration + this.rules.hopRecovery;
       this.held[id] = { advance: false, strafeLeft: false, strafeRight: false };
       this.analog[id] = null;
@@ -1210,23 +1258,36 @@ export class ArenaController {
       if (!attack) continue;
       const activeEnd =
         attack.kind === 'punch' ? this.rules.punchActiveEnd : this.rules.uppercutActiveEnd;
-      if (!attack.hitChecked && attack.elapsed + epsilon >= attack.hitAt) {
+      const immediate = this.rules.questImmediateBlueContact && id === 'blue';
+      if (!attack.hitChecked && (immediate || attack.elapsed + epsilon >= attack.hitAt)) {
         const defender = id === 'blue' ? 'red' : 'blue';
         const after = this.contactPose(id);
         const before =
           posesBefore[id].clip === after.clip
             ? posesBefore[id]
             : { ...after, elapsed: Math.max(0, attack.elapsed - dt) };
+        const sweepClip = this.collisionClipForAttack(attack);
+        // Sample the whole authored extension at the fighters' current positions.
+        const sweepAfter = immediate
+          ? { ...after, clip: sweepClip, elapsed: activeEnd, yaw: attack.yaw }
+          : { ...after, clip: sweepClip };
+        const sweepBefore = immediate
+          ? { ...sweepAfter, elapsed: attack.hitAt }
+          : { ...before, clip: sweepClip };
+        const defenderPose = this.contactPose(defender);
+        const contactTolerance =
+          this.rules.contactTolerance +
+          (attack.kind === 'uppercut' ? this.uppercutContactPadding : 0);
         const point = canFighterBeHit(this.fighters[defender].mode)
           ? sweptContact(
-              before,
-              after,
-              posesBefore[defender],
-              this.contactPose(defender),
-              Math.max(attack.hitAt, attack.elapsed - dt),
-              Math.min(activeEnd, attack.elapsed),
+              sweepBefore,
+              sweepAfter,
+              immediate ? defenderPose : posesBefore[defender],
+              defenderPose,
+              immediate ? attack.hitAt : Math.max(attack.hitAt, attack.elapsed - dt),
+              immediate ? activeEnd : Math.min(activeEnd, attack.elapsed),
               attack.hand,
-              this.rules.contactTolerance
+              contactTolerance
             )
           : null;
         if (point) {
@@ -1261,8 +1322,13 @@ export class ArenaController {
                 ),
             });
           }
+        } else {
+          // An immediate uppercut can close the gap on later steps of its lunge.
+          const canRetry =
+            !immediate ||
+            (attack.kind === 'uppercut' && attack.elapsed + epsilon < this.rules.uppercutStepEnd);
+          if (!canRetry || attack.elapsed + epsilon >= activeEnd) attack.hitChecked = true;
         }
-        if (attack.elapsed + epsilon >= activeEnd) attack.hitChecked = true;
       }
     }
     for (const hit of hits) {
@@ -1497,6 +1563,9 @@ export class ArenaController {
         }
       }
     }
+    // A Quest Blue contact lets reactions animate immediately, including on trades.
+    if (this.rules.questImmediateBlueContact && hits.some((hit) => hit.attacker === 'blue'))
+      this.impactPauseRemaining = 0;
     // Grant openings after all hits resolve, so a simultaneous counter cannot create a stale cue.
     for (const hit of hits) {
       const attacker = this.fighters[hit.attacker];
@@ -1625,6 +1694,13 @@ export class ArenaController {
       fighter.elapsed = 0;
     }
   }
+  private collisionClipForAttack(attack: Attack): string {
+    const stock = `Combo_${attack.kind === 'punch' ? 'Punch' : 'Uppercut'}${attack.hand}`;
+    if (this.questAttackClipSuffix !== '_Q') return stock;
+    if (attack.kind === 'punch') return stock;
+    const visual = `${stock}_Q`;
+    return collisionClipAvailable(visual) ? visual : stock;
+  }
   private contactPose(id: FighterId): ContactPose {
     const f = this.fighters[id];
     return {
@@ -1690,6 +1766,9 @@ export class ArenaController {
     this.cpuDefenseDone = false;
     this.cpuTelegraph = null;
     this.cpuLockedAttackYaw = null;
+    this.guardMoveSeconds = { blue: 0, red: 0 };
+    this.redLocoCandidate = null;
+    this.redLocoCandidateSeconds = 0;
     this.cpuAiState = 'approach';
     this.cpuStateUntil = this.rules.cpuStateMachineEnabled
       ? this.clock + this.rules.cpuFirstDelay
@@ -1755,6 +1834,8 @@ export class ArenaController {
     fighter.counterpunchUntil = 0;
     if (id === 'red' && this.rules.cpuStateMachineEnabled && this.cpuLockedAttackYaw !== null) {
       fighter.yaw = this.cpuLockedAttackYaw;
+    } else if (id === 'red' && this.rules.cpuStateMachineEnabled) {
+      // Pursuit yaw is slewed in move(); snapping to facing here is a one-frame pop.
     } else if (!(this.rules.stableFacing && id === 'blue')) {
       fighter.yaw = facing(fighter, this.fighters[id === 'blue' ? 'red' : 'blue']);
     }
@@ -1768,8 +1849,9 @@ export class ArenaController {
         : fighter.uppercutIndex++ % 2 === 0
           ? 'L'
           : 'R');
-    const clip = `Combo_${kind === 'punch' ? 'Punch' : 'Uppercut'}${hand}`;
-    const timing = attackTiming(clip);
+    const stock = `Combo_${kind === 'punch' ? 'Punch' : 'Uppercut'}${hand}`;
+    const clip = this.questAttackClipSuffix === '_Q' ? `${stock}_Q` : stock;
+    const timing = attackTimings.get(clip) ?? attackTiming(stock);
     const yaw = this.effectiveCombatYaw(id);
     fighter.attack = {
       kind,
@@ -1951,6 +2033,11 @@ export class ArenaController {
     for (const id of ids) {
       const f = this.fighters[id],
         v = velocity[id];
+      if (id === 'red' && f.mode !== 'idle' && f.mode !== 'walk') {
+        this.redLocoCandidate = null;
+        this.redLocoCandidateSeconds = 0;
+      }
+      if (f.mode !== 'guard') this.guardMoveSeconds[id] = 0;
       if (!['idle', 'walk', 'guard', 'guard-exit'].includes(f.mode)) continue;
       if (
         id === 'red' &&
@@ -1958,17 +2045,11 @@ export class ArenaController {
         this.cpuAiState === 'telegraph' &&
         this.cpuTelegraph
       ) {
-        f.yaw = this.cpuTelegraph.committedYaw;
+        f.yaw = slewYaw(f.yaw, this.cpuTelegraph.committedYaw, dt, this.rules.cpuTurnDegPerSec);
         continue;
       }
       if (id === 'red' && this.rules.cpuStateMachineEnabled) {
-        const desired = facing(f, this.fighters.blue);
-        const diff = ((((desired - f.yaw + 180) % 360) + 360) % 360) - 180;
-        const maxStep = this.rules.cpuTurnDegPerSec * dt;
-        f.yaw =
-          Math.abs(diff) <= maxStep
-            ? desired
-            : ((((f.yaw + Math.sign(diff) * maxStep + 180) % 360) + 360) % 360) - 180;
+        f.yaw = slewYaw(f.yaw, facing(f, this.fighters.blue), dt, this.rules.cpuTurnDegPerSec);
       } else if (!(this.rules.stableFacing && id === 'blue')) {
         f.yaw = facing(f, this.fighters[id === 'blue' ? 'red' : 'blue']);
       }
@@ -1992,22 +2073,31 @@ export class ArenaController {
       if (f.mode === 'guard-exit') continue;
       const moving = distance(f, before[id]) > epsilon;
       if (f.mode === 'guard') {
-        if (
-          f.guardState === 'raising' ||
-          (f.clip === 'BlockHit' && f.elapsed < clipDuration('BlockHit') - epsilon)
-        )
-          continue;
+        const blockEnterPlaying =
+          f.clip === 'BlockEnter' && f.guardElapsed + epsilon < clipDuration('BlockEnter');
+        const blockHitPlaying =
+          f.clip === 'BlockHit' && f.elapsed + epsilon < clipDuration('BlockHit');
+        // Hit detection can flip to holding before BlockEnter's 0.10s clip finishes.
+        if (blockEnterPlaying || blockHitPlaying || f.guardState === 'raising') continue;
+        const axisActive = Math.abs(v.strafe) > epsilon || Math.abs(v.advance) > epsilon;
+        this.guardMoveSeconds[id] = axisActive ? this.guardMoveSeconds[id] + dt : 0;
+        const cpuGuardSteady =
+          id === 'red' && this.rules.cpuStateMachineEnabled && this.cpuAiState === 'guard';
+        const guardLocomotionReady =
+          !cpuGuardSteady && this.guardMoveSeconds[id] + epsilon >= GUARD_CLIP_DWELL_S;
         this.setAnimation(
           f,
           'guard',
-          !moving
+          !guardLocomotionReady
             ? 'BlockHold'
-            : v.strafe !== 0
+            : Math.abs(v.strafe) > epsilon
               ? v.strafe > 0
                 ? 'BlockStrafeLeft'
                 : 'BlockStrafeRight'
               : 'BlockAdvance'
         );
+      } else if (id === 'red' && this.rules.cpuStateMachineEnabled) {
+        this.applyRedDisplayedLocomotion(f, before[id], dt);
       } else
         this.setAnimation(
           f,
@@ -2023,6 +2113,45 @@ export class ArenaController {
                 : 'WalkBackward'
         );
     }
+  }
+
+  /** Walk/idle clips from Red's actual displacement on the yaw shown this frame. */
+  private applyRedDisplayedLocomotion(f: Fighter, origin: ArenaPoint, dt: number) {
+    const dx = f.x - origin.x;
+    const dz = f.z - origin.z;
+    const fwd = forward(f.yaw);
+    const left = { x: fwd.z, z: -fwd.x };
+    const invDt = dt > epsilon ? 1 / dt : 0;
+    const forwardSpeed = (dx * fwd.x + dz * fwd.z) * invDt;
+    const leftSpeed = (dx * left.x + dz * left.z) * invDt;
+    const speed = Math.hypot(forwardSpeed, leftSpeed);
+    const threshold = f.mode === 'walk' ? CPU_LOCO_STOP_SPEED : CPU_LOCO_START_SPEED;
+    let desired = 'IdleAggro';
+    if (speed + epsilon >= threshold) {
+      desired =
+        Math.abs(leftSpeed) > Math.abs(forwardSpeed)
+          ? leftSpeed >= 0
+            ? 'StrafeLeft'
+            : 'StrafeRight'
+          : forwardSpeed >= 0
+            ? 'WalkForward'
+            : 'WalkBackward';
+    }
+    const mode: FighterMode = desired === 'IdleAggro' ? 'idle' : 'walk';
+    if (f.clip === desired && f.mode === mode) {
+      this.redLocoCandidate = null;
+      this.redLocoCandidateSeconds = 0;
+      return;
+    }
+    const elapsed = (this.redLocoCandidate === desired ? this.redLocoCandidateSeconds : 0) + dt;
+    if (elapsed + epsilon >= CPU_LOCO_SWITCH_DWELL_S) {
+      this.redLocoCandidate = null;
+      this.redLocoCandidateSeconds = 0;
+      this.setAnimation(f, mode, desired);
+      return;
+    }
+    this.redLocoCandidate = desired;
+    this.redLocoCandidateSeconds = elapsed;
   }
 
   private exhaustGuard(f: Fighter) {
@@ -2059,6 +2188,14 @@ export class ArenaController {
       if (f.guardStamina <= epsilon) this.exhaustGuard(f);
       else if (f.guardState === 'raising' && f.guardElapsed + epsilon >= this.rules.guardStartup) {
         f.guardState = 'holding';
+      }
+      // Quest guardStartup (0.05s) arms blocking before BlockEnter (0.10s) visually finishes.
+      if (
+        f.mode === 'guard' &&
+        f.guardState === 'holding' &&
+        f.clip === 'BlockEnter' &&
+        f.guardElapsed + epsilon >= clipDuration('BlockEnter')
+      ) {
         this.setAnimation(f, 'guard', 'BlockHold', true);
       }
     } else if (f.mode === 'guard-exit') {
@@ -2180,6 +2317,9 @@ export class ArenaController {
     this.cpuStateUntil = this.clock + this.rules.cpuFirstDelay;
     this.cpuStrafeDir = 1;
     this.cpuNonAttackStreak = 0;
+    this.guardMoveSeconds = { blue: 0, red: 0 };
+    this.redLocoCandidate = null;
+    this.redLocoCandidateSeconds = 0;
   }
 
   private cpuMovement() {
@@ -2200,7 +2340,7 @@ export class ArenaController {
         return d < this.rules.cpuPreferredRange + this.rules.cpuHoldRangeTolerance ? -0.7 : 0;
       case 'hold-range':
         if (d < this.rules.cpuMinimumRange) return -0.75;
-        if (d > this.rules.cpuPreferredRange + this.rules.cpuHoldRangeTolerance * 1.5) return 0.7;
+        if (d > this.rules.cpuPreferredRange + this.rules.cpuHoldRangeTolerance) return 0.7;
         return 0;
       case 'guard':
         return d < this.rules.cpuMinimumRange ? -0.5 : 0;
@@ -2236,7 +2376,7 @@ export class ArenaController {
     if (this.uppercutReady(red)) return;
     if (attack.kind === 'punch' && this.cpuThreats % 3 === 0) {
       if (this.block(true, 'red')) {
-        this.cpuGuardUntil = this.clock + 0.45;
+        this.cpuGuardUntil = this.clock + (this.rules.cpuGuardHoldSeconds ?? 0.45);
         this.cpuDefenseDone = true;
         if (this.rules.cpuStateMachineEnabled) {
           this.cpuAiState = 'guard';
@@ -2274,6 +2414,8 @@ export class ArenaController {
         !inCone(blue, red, this.playerViewYaw ?? blue.yaw, this.rules.cpuFovHalfDeg))
     )
       return false;
+    this.redLocoCandidate = null;
+    this.redLocoCandidateSeconds = 0;
     const useUppercut =
       this.uppercutReady(red) &&
       distance(red, blue) <= this.rules.uppercutReach + this.rules.uppercutLunge + epsilon &&
@@ -2297,8 +2439,8 @@ export class ArenaController {
       feinted: allowFeint && kind === 'punch' && this.random() < this.rules.cpuFeintChance,
     };
     this.cpuAiState = 'telegraph';
-    // Raise visual windup pose distinct from idle; contact cannot fire until startAttack runs.
-    this.setAnimation(red, 'idle', 'BlockEnter', true);
+    // Readable windup stays on idle. Contact cannot fire until startAttack runs.
+    this.setAnimation(red, 'idle', 'IdleAggro', false);
     return true;
   }
   private decideCPU() {
@@ -2394,7 +2536,7 @@ export class ArenaController {
         this.cpuLockedAttackYaw = null;
         this.cpuNonAttackStreak += 1;
         if (this.block(true, 'red')) {
-          this.cpuGuardUntil = this.clock + 0.3;
+          this.cpuGuardUntil = this.clock + (this.rules.cpuGuardHoldSeconds ?? 0.3);
           this.cpuAiState = 'guard';
         } else {
           this.cpuAiState = 'reset';
@@ -2439,7 +2581,7 @@ export class ArenaController {
 
     if (this.cpuAiState === 'approach') {
       if (this.clock + epsilon < this.cpuStateUntil) return;
-      if (d <= this.rules.reach + this.rules.cpuHoldRangeTolerance) {
+      if (d <= this.rules.cpuPreferredRange + this.rules.cpuHoldRangeTolerance) {
         if (this.cpuAttacks === 0 && this.beginCpuTelegraph(red, blue, false)) {
           return;
         }
@@ -2452,7 +2594,7 @@ export class ArenaController {
 
     // hold-range: wait out tactical pause then pick telegraph / retreat / guard / reposition.
     if (this.clock + epsilon < this.cpuStateUntil) return;
-    if (d > this.rules.reach + this.rules.cpuHoldRangeTolerance) {
+    if (d > this.rules.cpuPreferredRange + this.rules.cpuHoldRangeTolerance) {
       this.cpuAiState = 'approach';
       return;
     }
@@ -2473,7 +2615,7 @@ export class ArenaController {
       if (roll < this.rules.cpuRetreatChance + this.rules.cpuGuardChance * 0.5) {
         this.cpuNonAttackStreak += 1;
         if (this.block(true, 'red')) {
-          this.cpuGuardUntil = this.clock + 0.35;
+          this.cpuGuardUntil = this.clock + (this.rules.cpuGuardHoldSeconds ?? 0.35);
           this.cpuAiState = 'guard';
           return;
         }

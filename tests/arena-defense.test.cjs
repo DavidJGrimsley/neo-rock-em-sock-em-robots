@@ -4,6 +4,7 @@ const {
   ArenaController,
   ARENA_RULES,
 } = require('../src/features/arena-fighter/arena-controller.ts');
+const { QUEST_ARENA_RULES } = require('../src/features/quest-vr/quest-arena-session.ts');
 const {
   distance,
   inCone,
@@ -591,6 +592,117 @@ test('a hop pauses airborne regeneration and resumes grounded regeneration witho
   h.step(0.1);
   near(h.c.fighters.blue.guardStamina, 53.5);
 });
+test('CPU telegraph stays on IdleAggro and BlockEnter finishes before BlockHold at guardStartup 0.05', () => {
+  assert.equal(ARENA_RULES.guardStartup, 0.1);
+  assert.equal(QUEST_ARENA_RULES.guardStartup, 0.05);
+
+  const telegraph = harness({
+    cpuEnabled: true,
+    cpuStateMachineEnabled: true,
+    cpuFirstDelay: 0,
+    cpuFeintChance: 0,
+    cpuRetreatChance: 0,
+    cpuGuardChance: 0,
+    cpuPauseChance: 0,
+    spawn: 0.04,
+  });
+  let sawTelegraph = false;
+  for (let i = 0; i < 24; i++) {
+    telegraph.step(1 / 60);
+    if (telegraph.c.getQuestCombatTelemetry().redAiState !== 'telegraph') continue;
+    sawTelegraph = true;
+    assert.equal(telegraph.s().red.mode, 'idle');
+    assert.equal(telegraph.s().red.clip, 'IdleAggro');
+  }
+  assert.equal(sawTelegraph, true);
+
+  const guard = harness({ guardStartup: 0.05 });
+  assert.equal(guard.cmd('block-down'), true);
+  assert.equal(guard.s().blue.clip, 'BlockEnter');
+  assert.equal(guard.s().blue.guardState, 'raising');
+  let sawHoldingDuringEnter = false;
+  let elapsedWhileEntering = 0;
+  for (let i = 0; i < 12; i++) {
+    guard.step(1 / 60);
+    const blue = guard.s().blue;
+    if (blue.guardState === 'holding' && blue.clip === 'BlockEnter') {
+      sawHoldingDuringEnter = true;
+      elapsedWhileEntering = guard.c.fighters.blue.guardElapsed;
+    }
+    if (blue.clip !== 'BlockHold') continue;
+    assert.equal(sawHoldingDuringEnter, true);
+    assert.ok(elapsedWhileEntering + 1e-6 >= 0.05 && elapsedWhileEntering < 0.1);
+    assert.ok(guard.c.fighters.blue.guardElapsed + 1e-4 >= 0.1);
+    assert.equal(blue.guardState, 'holding');
+    return;
+  }
+  assert.fail('BlockHold did not start after BlockEnter completed');
+});
+
+test('CPU guard holds BlockHold across initial strafe ticks inside the 0.16s dwell', () => {
+  const h = harness({
+    cpuEnabled: true,
+    cpuStateMachineEnabled: true,
+    cpuFirstDelay: 10,
+    guardStartup: 0.05,
+    spawn: 0.09,
+  });
+  assert.equal(h.cmd('block-down', 'red'), true);
+  h.c.cpuGuardUntil = 10;
+  for (let i = 0; i < 12 && h.s().red.clip !== 'BlockHold'; i++) h.step(1 / 60);
+  assert.equal(h.s().red.clip, 'BlockHold');
+  assert.equal(h.s().red.guardState, 'holding');
+  assert.equal(h.c.getQuestCombatTelemetry().redAiState, 'guard');
+  const origin = h.c.getTransform('red');
+  let holdFrames = 0;
+  while (holdFrames < 8) {
+    h.step(1 / 60);
+    holdFrames += 1;
+    assert.equal(h.s().red.clip, 'BlockHold');
+  }
+  assert.ok(holdFrames / 60 < 0.16);
+  const moved = distance(origin, h.c.getTransform('red'));
+  assert.ok(moved > 0.001, `expected strafe displacement during dwell, moved=${moved}`);
+});
+
+test('phone rules keep stock attack clips and zero quest contact padding', () => {
+  const h = harness();
+  assert.equal(h.cmd('punch'), true);
+  assert.equal(h.s().blue.clip, 'Combo_PunchL');
+  assert.equal(h.c.questAttackClipSuffix, undefined);
+  assert.equal(h.c.uppercutContactPadding, 0);
+  assert.equal(Object.hasOwn(ARENA_RULES, 'questAttackClipSuffix'), false);
+  assert.equal(Object.hasOwn(ARENA_RULES, 'uppercutContactPadding'), false);
+});
+
+test('quest punches show _Q clips and still connect through the stock sweep', () => {
+  const collision = require('../assets/arena/combat-collision-data.json');
+  const h = harness({
+    ...QUEST_ARENA_RULES,
+    cpuEnabled: false,
+    spawn: QUEST_ARENA_RULES.separation / 2,
+    punchHitstop: 0,
+    uppercutHitstop: 0,
+    blockHitstop: 0,
+  });
+  assert.equal(h.cmd('punch'), true);
+  assert.equal(h.s().blue.clip, 'Combo_PunchL_Q');
+  h.step(0.7);
+  assert.ok(h.s().red.health < 100, 'stock punch sweep connects at the quest separation');
+  reward(h);
+  assert.equal(h.cmd('uppercut'), true);
+  assert.equal(h.s().blue.clip, 'Combo_UppercutL_Q');
+  const uppercutQ = collision.clips.Combo_UppercutL_Q;
+  const hasQuestUppercut = Array.isArray(uppercutQ?.frames) && uppercutQ.frames.length > 0;
+  h.step(0.95);
+  assert.ok(
+    h.s().red.health < 100,
+    hasQuestUppercut
+      ? 'padded _Q uppercut sweep connects'
+      : 'missing _Q uppercut samples fall back to the stock sweep'
+  );
+});
+
 test('a buffered hop retains its accepted direction but starts travel at the end of lowering', () => {
   const h = harness({ spawn: 0.09 });
   h.cmd('block-down');
