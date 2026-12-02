@@ -3002,3 +3002,60 @@ test('Round 2 and rematch countdown re-anchors once, retries while stale, and fr
   session.dispose();
   tracker.dispose();
 });
+
+test('both controllers lost for 1.5s during a fight auto-pauses', () => {
+  const fc = makeFrameClock();
+  const session = createQuestArenaSession(fc.clock, {}, { cpuEnabled: false });
+  assert.equal(session.solo(), true);
+  const open = session.getSnapshot();
+  for (const asset of ['arena', 'blue', 'red']) {
+    session.assetLoaded(open.lease, open.token, open.placementVersion, asset);
+  }
+  assert.equal(session.ready().started, true);
+  for (let i = 0; i < 400; i++) {
+    fc.stepFrame(50);
+    session.stepExternalFrame(0.05);
+    if (
+      session.getSnapshot().stage === 'fighting' &&
+      session.getSnapshot().presentation === 'eyes'
+    ) {
+      break;
+    }
+  }
+  assert.equal(session.getSnapshot().stage, 'fighting');
+  assert.equal(session.getSnapshot().presentation, 'eyes');
+
+  session.setInputState(makeSample({ seq: 1, focused: true }), 'live');
+  assert.equal(session.getSnapshot().paused, false);
+
+  const stale = makeSample({ seq: 2, leftTracking: 'lost', rightTracking: 'lost' });
+  fc.stepFrame(2000);
+  session.setInputState(stale, 'live', undefined, stale.capturedNs + 5_000_000_000);
+  assert.equal(session.getSnapshot().paused, false, 'stale nowNs does not auto-pause');
+
+  fc.stepFrame(100);
+  session.setInputState(
+    makeSample({ seq: 3, leftTracking: 'lost', rightTracking: 'lost' }),
+    'live'
+  );
+  assert.equal(session.getSnapshot().paused, false, 'the idle timer starts without pausing');
+
+  fc.stepFrame(2000);
+  session.setInputState(makeSample({ seq: 4, rightTracking: 'lost' }), 'live');
+  assert.equal(session.getSnapshot().paused, false, 'one tracked controller resets the idle timer');
+
+  fc.stepFrame(100);
+  session.setInputState(
+    makeSample({ seq: 5, leftTracking: 'lost', rightTracking: 'lost' }),
+    'live'
+  );
+  assert.equal(session.getSnapshot().paused, false);
+  fc.stepFrame(1600);
+  session.setInputState(
+    makeSample({ seq: 6, leftTracking: 'lost', rightTracking: 'lost' }),
+    'live'
+  );
+  assert.equal(session.getSnapshot().paused, true);
+  assert.equal(session.getSnapshot().page, 'pause');
+  session.dispose();
+});

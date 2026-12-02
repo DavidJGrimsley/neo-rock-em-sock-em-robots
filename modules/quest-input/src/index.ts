@@ -43,6 +43,8 @@ export interface QuestInputNative {
   writeMatchRounds?(rounds: 1 | 3 | 5): boolean;
   readFightIndicators?(): boolean | null;
   writeFightIndicators?(enabled: boolean): boolean;
+  readTutorialSeen?(): boolean;
+  writeTutorialSeen?(seen: boolean): boolean;
   setMarkersEnabled?(enabled: boolean): boolean;
   read(afterSeq: number): QuestInputBatch;
   /** OpenXR interaction profile paths, left then right; empty strings until bound. */

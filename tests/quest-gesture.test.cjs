@@ -1797,7 +1797,7 @@ test('combat punch settle dispatches a fast follow-through without stealing uppe
   assert.equal(
     combatPunch.some((intent) => intent.type === 'punch' && intent.hand === 'right'),
     true,
-    'two fast captures dispatch once forward travel crosses 0.14 m'
+    'two fast captures dispatch once forward travel crosses 0.12 m'
   );
   assert.equal(
     drive(PROVISIONAL_QUEST_GESTURE_THRESHOLDS, fast, 10).some((intent) => intent.type === 'punch'),
@@ -1902,7 +1902,7 @@ test('combat thresholds register scooping uppercuts without turning punches, gua
   assert.equal(PROVISIONAL_QUEST_GESTURE_THRESHOLDS.uppercutUpM, 0.12);
   assert.equal(PROVISIONAL_QUEST_GESTURE_THRESHOLDS.uppercutMinUpRatio, 1.2);
   assert.equal(PROVISIONAL_QUEST_GESTURE_THRESHOLDS.uppercutMaxLateralM, 0.1);
-  assert.equal(QUEST_COMBAT_GESTURE_THRESHOLDS.punchForwardM, 0.14);
+  assert.equal(QUEST_COMBAT_GESTURE_THRESHOLDS.punchForwardM, 0.12);
   assert.equal(QUEST_COMBAT_GESTURE_THRESHOLDS.punchMaxUpRatio, 0.6);
   assert.equal(QUEST_COMBAT_GESTURE_THRESHOLDS.punchMaxLateralM, 0.28);
   assert.equal(ARENA_RULES.uppercutWindow, 0.45);
@@ -2445,4 +2445,44 @@ test('QuestArenaSession dispatches targeted OpenXR haptics, live combatHud, dodg
   assert.equal(cpuSession.getSnapshot().combatHud?.evadeStatus, 'armed');
 
   cpuSession.dispose();
+});
+
+test('left-hand jabs register while the right hand is held in guard', () => {
+  const { QUEST_COMBAT_GESTURE_THRESHOLDS } = require('../src/features/quest-vr/quest-gesture.ts');
+  const classifier = createQuestGestureClassifier({
+    poseSource: 'grip',
+    thresholds: QUEST_COMBAT_GESTURE_THRESHOLDS,
+    followLiveHead: true,
+    frame: { yaw: 180, origin: [0, 1.5, 0] },
+  });
+  const right = [0.14, 1.38, -0.26];
+  const lefts = [
+    [-0.14, 1.38, -0.2],
+    [-0.14, 1.38, -0.36],
+    [-0.14, 1.38, -0.35],
+  ];
+  const timesMs = [10, 20, 55];
+  const intents = [];
+  lefts.forEach((left, index) => {
+    const ns = timesMs[index] * 1_000_000;
+    intents.push(
+      ...classifier.push({
+        sample: makeGripCombatSample({
+          seq: 15000 + index,
+          capturedNs: ns,
+          leftGripPos: left,
+          rightGripPos: right,
+        }),
+        status: 'live',
+        head: { t: timesMs[index], position: [0, 1.5, 0], forward: [0, 0, -1], up: [0, 1, 0] },
+        nowNs: ns + 1_000_000,
+      })
+    );
+  });
+  assert.equal(classifier.snapshot().guard, false, 'formal guard has not latched yet');
+  assert.equal(
+    intents.some((intent) => intent.type === 'punch' && intent.hand === 'left'),
+    true,
+    'a full left jab that settles inside 0.36 m is not swallowed'
+  );
 });

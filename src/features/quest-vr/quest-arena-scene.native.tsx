@@ -191,6 +191,8 @@ type QuestInputOptionNative = {
   writeMatchRounds?: (rounds: 1 | 3 | 5) => void;
   readFightIndicators?: () => unknown;
   writeFightIndicators?: (enabled: boolean) => void;
+  readTutorialSeen?: () => unknown;
+  writeTutorialSeen?: (seen: boolean) => void;
   openDiagnostics?: () => number;
   drawDiagnostics?: (owner: number, specJson: string) => void;
   invalidateDiagnostics?: (owner: number) => void;
@@ -1371,6 +1373,8 @@ function QuestRing({
   showOriginal,
   showBody,
   sceneVisible,
+  blueVisible,
+  redVisible,
 }: {
   lease: number;
   token: number | null;
@@ -1388,6 +1392,8 @@ function QuestRing({
   showOriginal: boolean;
   showBody: boolean;
   sceneVisible: boolean;
+  blueVisible: boolean;
+  redVisible: boolean;
 }) {
   if (token === null || placementVersion === null) return null;
   return (
@@ -1434,8 +1440,8 @@ function QuestRing({
         viroTag="quest-blue-node"
         initialPosition={initialPose.bluePosition}
         initialRotation={initialPose.blueRotation}
-        visible={showOriginal}
-        bodyVisible={showBody}
+        visible={showOriginal && blueVisible}
+        bodyVisible={showBody && blueVisible}
       />
       <QuestFighter
         id="red"
@@ -1448,6 +1454,7 @@ function QuestRing({
         viroTag="quest-red-node"
         initialPosition={initialPose.redPosition}
         initialRotation={initialPose.redRotation}
+        visible={redVisible}
       />
     </ViroNode>
   );
@@ -1622,8 +1629,7 @@ function QuestMenu({
     canRematch,
   });
   const hovered = buttons.find((button) => button.action === hover) ?? null;
-  const optionsPose =
-    menuVisible && (page === 'menu' || page === 'ring') ? QUEST_OPTIONS_POSE?.[page] : undefined;
+  const optionsPose = menuVisible && page === 'menu' ? QUEST_OPTIONS_POSE?.[page] : undefined;
   const optionsButtons =
     optionsPose && typeof questOptionsButtons === 'function'
       ? questOptionsButtons({ posture, settings })
@@ -1859,6 +1865,10 @@ export default function QuestArenaScene() {
       readFightIndicators: () => questInputOptionNative()?.readFightIndicators?.(),
       writeFightIndicators: (enabled: boolean) => {
         questInputOptionNative()?.writeFightIndicators?.(enabled);
+      },
+      readTutorialSeen: () => questInputOptionNative()?.readTutorialSeen?.(),
+      writeTutorialSeen: (seen: boolean) => {
+        questInputOptionNative()?.writeTutorialSeen?.(seen);
       },
     };
     return createQuestArenaSession(
@@ -2127,6 +2137,9 @@ export default function QuestArenaScene() {
     } else if (view.page === 'pause' || view.stage === 'paused' || view.stage === 'finished') {
       lines.push(...view.lines);
     }
+    if (view.page === 'menu' && view.tutorialSeen === false && lines.length === 0) {
+      lines.push('First time? Select Tutorial to learn the ropes.');
+    }
     return lines;
   }, [
     failureMessage,
@@ -2137,6 +2150,7 @@ export default function QuestArenaScene() {
     view.lines,
     view.page,
     view.stage,
+    view.tutorialSeen,
   ]);
 
   const developerLines = useMemo(() => {
@@ -2169,7 +2183,7 @@ export default function QuestArenaScene() {
   const inputKey = `${view.page}:${view.acknowledged}:${view.menuVisible}:${view.appActive}`;
   const inputKeyRef = useRef(inputKey);
   const optionActions =
-    typeof questOptionsButtons === 'function' && (view.page === 'menu' || view.page === 'ring')
+    typeof questOptionsButtons === 'function' && view.page === 'menu'
       ? questOptionsButtons({ posture, settings: view.settings })
       : [];
   const visibleHover =
@@ -2210,7 +2224,7 @@ export default function QuestArenaScene() {
   }, [fonts, letteringUris, outcomePhrase, titles, view.page]);
   const optionsPanel = useMemo(
     () =>
-      typeof buildQuestOptionsPanel === 'function' && (view.page === 'menu' || view.page === 'ring')
+      typeof buildQuestOptionsPanel === 'function' && view.page === 'menu'
         ? buildQuestOptionsPanel({ posture, settings: view.settings, fonts })
         : null,
     [fonts, posture, view.page, view.settings]
@@ -2811,7 +2825,7 @@ export default function QuestArenaScene() {
   ]);
 
   useEffect(() => {
-    const page = view.page === 'menu' || view.page === 'ring' ? view.page : null;
+    const page = view.page === 'menu' ? view.page : null;
     if (
       !view.menuVisible ||
       view.appActive === false ||
@@ -3011,15 +3025,19 @@ export default function QuestArenaScene() {
         showOriginal={view.presentation !== 'eyes'}
         showBody={view.presentation === 'eyes'}
         sceneVisible={view.page !== 'result'}
+        blueVisible={!view.paused}
+        redVisible={!view.paused && view.combatHud?.tutorialStep !== 'orientation'}
       />
     );
   }, [
     initialRingPose,
     ringOutOfBounds,
     session,
+    view.combatHud?.tutorialStep,
     view.lease,
     view.mode,
     view.page,
+    view.paused,
     view.placementVersion,
     view.presentation,
     view.token,

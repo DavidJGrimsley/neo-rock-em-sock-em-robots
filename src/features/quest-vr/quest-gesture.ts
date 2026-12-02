@@ -88,7 +88,7 @@ export const PROVISIONAL_QUEST_GESTURE_THRESHOLDS: QuestGestureThresholds = {
 /** Responsive Quest headset combat thresholds used by live play sessions. */
 export const QUEST_COMBAT_GESTURE_THRESHOLDS: QuestGestureThresholds = {
   ...PROVISIONAL_QUEST_GESTURE_THRESHOLDS,
-  punchForwardM: 0.14,
+  punchForwardM: 0.12,
   punchMaxUpRatio: 0.6,
   punchMaxLateralM: 0.28,
   // A headset uppercut scoops forward as it rises. 0.08 m and 0.6x forward
@@ -208,6 +208,13 @@ interface HandMemory {
   strikePeakWorld: Vec3 | null;
   rearmDistance: number;
   rearmRetreatM: number;
+  /** Excursion that just produced a strike. Read before the next hand sample. */
+  completedStrike: {
+    type: 'punch' | 'uppercut';
+    fastForwardStreak: number;
+    maxForward: number;
+    startedInGuard: boolean;
+  } | null;
 }
 
 const NS_PER_S = 1_000_000_000;
@@ -245,6 +252,7 @@ function blankHand(): HandMemory {
     strikePeakWorld: null,
     rearmDistance: 0,
     rearmRetreatM: 0,
+    completedStrike: null,
   };
 }
 
@@ -512,10 +520,14 @@ export function createQuestGestureClassifier(options?: {
     const punchReversal =
       punchEase && travelCrossed && delta.forward <= excursion.maxForward.forward - releaseReversal;
     const heldNs = excursion.travelCrossedNs === null ? 0 : capturedNs - excursion.travelCrossedNs;
+    // Fast completion needs a full jab (threshold + 2 cm). A 0.12 m gate still
+    // accepts a short punch once it slows, reverses, or holds, but it must not
+    // close a forward chamber before an uppercut scoop starts to rise.
+    const fastTravel = excursion.maxForward.forward >= thresholds.punchForwardM + 0.02;
     const punchReady =
       punchEase &&
       travelCrossed &&
-      (excursion.fastForwardStreak >= (thresholds.punchFastCaptures ?? 2) ||
+      ((excursion.fastForwardStreak >= (thresholds.punchFastCaptures ?? 2) && fastTravel) ||
         speed < (thresholds.punchReleaseSpeedMps ?? Number.NEGATIVE_INFINITY) ||
         punchReversal ||
         heldNs >= (thresholds.punchTravelHoldNs ?? Number.POSITIVE_INFINITY));
@@ -537,6 +549,18 @@ export function createQuestGestureClassifier(options?: {
       const travel = bodyDistance(peakDelta, { forward: 0, lateral: 0, up: 0 });
       state.rearmDistance = travel * (1 - thresholds.rearmRetreatRatio);
       state.rearmRetreatM = Math.max(0.06, travel * thresholds.rearmRetreatRatio);
+      const start = done.start;
+      state.completedStrike = {
+        type: intent.type,
+        fastForwardStreak: done.fastForwardStreak,
+        maxForward: done.maxForward.forward,
+        startedInGuard:
+          start.forward >= thresholds.guardForwardMinM &&
+          start.forward <= thresholds.guardForwardMaxM &&
+          start.up >= thresholds.guardUpMinM &&
+          start.up <= thresholds.guardUpMaxM &&
+          Math.abs(start.lateral) <= thresholds.guardLateralMaxM,
+      };
       if (allows(hand)) strikes.push(intent);
     };
     if (!punchEase) {
@@ -742,7 +766,19 @@ export function createQuestGestureClassifier(options?: {
             inGuardVolume(strike.hand) &&
             inGuardBox(otherHand) &&
             settledForward <= Math.min(thresholds.guardForwardMaxM, 0.36);
-          if (settledIntoGuard) {
+          const completed = memory[strike.hand].completedStrike;
+          const fastOrFullPunch =
+            strike.type === 'punch' &&
+            !!completed &&
+            (completed.fastForwardStreak >= (thresholds.punchFastCaptures ?? 2) ||
+              completed.maxForward >= thresholds.punchForwardM + 0.02);
+          // Completed uppercuts and fast/full punches land. Slow, short guard
+          // raises stay suppressed. A chin raise that classifies as an uppercut
+          // still starts outside the guard box, so it is not a completed strike
+          // thrown from guard.
+          const keepRealStrike =
+            strike.type === 'uppercut' ? completed?.startedInGuard === true : fastOrFullPunch;
+          if (settledIntoGuard && !keepRealStrike) {
             const mem = memory[strike.hand];
             mem.armed = true;
             mem.strikeStart = null;

@@ -61,6 +61,7 @@ import * as questTuning from './quest-tuning.ts';
 import {
   createQuestTutorialController,
   type QuestTutorialController,
+  type QuestTutorialStepId,
   type QuestTutorialStepTransition,
 } from './quest-tutorial.ts';
 
@@ -92,6 +93,7 @@ type QuestExtendedCombatHudState = QuestCombatHudState & {
   isTutorial?: boolean;
   tutorialPrompt?: string | null;
   tutorialStepLabel?: string | null;
+  tutorialStep?: QuestTutorialStepId | null;
 };
 
 const questTuningRecord = questTuning as Record<string, unknown>;
@@ -262,6 +264,8 @@ export interface QuestArenaView {
   introActive: boolean;
   combatHud: QuestCombatHudState | null;
   settings: QuestSessionSettings;
+  /** False only when a saved preference says the tutorial has not been offered. */
+  tutorialSeen: boolean;
 }
 
 export type QuestHapticTrigger = (
@@ -407,6 +411,7 @@ export function createQuestArenaSession(
   };
   let turnTriggerState: QuestTurnTriggerState = { snapArmed: false };
   let hasFocusedLiveSample = false;
+  let bothHandsLostSinceMs: number | null = null;
   let focusLatchGeneration: number | null = null;
   let awaitingPausePoseRefresh = false;
   let roundAnchorRoundId: number | null = null;
@@ -450,6 +455,17 @@ export function createQuestArenaSession(
     }
   } catch {
     // Missing or corrupt native preferences must never prevent entering the arena.
+  }
+  let tutorialSeen = true;
+  try {
+    if (typeof movementPreference?.readTutorialSeen === 'function') {
+      const read = movementPreference.readTutorialSeen();
+      // A missing native method returns undefined. Only a real boolean counts,
+      // so unit tests without the preference keep the unseen offer hidden.
+      if (typeof read === 'boolean') tutorialSeen = read;
+    }
+  } catch {
+    tutorialSeen = true;
   }
   let damageTintOpacity = 0;
   let damageVignette: {
@@ -685,6 +701,7 @@ export function createQuestArenaSession(
       isTutorial,
       tutorialStepLabel: tutorialHud?.stepLabel ?? null,
       tutorialPrompt: tutorialHud?.prompt ?? null,
+      tutorialStep: tutorialHud?.step ?? null,
       countdownActive: snapshot.stage === 'countdown',
     };
     return hudState as QuestCombatHudState;
@@ -738,6 +755,7 @@ export function createQuestArenaSession(
       introActive: intro !== null,
       combatHud: null,
       settings,
+      tutorialSeen,
     };
   }
 
@@ -1354,6 +1372,7 @@ export function createQuestArenaSession(
     }
     if (snapshot?.stage === 'paused' && !paused) {
       paused = true;
+      bothHandsLostSinceMs = null;
       page = 'pause';
       intro = null;
       pauseCalibration = capturePauseCalibration(readHeadState());
@@ -1444,6 +1463,7 @@ export function createQuestArenaSession(
             introActive: intro !== null,
             combatHud: paused || page === 'pause' ? null : buildCombatHud(snapshot),
             settings,
+            tutorialSeen,
           }
         : emptyView();
 
@@ -1884,6 +1904,7 @@ export function createQuestArenaSession(
     };
     turnTriggerState = { snapArmed: false };
     hasFocusedLiveSample = false;
+    bothHandsLostSinceMs = null;
     focusLatchGeneration = null;
     awaitingPausePoseRefresh = false;
     roundAnchorRoundId = null;
@@ -1994,6 +2015,7 @@ export function createQuestArenaSession(
     const token = match.getSessionToken();
     if (token !== null) tickMatch(match, token, 1 / 60);
     paused = false;
+    bothHandsLostSinceMs = null;
     pauseCalibration = null;
     awaitingPausePoseRefresh = false;
     page = 'ring';
@@ -2010,7 +2032,18 @@ export function createQuestArenaSession(
   function startRingMatch(rounds: QuestRounds, tutorialMode: boolean) {
     if (disposed || leaving || page !== 'menu') return false;
     const matchRules = tutorialMode
-      ? { ...QUEST_ARENA_RULES, ...rulesOverride, cpuEnabled: false }
+      ? {
+          ...QUEST_ARENA_RULES,
+          ...rulesOverride,
+          cpuEnabled: false,
+          cpuFirstDelay: 1.4,
+          cpuRecovery: 2.2,
+          cpuRecoveryWindow: 2.2,
+          cpuGuardChance: 0.2,
+          cpuRetreatChance: 0.2,
+          punchDamage: 6,
+          uppercutDamage: 10,
+        }
       : { ...QUEST_ARENA_RULES, ...rulesOverride };
     const created = new ArenaMatch(
       'solo',
@@ -2032,6 +2065,12 @@ export function createQuestArenaSession(
     isTutorial = tutorialMode;
     tutorialController = tutorialMode ? createQuestTutorialController() : null;
     tutorialController?.attach(created);
+    tutorialSeen = true;
+    try {
+      movementPreference?.writeTutorialSeen?.(true);
+    } catch {
+      // A failed preference write must not block the match.
+    }
     page = 'ring';
     presentation = 'side';
     intro = null;
@@ -2196,6 +2235,18 @@ export function createQuestArenaSession(
         }
         if (inputStatus === 'live' && nextSample?.focused === true) hasFocusedLiveSample = true;
         const stageNow = match?.getSnapshot().stage ?? null;
+        const bothControllersLost =
+          nextSample?.left.tracking === 'lost' && nextSample?.right.tracking === 'lost';
+        if (!bothControllersLost || paused || leaving || !isActiveMatchStage(stageNow)) {
+          bothHandsLostSinceMs = null;
+        } else if (inputStatus === 'live' && hasFocusedLiveSample) {
+          if (bothHandsLostSinceMs === null) {
+            bothHandsLostSinceMs = nowFn();
+          } else if (nowFn() - bothHandsLostSinceMs >= 1500) {
+            bothHandsLostSinceMs = null;
+            if (pauseActiveMatch()) continue;
+          }
+        }
         const metaPause =
           inputStatus === 'unfocused' &&
           hasFocusedLiveSample &&

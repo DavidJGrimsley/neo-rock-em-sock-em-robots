@@ -3,7 +3,14 @@ import type { ArenaMatch } from '../arena-fighter/arena-match.ts';
 import type { QuestCombatFeedbackEvent } from './quest-combat-feedback.ts';
 
 export type QuestTutorialStepId =
-  'move-in-range' | 'dash' | 'punch-combo' | 'uppercut' | 'block' | 'dodge' | 'sparring';
+  | 'orientation'
+  | 'move-in-range'
+  | 'dash'
+  | 'punch-combo'
+  | 'uppercut'
+  | 'block'
+  | 'dodge'
+  | 'sparring';
 
 export interface QuestTutorialHudState {
   step: QuestTutorialStepId;
@@ -43,6 +50,13 @@ type TutorialRoundInternals = {
     poiseMax?: number;
     punchStringLength?: number;
     spawn?: number;
+    cpuFirstDelay?: number;
+    cpuRecovery?: number;
+    cpuRecoveryWindow?: number;
+    cpuGuardChance?: number;
+    cpuRetreatChance?: number;
+    punchDamage?: number;
+    uppercutDamage?: number;
   };
   clock?: number;
   blueStartsLeft?: boolean;
@@ -107,23 +121,25 @@ type TutorialRoundInternals = {
 };
 
 const STEP_LABELS: Record<QuestTutorialStepId, string> = {
-  'move-in-range': 'TUTORIAL 1/6',
-  dash: 'TUTORIAL 2/6',
-  'punch-combo': 'TUTORIAL 3/6',
-  uppercut: 'TUTORIAL 4/6',
-  block: 'TUTORIAL 5/6',
-  dodge: 'TUTORIAL 6/6',
-  sparring: 'FINAL DRILL',
+  orientation: 'TUTORIAL 1/7',
+  'move-in-range': 'TUTORIAL 2/7',
+  dash: 'TUTORIAL 3/7',
+  'punch-combo': 'TUTORIAL 4/7',
+  uppercut: 'TUTORIAL 5/7',
+  block: 'TUTORIAL 6/7',
+  dodge: 'TUTORIAL 7/7',
+  sparring: 'DEFEAT YOUR OPPONENT',
 };
 
 const STEP_INDEX: Record<QuestTutorialStepId, number> = {
-  'move-in-range': 0,
-  dash: 1,
-  'punch-combo': 2,
-  uppercut: 3,
-  block: 4,
-  dodge: 5,
-  sparring: 6,
+  orientation: 0,
+  'move-in-range': 1,
+  dash: 2,
+  'punch-combo': 3,
+  uppercut: 4,
+  block: 5,
+  dodge: 6,
+  sparring: 7,
 };
 
 const TUTORIAL_FLOOR_HEALTH = 40;
@@ -132,8 +148,22 @@ const MOVE_IN_RANGE_STICK_THRESHOLD = 0.2;
 const SCRIPTED_INITIAL_DELAY_S = 0.35;
 const BLOCK_DRILL_PUNCH_INTERVAL_S = 1.8;
 const DODGE_DRILL_PUNCH_INTERVAL_S = 1.9;
-const SPARRING_PROMPT_DURATION_S = 2.5;
+const SPARRING_PROMPT_DURATION_S = 4.0;
+const ORIENTATION_HOLD_S = 3.5;
 const UPPERCUT_GRANT_DURATION_S = 8.0;
+
+function applyEasySparringCpu(match: ArenaMatch) {
+  const internal = match.round as unknown as TutorialRoundInternals;
+  const rules = internal.rules;
+  if (!rules) return;
+  rules.cpuFirstDelay = 1.4;
+  rules.cpuRecovery = 2.2;
+  rules.cpuRecoveryWindow = 2.2;
+  rules.cpuGuardChance = 0.2;
+  rules.cpuRetreatChance = 0.2;
+  rules.punchDamage = 6;
+  rules.uppercutDamage = 10;
+}
 
 function applyCpuEnabled(match: ArenaMatch, enabled: boolean) {
   const round = match.round as TutorialRoundMethods;
@@ -252,9 +282,10 @@ function resetFightersForSparringSafe(match: ArenaMatch) {
 }
 
 export function createQuestTutorialController() {
-  let step: QuestTutorialStepId = 'move-in-range';
+  let step: QuestTutorialStepId = 'orientation';
   let completedSteps = 0;
   let inRangeMoveSeconds = 0;
+  let orientationElapsed = 0;
   let scriptedPunchCooldown = SCRIPTED_INITIAL_DELAY_S;
   let sparringElapsed = 0;
   let floorHealth = TUTORIAL_FLOOR_HEALTH;
@@ -264,6 +295,7 @@ export function createQuestTutorialController() {
     if (step === 'sparring') {
       floorHealth = 0;
       match.round.setAnalogMovement(null, snap.roundId, 'red');
+      applyEasySparringCpu(match);
       resetFightersForSparringSafe(match);
       applyFloorHealth(match, 0);
       applyCpuEnabled(match, true);
@@ -289,6 +321,7 @@ export function createQuestTutorialController() {
     completedSteps = Math.max(completedSteps, STEP_INDEX[nextStep]);
     step = nextStep;
     inRangeMoveSeconds = 0;
+    orientationElapsed = 0;
     scriptedPunchCooldown = SCRIPTED_INITIAL_DELAY_S;
     if (nextStep === 'sparring') sparringElapsed = 0;
     configureCurrentStep(match);
@@ -327,9 +360,10 @@ export function createQuestTutorialController() {
     },
 
     reset(match?: ArenaMatch) {
-      step = 'move-in-range';
+      step = 'orientation';
       completedSteps = 0;
       inRangeMoveSeconds = 0;
+      orientationElapsed = 0;
       scriptedPunchCooldown = SCRIPTED_INITIAL_DELAY_S;
       sparringElapsed = 0;
       floorHealth = TUTORIAL_FLOOR_HEALTH;
@@ -340,26 +374,33 @@ export function createQuestTutorialController() {
       const clampedProgress = Math.min(3, Math.max(0, Math.floor(punchProgress)));
       let prompt: string | null = null;
       switch (step) {
+        case 'orientation':
+          prompt = 'LOOK AT YOUR HANDS & BODY — STAY IN THIS CENTER SPOT';
+          break;
         case 'move-in-range':
-          prompt = 'USE LEFT STICK TO STEP INTO RANGE (GREEN GLOVE)';
+          prompt =
+            'LEFT STICK MOVES, RIGHT STICK TURNS TO LOOK AROUND — STEP INTO RANGE (GREEN GLOVE)';
           break;
         case 'dash':
-          prompt = 'TILT LEFT STICK + PRESS A TO DASH';
+          prompt = 'TILT LEFT STICK + PRESS A TO DASH (COSTS STAMINA)';
           break;
         case 'punch-combo':
-          prompt = `SWING TO LAND 3 PUNCHES (${clampedProgress}/3)`;
+          prompt = `LAND 3 CONCISE PUNCHES (NO SPAM) & SNAP BACK TO GUARD (${clampedProgress}/3)`;
           break;
         case 'uppercut':
-          prompt = 'UPPERCUT ICON RED — SWING STRAIGHT UP!';
+          prompt = 'AIM FOR THE UPPERCUT! SCOOP UP & FORWARD WHILE RED';
           break;
         case 'block':
-          prompt = 'RAISE BOTH HANDS (PURPLE SHIELD) & BLOCK A PUNCH';
+          prompt = 'KEEP HANDS UP BY YOUR CHIN (PURPLE SHIELD) & BLOCK A PUNCH';
           break;
         case 'dodge':
           prompt = 'LOWER HANDS & DUCK OR LEAN TO DODGE A PUNCH';
           break;
         case 'sparring':
-          prompt = sparringElapsed < SPARRING_PROMPT_DURATION_S ? 'DEFEAT THE SPARRING BOT!' : null;
+          prompt =
+            sparringElapsed < SPARRING_PROMPT_DURATION_S
+              ? 'FINISH THE FIGHT! HANDS UP, CONCISE HITS & UPPERCUTS'
+              : null;
           break;
       }
       return {
@@ -385,6 +426,13 @@ export function createQuestTutorialController() {
       const inPunchRange = telemetry.distance <= telemetry.reach;
 
       switch (step) {
+        case 'orientation': {
+          orientationElapsed += dtSeconds;
+          if (orientationElapsed + 1e-6 >= ORIENTATION_HOLD_S) {
+            return transitionTo('move-in-range', match, 'CENTERED! NEXT: STEP INTO RANGE');
+          }
+          return null;
+        }
         case 'move-in-range': {
           if (locomotionMagnitude > MOVE_IN_RANGE_STICK_THRESHOLD && inPunchRange) {
             inRangeMoveSeconds += dtSeconds;

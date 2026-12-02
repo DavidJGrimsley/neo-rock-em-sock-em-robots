@@ -2,6 +2,7 @@ import { menuFrame, type Calibration, type Vec3 } from './quest-head-rig.ts';
 import type { QuestPanelPose } from './quest-menu-compositor.ts';
 import type { QuestMenuDrawOp, QuestMenuFonts } from './quest-menu-layout.ts';
 import type { QuestHudIconKey } from './quest-hud-icons.ts';
+import type { QuestTutorialStepId } from './quest-tutorial.ts';
 
 export const QUEST_COMBAT_HUD_TEXTURE = { widthPx: 1600, heightPx: 260 } as const;
 export const QUEST_COMBAT_HUD_SIZE = { widthM: 1.44, heightM: 0.234 } as const;
@@ -74,6 +75,7 @@ export interface QuestCombatHudState {
   isTutorial?: boolean;
   tutorialPrompt?: string | null;
   tutorialStepLabel?: string | null;
+  tutorialStep?: QuestTutorialStepId | null;
 }
 
 function quantizeStep(deg: number, step = 5) {

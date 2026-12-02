@@ -210,7 +210,7 @@ function createTutorialHarness(rulesOverride = {}) {
   return { mc, session, step, hapticsLog, feedbackEvents };
 }
 
-test('QuestArenaSession.tutorial() walks interactively through all 6 drills, sparring KO, and rematch reset', () => {
+test('QuestArenaSession.tutorial() walks interactively through all 7 drills, sparring KO, and rematch reset', () => {
   const h = createTutorialHarness();
   const { session, step, hapticsLog, feedbackEvents } = h;
 
@@ -230,12 +230,13 @@ test('QuestArenaSession.tutorial() walks interactively through all 6 drills, spa
   }
   assert.equal(session.ready().started, true);
 
-  // Countdown HUD already exposes Step 1 tutorial state.
+  // Countdown HUD already exposes the orientation step.
   assert.equal(session.getSnapshot().combatHud?.isTutorial, true);
-  assert.equal(session.getSnapshot().combatHud?.tutorialStepLabel, 'TUTORIAL 1/6');
+  assert.equal(session.getSnapshot().combatHud?.tutorialStep, 'orientation');
+  assert.equal(session.getSnapshot().combatHud?.tutorialStepLabel, 'TUTORIAL 1/7');
   assert.equal(
     session.getSnapshot().combatHud?.tutorialPrompt,
-    'USE LEFT STICK TO STEP INTO RANGE (GREEN GLOVE)'
+    'LOOK AT YOUR HANDS & BODY — STAY IN THIS CENTER SPOT'
   );
 
   for (let i = 0; i < 280; i++) {
@@ -250,33 +251,46 @@ test('QuestArenaSession.tutorial() walks interactively through all 6 drills, spa
   assert.equal(session.getSnapshot().stage, 'fighting');
   assert.equal(session.getSnapshot().presentation, 'eyes');
 
-  // Verify CPU AI stays disabled and Red does not advance during Step 1.
+  // Orientation keeps the CPU off. Stick input does not skip the 3.5s look-around.
   const redStartX = session.getLiveTransforms().red.x;
-  for (let i = 0; i < 20; i++) step({ dtMs: 20 });
+  for (let i = 0; i < 20; i++) step({ dtMs: 20, leftStick: [0, 1] });
   assert.equal(session.getLiveTransforms().red.x, redStartX);
-  assert.equal(session.getSnapshot().combatHud.tutorialStepLabel, 'TUTORIAL 1/6');
+  assert.equal(session.getSnapshot().combatHud.tutorialStepLabel, 'TUTORIAL 1/7');
 
-  // Step 1: Move left stick into punch range and hold >= 0.25s -> advances to Step 2 ('dash').
-  const hapticsBeforeStep1 = hapticsLog.length;
-  for (let i = 0; i < 120; i++) {
-    step({ dtMs: 20, leftStick: [0, 1] });
-    if (session.getSnapshot().combatHud?.tutorialStepLabel === 'TUTORIAL 2/6') break;
+  const hapticsBeforeOrientation = hapticsLog.length;
+  for (let i = 0; i < 200; i++) {
+    step({ dtMs: 20 });
+    if (session.getSnapshot().combatHud?.tutorialStepLabel === 'TUTORIAL 2/7') break;
   }
-  assert.equal(session.getSnapshot().combatHud.tutorialStepLabel, 'TUTORIAL 2/6');
+  assert.equal(session.getSnapshot().combatHud.tutorialStepLabel, 'TUTORIAL 2/7');
   assert.equal(
     session.getSnapshot().combatHud.tutorialPrompt,
-    'TILT LEFT STICK + PRESS A TO DASH'
+    'LEFT STICK MOVES, RIGHT STICK TURNS TO LOOK AROUND — STEP INTO RANGE (GREEN GLOVE)'
   );
-  assert.ok(hapticsLog.length > hapticsBeforeStep1, 'step 1 completion triggers light haptic');
+  assert.ok(
+    hapticsLog.length > hapticsBeforeOrientation,
+    'orientation completion triggers light haptic'
+  );
 
-  // Step 2: Tilt left stick + press A to dash -> advances to Step 3 ('punch-combo').
+  // Step 2: Move left stick into punch range and hold >= 0.25s -> advances to dash.
+  for (let i = 0; i < 120; i++) {
+    step({ dtMs: 20, leftStick: [0, 1] });
+    if (session.getSnapshot().combatHud?.tutorialStepLabel === 'TUTORIAL 3/7') break;
+  }
+  assert.equal(session.getSnapshot().combatHud.tutorialStepLabel, 'TUTORIAL 3/7');
+  assert.equal(
+    session.getSnapshot().combatHud.tutorialPrompt,
+    'TILT LEFT STICK + PRESS A TO DASH (COSTS STAMINA)'
+  );
+
+  // Dash: tilt left stick + press A -> advances to the punch combo.
   // Release stick & A briefly, then dash backward so Blue stays aligned with Red.
   step({ dtMs: 20, leftStick: [0, 0], rightPrimary: false });
   step({ dtMs: 20, leftStick: [0, -1], rightPrimary: true });
-  assert.equal(session.getSnapshot().combatHud.tutorialStepLabel, 'TUTORIAL 3/6');
+  assert.equal(session.getSnapshot().combatHud.tutorialStepLabel, 'TUTORIAL 4/7');
   assert.equal(
     session.getSnapshot().combatHud.tutorialPrompt,
-    'SWING TO LAND 3 PUNCHES (0/3)'
+    'LAND 3 CONCISE PUNCHES (NO SPAM) & SNAP BACK TO GUARD (0/3)'
   );
   // Let dash finish and step into comfortable punch reach (<= 0.096).
   for (let i = 0; i < 20; i++) step({ dtMs: 20, leftStick: [0, 0] });
@@ -307,14 +321,20 @@ test('QuestArenaSession.tutorial() walks interactively through all 6 drills, spa
       step({ dtMs: 14 });
       seenPrompts.add(session.getSnapshot().combatHud?.tutorialPrompt);
     }
-    if (session.getSnapshot().combatHud.tutorialStepLabel === 'TUTORIAL 4/6') break;
+    if (session.getSnapshot().combatHud.tutorialStepLabel === 'TUTORIAL 5/7') break;
   }
-  assert.equal(seenPrompts.has('SWING TO LAND 3 PUNCHES (1/3)'), true);
-  assert.equal(seenPrompts.has('SWING TO LAND 3 PUNCHES (2/3)'), true);
-  assert.equal(session.getSnapshot().combatHud.tutorialStepLabel, 'TUTORIAL 4/6');
+  assert.equal(
+    seenPrompts.has('LAND 3 CONCISE PUNCHES (NO SPAM) & SNAP BACK TO GUARD (1/3)'),
+    true
+  );
+  assert.equal(
+    seenPrompts.has('LAND 3 CONCISE PUNCHES (NO SPAM) & SNAP BACK TO GUARD (2/3)'),
+    true
+  );
+  assert.equal(session.getSnapshot().combatHud.tutorialStepLabel, 'TUTORIAL 5/7');
   assert.equal(
     session.getSnapshot().combatHud.tutorialPrompt,
-    'UPPERCUT ICON RED — SWING STRAIGHT UP!'
+    'AIM FOR THE UPPERCUT! SCOOP UP & FORWARD WHILE RED'
   );
   assert.equal(session.getMatchSnapshot().blue.uppercutReady, true);
   assert.ok(session.getMatchSnapshot().blue.uppercutWindowRemaining > 5);
@@ -344,7 +364,7 @@ test('QuestArenaSession.tutorial() walks interactively through all 6 drills, spa
       break;
     }
   }
-  assert.equal(session.getSnapshot().combatHud.tutorialStepLabel, 'TUTORIAL 4/6');
+  assert.equal(session.getSnapshot().combatHud.tutorialStepLabel, 'TUTORIAL 5/7');
   assert.equal(
     session.getMatchSnapshot().blue.uppercutReady,
     true,
@@ -361,18 +381,21 @@ test('QuestArenaSession.tutorial() walks interactively through all 6 drills, spa
   }
   for (let i = 0; i < 45; i++) {
     step({ dtMs: 14 });
-    if (session.getSnapshot().combatHud.tutorialStepLabel === 'TUTORIAL 5/6') break;
+    if (session.getSnapshot().combatHud.tutorialStepLabel === 'TUTORIAL 6/7') break;
   }
-  assert.equal(session.getSnapshot().combatHud.tutorialStepLabel, 'TUTORIAL 5/6');
+  assert.equal(session.getSnapshot().combatHud.tutorialStepLabel, 'TUTORIAL 6/7');
   assert.equal(
     session.getSnapshot().combatHud.tutorialPrompt,
-    'RAISE BOTH HANDS (PURPLE SHIELD) & BLOCK A PUNCH'
+    'KEEP HANDS UP BY YOUR CHIN (PURPLE SHIELD) & BLOCK A PUNCH'
   );
 
   // Step 5: Verify floor health 40 protects Blue if hit unguarded, then raise hands to block scripted Red punch!
   for (let i = 0; i < 260; i++) {
     step({ dtMs: 20 });
-    assert.ok(session.getMatchSnapshot().blue.health >= 40, 'floor health 40 prevents KO in step 5');
+    assert.ok(
+      session.getMatchSnapshot().blue.health >= 40,
+      'floor health 40 prevents KO in step 5'
+    );
   }
   for (let i = 0; i < 200; i++) {
     step({
@@ -380,13 +403,13 @@ test('QuestArenaSession.tutorial() walks interactively through all 6 drills, spa
       leftGripPos: [-0.15, 1.48, -0.3],
       rightGripPos: [0.15, 1.48, -0.3],
     });
-    if (session.getSnapshot().combatHud.tutorialStepLabel === 'TUTORIAL 6/6') break;
+    if (session.getSnapshot().combatHud.tutorialStepLabel === 'TUTORIAL 7/7') break;
   }
   assert.equal(
     feedbackEvents.some((e) => e.kind === 'PLAYER_SUCCESSFUL_BLOCK'),
     true
   );
-  assert.equal(session.getSnapshot().combatHud.tutorialStepLabel, 'TUTORIAL 6/6');
+  assert.equal(session.getSnapshot().combatHud.tutorialStepLabel, 'TUTORIAL 7/7');
   assert.equal(
     session.getSnapshot().combatHud.tutorialPrompt,
     'LOWER HANDS & DUCK OR LEAN TO DODGE A PUNCH'
@@ -398,24 +421,27 @@ test('QuestArenaSession.tutorial() walks interactively through all 6 drills, spa
     // Re-stand briefly when dodge expires so evade re-arms, then duck for incoming swings.
     const duckY = i % 50 < 30 ? 1.15 : 1.5;
     step({ dtMs: 20, y: duckY });
-    if (session.getSnapshot().combatHud.tutorialStepLabel === 'FINAL DRILL') break;
+    if (session.getSnapshot().combatHud.tutorialStepLabel === 'DEFEAT YOUR OPPONENT') break;
   }
   assert.equal(
     feedbackEvents.some((e) => e.kind === 'SUCCESSFUL_DODGE'),
     true
   );
-  assert.equal(session.getSnapshot().combatHud.tutorialStepLabel, 'FINAL DRILL');
-  assert.equal(session.getSnapshot().combatHud.tutorialPrompt, 'DEFEAT THE SPARRING BOT!');
+  assert.equal(session.getSnapshot().combatHud.tutorialStepLabel, 'DEFEAT YOUR OPPONENT');
+  assert.equal(
+    session.getSnapshot().combatHud.tutorialPrompt,
+    'FINISH THE FIGHT! HANDS UP, CONCISE HITS & UPPERCUTS'
+  );
   assert.equal(session.getMatchSnapshot().blue.health, 100);
   assert.equal(session.getMatchSnapshot().red.health, 100);
 
-  // Step 7: Prompt clears after 2.5s so live fight indicators take over; CPU AI is active through KO -> Result!
-  for (let i = 0; i < 130; i++) {
+  // Prompt stays up for 4.0s, then live fight indicators take over through KO -> Result.
+  for (let i = 0; i < 250; i++) {
     step({ dtMs: 20, y: 1.5 });
     if (session.getSnapshot().combatHud?.tutorialPrompt === null) break;
   }
   assert.equal(session.getSnapshot().combatHud.tutorialPrompt, null);
-  assert.equal(session.getSnapshot().combatHud.tutorialStepLabel, 'FINAL DRILL');
+  assert.equal(session.getSnapshot().combatHud.tutorialStepLabel, 'DEFEAT YOUR OPPONENT');
 
   // Fight live sparring bot to KO (floor health is now 0).
   for (let i = 0; i < 1200; i++) {
@@ -447,7 +473,7 @@ test('QuestArenaSession.tutorial() walks interactively through all 6 drills, spa
   assert.equal(rematchRes.started, true);
   assert.equal(rematchRes.reason, 'rematched');
   assert.equal(session.getSnapshot().isTutorial, true);
-  assert.equal(session.getSnapshot().combatHud?.tutorialStepLabel, 'TUTORIAL 1/6');
+  assert.equal(session.getSnapshot().combatHud?.tutorialStepLabel, 'TUTORIAL 1/7');
   for (let i = 0; i < 280; i++) {
     step({ dtMs: 20 });
     if (session.getSnapshot().stage === 'fighting') break;
@@ -467,8 +493,8 @@ test('QuestArenaSession.tutorial() walks interactively through all 6 drills, spa
 test('createQuestTutorialController enforces step rules, scripted Red pursuit, and fallback hooks', () => {
   const ctrl = createQuestTutorialController();
   const hud0 = ctrl.getHudState(2);
-  assert.equal(hud0.step, 'move-in-range');
-  assert.equal(hud0.stepLabel, 'TUTORIAL 1/6');
+  assert.equal(hud0.step, 'orientation');
+  assert.equal(hud0.stepLabel, 'TUTORIAL 1/7');
   assert.equal(hud0.sparringActive, false);
 
   // Verify Step 1 does not advance without stick > 0.2 or with < 0.25s in range,
@@ -477,27 +503,35 @@ test('createQuestTutorialController enforces step rules, scripted Red pursuit, a
   const { session, step } = h;
   assert.equal(session.tutorial(), true);
   const v = session.getSnapshot();
-  for (const a of ['arena', 'blue', 'red']) session.assetLoaded(v.lease, v.token, v.placementVersion, a);
+  for (const a of ['arena', 'blue', 'red'])
+    session.assetLoaded(v.lease, v.token, v.placementVersion, a);
   assert.equal(session.ready().started, true);
   for (let i = 0; i < 280; i++) {
     step({ dtMs: 20 });
-    if (session.getSnapshot().stage === 'fighting' && session.getSnapshot().presentation === 'eyes') break;
+    if (session.getSnapshot().stage === 'fighting' && session.getSnapshot().presentation === 'eyes')
+      break;
   }
 
-  // Move to right at edge of range and stop moving stick -> stays in Step 1.
+  for (let i = 0; i < 220; i++) {
+    step({ dtMs: 20 });
+    if (session.getSnapshot().combatHud.tutorialStepLabel === 'TUTORIAL 2/7') break;
+  }
+  assert.equal(session.getSnapshot().combatHud.tutorialStepLabel, 'TUTORIAL 2/7');
+
+  // Move into range and stop the stick -> stays on the move step.
   for (let i = 0; i < 40; i++) {
     if (session.getSnapshot().combatHud.inPunchRange) break;
     step({ dtMs: 20, leftStick: [0, 1] });
   }
   for (let i = 0; i < 30; i++) step({ dtMs: 20, leftStick: [0, 0] });
-  assert.equal(session.getSnapshot().combatHud.tutorialStepLabel, 'TUTORIAL 1/6');
+  assert.equal(session.getSnapshot().combatHud.tutorialStepLabel, 'TUTORIAL 2/7');
 
-  // Now move stick while in range for >= 0.25s -> advances to Step 2.
+  // Move the stick while in range for >= 0.25s -> advances to dash.
   for (let i = 0; i < 25; i++) {
     step({ dtMs: 20, leftStick: [0, 1] });
-    if (session.getSnapshot().combatHud.tutorialStepLabel === 'TUTORIAL 2/6') break;
+    if (session.getSnapshot().combatHud.tutorialStepLabel === 'TUTORIAL 3/7') break;
   }
-  assert.equal(session.getSnapshot().combatHud.tutorialStepLabel, 'TUTORIAL 2/6');
+  assert.equal(session.getSnapshot().combatHud.tutorialStepLabel, 'TUTORIAL 3/7');
 
   // Verify Step 4 controller ignores punch PLAYER_LANDED_HIT and advances on uppercut PLAYER_LANDED_HIT.
   const mockMatch = session.getMatch();

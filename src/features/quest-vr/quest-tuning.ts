@@ -20,6 +20,8 @@ export interface QuestMovementPreference {
   writeRounds?(rounds: QuestMatchRounds): void;
   readFightIndicators?(): unknown;
   writeFightIndicators?(enabled: boolean): void;
+  readTutorialSeen?(): unknown;
+  writeTutorialSeen?(seen: boolean): void;
 }
 
 export function normalizeQuestMovementMode(value: unknown): QuestMovementMode {

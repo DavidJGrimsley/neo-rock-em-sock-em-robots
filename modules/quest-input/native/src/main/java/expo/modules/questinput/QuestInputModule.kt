@@ -592,6 +592,20 @@ class QuestInputModule : Module() {
       true
     }
 
+    Function("readTutorialSeen") {
+      appContext.reactContext
+        ?.getSharedPreferences("quest_preferences", Context.MODE_PRIVATE)
+        ?.getBoolean("tutorial_seen", false)
+        ?: false
+    }
+
+    Function("writeTutorialSeen") { seen: Boolean ->
+      val context = appContext.reactContext ?: return@Function false
+      context.getSharedPreferences("quest_preferences", Context.MODE_PRIVATE)
+        .edit().putBoolean("tutorial_seen", seen).apply()
+      true
+    }
+
     Function("setMarkersEnabled") { enabled: Boolean ->
       if (!available) return@Function false
       nativeSetMarkersEnabled(enabled)

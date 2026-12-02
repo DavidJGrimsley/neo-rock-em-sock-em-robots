@@ -812,7 +812,10 @@ test('QuestArenaScene wires onCameraTransformUpdate, solo calibration, posture, 
   // Normal menu stays free of developer prose. The diagnostics panel stays unmounted
   // so its OpenXR quad is free for the right-hand Options window.
   assert.equal(harness.builtMenus.at(-1).lines.length, 0);
-  assert.equal(initial.all.find((n) => n.type === 'QuestDiagnosticsPanel'), undefined);
+  assert.equal(
+    initial.all.find((n) => n.type === 'QuestDiagnosticsPanel'),
+    undefined
+  );
   assert.match(
     source('src/features/quest-vr/quest-arena-scene.native.tsx'),
     /export const QUEST_DEVELOPER_VIEW_ENABLED = false/
@@ -1148,7 +1151,13 @@ test('page changes move the layer, panel and targets together with no loading bl
   frame = harness.render();
   assert.equal(panelNode(frame.all).props.position, QUEST_MENU_POSE.ring.position);
   for (const label of RING_LABELS) assert.ok(panel.texts().includes(label), `ring layer ${label}`);
-  assert.ok(panel.optionTexts().includes('Mode: Standing'));
+  assert.equal(
+    panel.optionsDraws.filter((draw) => /options ring/.test(draw.spec?.label ?? '')).length,
+    0,
+    'options panel hides after Solo'
+  );
+  assert.ok(panel.optionsHidden.length >= 1, 'options compositor hides in the ring');
+  assert.equal(withMaterial(frame.all, 'questOptionsLayerMask').length, 0);
   assert.equal(panel.texts().includes('Standing'), false);
   assert.deepEqual(
     panel
@@ -1171,17 +1180,11 @@ test('page changes move the layer, panel and targets together with no loading bl
   );
   assert.equal(fallbackQuads(frame.all).length, 0, 'no fallback block during navigation');
   assert.equal(withMaterial(frame.all, 'questMenuLayerMask').length, 1);
-  for (const action of [
-    'ready',
-    'back',
-    'exit',
-    'posture',
-    'rounds-1',
-    'rounds-3',
-    'rounds-5',
-    'fight-indicators',
-  ]) {
+  for (const action of ['ready', 'back', 'exit']) {
     assert.ok(hitQuad(frame.all, action), `ring hit ${action}`);
+  }
+  for (const action of ['posture', 'rounds-1', 'rounds-3', 'rounds-5', 'fight-indicators']) {
+    assert.equal(hitQuad(frame.all, action), undefined, `ring hides options hit ${action}`);
   }
   assert.ok(!hitQuad(frame.all, 'solo'));
   assert.ok(!hitQuad(frame.all, 'tutorial'));
@@ -1338,7 +1341,12 @@ test('Tutorial calibrates into the ring, and Options stores rounds and fight ind
   frame = harness.render();
   assert.ok(hitQuad(frame.all, 'ready'));
   assert.equal(hitQuad(frame.all, 'tutorial'), undefined);
-  assert.match(panel.latestOptions().label, /options ring standing 3 ind=0/);
+  assert.equal(
+    panel.optionsDraws.filter((draw) => /options ring/.test(draw.spec?.label ?? '')).length,
+    0,
+    'options panel hides after leaving the menu'
+  );
+  assert.ok(panel.optionsHidden.length >= 1, 'options compositor hides in the ring');
 
   clickAction(frame.all, 'back', 1);
   frame = harness.render();
@@ -1350,8 +1358,9 @@ test('Tutorial calibrates into the ring, and Options stores rounds and fight ind
     settings: { rounds: 5, fightIndicatorsEnabled: false },
   }).find((button) => button.action === 'rounds-5');
   assert.equal(
-    panel.latestOptions().ops.find((op) => op.op === 'roundRect' && op.x === five.x && op.y === five.y)
-      .color,
+    panel
+      .latestOptions()
+      .ops.find((op) => op.op === 'roundRect' && op.x === five.x && op.y === five.y).color,
     '#075985'
   );
   clickAction(frame.all, 'fight-indicators', 1);
@@ -1373,16 +1382,7 @@ test('only menu hit targets take rays: scenery, mask, labels and outline ignore 
       typeof n.type === 'string' &&
       (typeof n.props.onClickState === 'function' || typeof n.props.onHover === 'function')
   );
-  assert.deepEqual(interactive.map((n) => n.key).sort(), [
-    'hit-back',
-    'hit-exit',
-    'hit-fight-indicators',
-    'hit-posture',
-    'hit-ready',
-    'hit-rounds-1',
-    'hit-rounds-3',
-    'hit-rounds-5',
-  ]);
+  assert.deepEqual(interactive.map((n) => n.key).sort(), ['hit-back', 'hit-exit', 'hit-ready']);
   for (const node of frame.all) {
     if (node.type === 'Viro3DObject')
       assert.equal(node.props.ignoreEventHandling, true, node.props.source);
@@ -1391,14 +1391,10 @@ test('only menu hit targets take rays: scenery, mask, labels and outline ignore 
   }
   // Hit targets match the drawn buttons and sit in front of the mask.
   const menuButtons = questMenuButtons('ring', { acknowledged: false, posture: 'standing' });
-  const optionButtons = questOptionsButtons({ posture: 'standing' });
-  const buttons = [...menuButtons, ...optionButtons];
-  const optionActions = new Set(optionButtons.map((button) => button.action));
+  const buttons = menuButtons;
   for (const button of buttons) {
     const quad = hitQuad(frame.all, button.action);
-    const expected = optionActions.has(button.action)
-      ? questOptionsButtonFrame(button)
-      : questMenuButtonFrame(button);
+    const expected = questMenuButtonFrame(button);
     assert.deepEqual(quad.props.position, expected.position);
     assert.equal(quad.props.width, expected.width);
     assert.equal(quad.props.height, expected.height);
@@ -1410,10 +1406,7 @@ test('only menu hit targets take rays: scenery, mask, labels and outline ignore 
   assert.equal(mask.props.renderingOrder, -100);
   assert.equal(mask.props.width, QUEST_MENU_SIZE.widthM);
   assert.equal(mask.props.height, QUEST_MENU_SIZE.heightM);
-  const optionsMask = withMaterial(frame.all, 'questOptionsLayerMask')[0];
-  assert.equal(optionsMask.props.renderingOrder, -100);
-  assert.equal(optionsMask.props.width, QUEST_OPTIONS_SIZE.widthM);
-  assert.equal(optionsMask.props.height, QUEST_OPTIONS_SIZE.heightM);
+  assert.equal(withMaterial(frame.all, 'questOptionsLayerMask').length, 0);
   // The registered materials: a depth-writing zero-alpha hole, invisible hits.
   const { questMenuLayerMask, questMenuHit } = harness.materials;
   assert.equal(questMenuLayerMask.writesToDepthBuffer, true);
