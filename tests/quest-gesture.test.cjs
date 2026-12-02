@@ -2486,3 +2486,39 @@ test('left-hand jabs register while the right hand is held in guard', () => {
     'a full left jab that settles inside 0.36 m is not swallowed'
   );
 });
+
+test('compact jabs from guard survive the slow completion sample for either hand', () => {
+  const { QUEST_COMBAT_GESTURE_THRESHOLDS } = require('../src/features/quest-vr/quest-gesture.ts');
+  for (const hand of ['left', 'right']) {
+    const classifier = createQuestGestureClassifier({
+      poseSource: 'grip',
+      thresholds: QUEST_COMBAT_GESTURE_THRESHOLDS,
+      followLiveHead: true,
+      frame: { yaw: 180, origin: [0, 1.5, 0] },
+    });
+    const intents = [];
+    const timesMs = [10, 30, 50, 85];
+    const punchZ = [-0.2, -0.26, -0.325, -0.32];
+    punchZ.forEach((z, index) => {
+      const ns = timesMs[index] * 1_000_000;
+      intents.push(
+        ...classifier.push({
+          sample: makeGripCombatSample({
+            seq: 16000 + index,
+            capturedNs: ns,
+            leftGripPos: [-0.14, 1.38, hand === 'left' ? z : -0.26],
+            rightGripPos: [0.14, 1.38, hand === 'right' ? z : -0.26],
+          }),
+          status: 'live',
+          head: { t: timesMs[index], position: [0, 1.5, 0], forward: [0, 0, -1], up: [0, 1, 0] },
+          nowNs: ns + 1_000_000,
+        })
+      );
+    });
+    assert.equal(
+      intents.filter((intent) => intent.type === 'punch' && intent.hand === hand).length,
+      1,
+      `${hand} compact jab should register once`
+    );
+  }
+});

@@ -1,0 +1,21 @@
+diff --git a/ViroRenderer/VROGeometrySubstrateOpenGL.cpp b/ViroRenderer/VROGeometrySubstrateOpenGL.cpp
+--- a/ViroRenderer/VROGeometrySubstrateOpenGL.cpp
++++ b/ViroRenderer/VROGeometrySubstrateOpenGL.cpp
+@@ -375,5 +375,16 @@ void VROGeometrySubstrateOpenGL::renderMaterial(const VROGeometry &geometry,
+                 // Use a blank placeholder if a texture is not yet available (i.e.
+                 // during video texture loading)
+                 std::shared_ptr<VROTexture> blank = getBlankTexture(texture->getType());
+-                substrate = (VROTextureSubstrateOpenGL *) blank->getSubstrate(0, driver, true);
++                if (!blank) {
++                    // Blank textures are thread-local. OpenXR may render on a
++                    // different thread from the one that initialized Viro.
++                    initBlankTexture(context);
++                    blank = getBlankTexture(texture->getType());
++                }
++                if (blank) {
++                    substrate = (VROTextureSubstrateOpenGL *) blank->getSubstrate(0, driver, true);
++                }
++                if (!substrate) {
++                    return; // Skip this draw until a usable texture is available.
++                }
+             }

@@ -13,6 +13,19 @@ const {
 
 const read = (file) => fs.readFileSync(path.join(repo, file), 'utf8');
 
+test('the Quest renderer initializes thread-local blank textures and skips an unavailable draw', () => {
+  const lock = JSON.parse(read('tools/quest/viro-renderer/lock.json'));
+  const name = '0012-openxr-render-thread-blank-texture.patch';
+  assert.ok(lock.patches.includes(name));
+  const patch = read(`tools/quest/viro-renderer/${name}`);
+  assert.match(
+    patch,
+    /if \(!blank\) \{[\s\S]*?initBlankTexture\(context\);[\s\S]*?blank = getBlankTexture\(texture->getType\(\)\);/
+  );
+  assert.match(patch, /if \(blank\) \{[\s\S]*?blank->getSubstrate\(0, driver, true\)/);
+  assert.match(patch, /if \(!substrate\) \{[\s\S]*?return;/);
+});
+
 test('the OpenXR pointer patch is pinned, depth-tested, and isolated from click routing', () => {
   const lock = JSON.parse(read('tools/quest/viro-renderer/lock.json'));
   assert.equal(lock.tag, 'v3.0.3');
@@ -34,6 +47,7 @@ test('the OpenXR pointer patch is pinned, depth-tested, and isolated from click 
     '0009-openxr-near-plane.patch',
     '0010-openxr-pointer-visibility.patch',
     '0011-openxr-allow-headset-sleep.patch',
+    '0012-openxr-render-thread-blank-texture.patch',
   ]);
   const patch = read(`tools/quest/viro-renderer/${lock.patches[0]}`);
   assert.doesNotMatch(patch, /anthropic/i);
@@ -155,7 +169,10 @@ test('Legacy skeletal tracks interpolate rigid poses and interruptions preserve 
     patch,
     /const bool isClipSwitch = !skeleton->getActiveClipName\(\)\.empty\(\) && skeleton->getActiveClipName\(\) != _name;/
   );
-  assert.match(patch, /blendDuration = isClipSwitch \? clipBlendDuration\(_name, _duration\) : 0\.0f;/);
+  assert.match(
+    patch,
+    /blendDuration = isClipSwitch \? clipBlendDuration\(_name, _duration\) : 0\.0f;/
+  );
   assert.match(
     patch,
     /if \(name == "BlockHit" \|\| name\.compare\(0, 3, "Hit"\) == 0\) \{\r?\n\+\s+return std::min\(0\.02f, duration \* 0\.08f\);/
@@ -187,9 +204,15 @@ test('Legacy skeletal tracks interpolate rigid poses and interruptions preserve 
   assert.match(patch, /decomposeBoneMatrix\(_keyValues\[previous\]\)/);
   assert.match(patch, /decomposeBoneMatrix\(_keyValues\[next\]\)/);
   assert.match(patch, /return interpolateBonePoses\(from, to, fraction\);/);
-  assert.match(patch, /if \(from\.q\.dotProduct\(endRotation\) < 0\.0f\) \{\r?\n\+\s+endRotation \*= -1\.0f;/);
+  assert.match(
+    patch,
+    /if \(from\.q\.dotProduct\(endRotation\) < 0\.0f\) \{\r?\n\+\s+endRotation \*= -1\.0f;/
+  );
   assert.match(patch, /VROQuaternion::slerp\(from\.q, endRotation, fraction\)/);
-  assert.match(patch, /composeBoneMatrix\(from\.t\.interpolate\(to\.t, fraction\), rotation,\r?\n\+\s+from\.s\.interpolate\(to\.s, fraction\)\)/);
+  assert.match(
+    patch,
+    /composeBoneMatrix\(from\.t\.interpolate\(to\.t, fraction\), rotation,\r?\n\+\s+from\.s\.interpolate\(to\.s, fraction\)\)/
+  );
   assert.doesNotMatch(patch, /VROMathInterpolateKeyFrameMatrix4f/);
   assert.match(patch, /^\+\s+VROTransaction::terminate\(transaction, false\);$/m);
   assert.doesNotMatch(patch, /Java_|JNIEXPORT/);
@@ -206,9 +229,13 @@ test('the skeletal and headset sleep patches match their pinned SHA-256 values',
 
 test('the OpenXR view clears the keep-screen-on flag at initialization and pause', () => {
   const patch = read('tools/quest/viro-renderer/0011-openxr-allow-headset-sleep.patch');
-  const clear = /^\+\s+activity\.getWindow\(\)\.clearFlags\(WindowManager\.LayoutParams\.FLAG_KEEP_SCREEN_ON\);$/gm;
+  const clear =
+    /^\+\s+activity\.getWindow\(\)\.clearFlags\(WindowManager\.LayoutParams\.FLAG_KEEP_SCREEN_ON\);$/gm;
   assert.equal([...patch.matchAll(clear)].length, 2);
-  assert.match(patch, /^-\s+activity\.getWindow\(\)\.addFlags\(WindowManager\.LayoutParams\.FLAG_KEEP_SCREEN_ON\);$/m);
+  assert.match(
+    patch,
+    /^-\s+activity\.getWindow\(\)\.addFlags\(WindowManager\.LayoutParams\.FLAG_KEEP_SCREEN_ON\);$/m
+  );
   assert.match(
     patch,
     /public void onActivityPaused\(Activity activity\) \{[\s\S]*?\+\s+if \(activity == null \|\| mWeakActivity\.get\(\) != activity\) \{[\s\S]*?return;[\s\S]*?\+\s+activity\.getWindow\(\)\.clearFlags/

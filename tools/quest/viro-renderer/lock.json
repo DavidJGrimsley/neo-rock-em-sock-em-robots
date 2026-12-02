@@ -14,7 +14,8 @@
     "0008-openxr-menu-pause-view-hud.patch",
     "0009-openxr-near-plane.patch",
     "0010-openxr-pointer-visibility.patch",
-    "0011-openxr-allow-headset-sleep.patch"
+    "0011-openxr-allow-headset-sleep.patch",
+    "0012-openxr-render-thread-blank-texture.patch"
   ],
   "patchSha256": {
     "0006-openxr-skeletal-crossfade.patch": "116be385ba146e6257c169a14b176ae05726be604191ba3d7b6ac230ca511dd4",

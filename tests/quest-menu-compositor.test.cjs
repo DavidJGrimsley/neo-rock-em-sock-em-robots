@@ -404,6 +404,7 @@ test('QuestPanelModule and the renderer patch agree on the JNI contract', () => 
     '0009-openxr-near-plane.patch',
     '0010-openxr-pointer-visibility.patch',
     '0011-openxr-allow-headset-sleep.patch',
+    '0012-openxr-render-thread-blank-texture.patch',
   ]);
   assert.match(kotlin, /^package expo\.modules\.questpanel$/m);
   assert.match(kotlin, /class QuestPanelModule : Module\(\)/);

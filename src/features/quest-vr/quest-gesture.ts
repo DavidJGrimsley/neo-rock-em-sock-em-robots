@@ -179,9 +179,11 @@ export interface QuestGestureSnapshot {
 }
 
 interface HandMemory {
-  prev: { capturedNs: number; position: Vec3; body: BodyPoint } | null;
+  prev: { capturedNs: number; position: Vec3; body: BodyPoint; stance: BodyPoint } | null;
   excursion: {
     start: BodyPoint;
+    /** `start` measured in the stance frame, for the guard test. */
+    startStance: BodyPoint;
     startWorld: Vec3;
     yaw: number;
     maxForward: BodyPoint;
@@ -190,6 +192,7 @@ interface HandMemory {
     maxUpWorld: Vec3;
     travelCrossedNs: number | null;
     fastForwardStreak: number;
+    maxFastForwardStreak: number;
     prevDeltaForward: number;
     prevDeltaUp: number;
     upDominantStreak: number;
@@ -211,7 +214,7 @@ interface HandMemory {
   /** Excursion that just produced a strike. Read before the next hand sample. */
   completedStrike: {
     type: 'punch' | 'uppercut';
-    fastForwardStreak: number;
+    maxFastForwardStreak: number;
     maxForward: number;
     startedInGuard: boolean;
   } | null;
@@ -265,6 +268,75 @@ function yawFromForward(fwd: readonly number[] | null | undefined): number | nul
   return (Math.atan2(x, z) * 180) / Math.PI;
 }
 
+const GAZE_ALIGN_FULL_RAD = (45 * Math.PI) / 180;
+const GAZE_ALIGN_NONE_RAD = (70 * Math.PI) / 180;
+
+/**
+ * Body forward follows the gaze, but a fist travels wherever the player aims.
+ * Turning the head off the punch line shortens the measured forward travel by
+ * the cosine of that angle, and hands that converge toward the centre line
+ * shorten it more for the hand on the side the head turned toward. That made
+ * compact jabs register for one hand and not the other.
+ * Travel inside 45 degrees of the gaze counts by its full horizontal length,
+ * fading to the plain forward component at 70 degrees. Lateral and up stay as
+ * measured, so the lateral gate, the uppercut ratio and sideways sweeps beyond
+ * the cone are unchanged. Live head-following play only.
+ */
+function gazeAlignedTravel(delta: BodyPoint): BodyPoint {
+  if (delta.forward <= 0) return delta;
+  const angle = Math.atan2(Math.abs(delta.lateral), delta.forward);
+  if (angle >= GAZE_ALIGN_NONE_RAD) return delta;
+  const weight =
+    angle <= GAZE_ALIGN_FULL_RAD
+      ? 1
+      : (GAZE_ALIGN_NONE_RAD - angle) / (GAZE_ALIGN_NONE_RAD - GAZE_ALIGN_FULL_RAD);
+  const horizontal = Math.hypot(delta.forward, delta.lateral);
+  return {
+    forward: delta.forward + (horizontal - delta.forward) * weight,
+    lateral: delta.lateral,
+    up: delta.up,
+  };
+}
+
+const STANCE_MIN_SEPARATION_M = 0.12;
+const STANCE_MAX_SEPARATION_M = 0.7;
+const STANCE_MAX_OFFSET_DEG = 55;
+
+/**
+ * Guard is "both hands up in front of the chin", but the body frame follows the
+ * gaze. Looking even 10 degrees off the hands pushes one resting hand across the
+ * forward and lateral limits, so raising into guard threw a spurious strike for
+ * that hand only and the guard never latched past about 20 degrees. The side
+ * flipped with the head turn, so one hand punched and the other did not.
+ * With both hands tracked side by side, the line between them is the torso
+ * heading: forward is its right-handed perpendicular. The guard region
+ * is also measured in that frame. The live guard box accepts a hand that either
+ * frame places in guard. A few centimetres of stagger between the hands tilts
+ * the line by about 10 degrees, so the gaze frame stays in that vote and the
+ * box can only be more tolerant than gaze alone. "Started in guard", which keeps
+ * a strike thrown from rest, uses the stance frame alone: a wide open stance
+ * can look like guard from a turned head, and it is not one. Gaze is the
+ * fallback when the hands are together, far apart, or more than 55 degrees from
+ * the gaze.
+ */
+function stanceFrameFor(
+  sample: QuestInputSample,
+  gaze: QuestBodyFrame,
+  poseSource: QuestGesturePoseSource
+): QuestBodyFrame {
+  const left = extractHandPosition('left', sample.left, poseSource);
+  const right = extractHandPosition('right', sample.right, poseSource);
+  if (!left || !right) return gaze;
+  const vx = right[0] - left[0];
+  const vz = right[2] - left[2];
+  const separation = Math.hypot(vx, vz);
+  if (separation < STANCE_MIN_SEPARATION_M || separation > STANCE_MAX_SEPARATION_M) return gaze;
+  const handsYaw = (Math.atan2(vz, -vx) * 180) / Math.PI;
+  const offset = ((((handsYaw - gaze.yaw) % 360) + 540) % 360) - 180;
+  if (Math.abs(offset) > STANCE_MAX_OFFSET_DEG) return gaze;
+  return { yaw: gaze.yaw + offset, origin: gaze.origin };
+}
+
 function blankPeak(): BodyPoint {
   return { forward: Number.NEGATIVE_INFINITY, lateral: 0, up: Number.NEGATIVE_INFINITY };
 }
@@ -315,6 +387,8 @@ export function createQuestGestureClassifier(options?: {
   let thresholds = resolveThresholds(options?.thresholds);
   let frame = resolveFrame(options?.frame);
   let activeFrame = frame;
+  /** Same origin as `activeFrame`, yaw follows the hands. Guard tests only. */
+  let stanceFrame = frame;
   const hands = options?.hands ?? 'both';
   const poseSource: QuestGesturePoseSource = options?.poseSource ?? 'aim';
   const followLiveHead = options?.followLiveHead === true;
@@ -404,8 +478,9 @@ export function createQuestGestureClassifier(options?: {
       return;
     }
     const body = questGestureBodyPoint(position, activeFrame);
+    const stance = questGestureBodyPoint(position, stanceFrame);
     const prev = state.prev;
-    state.prev = { capturedNs, position, body };
+    state.prev = { capturedNs, position, body, stance };
     if (!prev) {
       state.usable = true;
       state.speed = 0;
@@ -448,6 +523,7 @@ export function createQuestGestureClassifier(options?: {
       if (speed < thresholds.startSpeedMps) return;
       state.excursion = {
         start: prev.body,
+        startStance: prev.stance,
         startWorld: prev.position,
         yaw: activeFrame.yaw,
         maxForward: blankPeak(),
@@ -456,6 +532,7 @@ export function createQuestGestureClassifier(options?: {
         maxUpWorld: prev.position,
         travelCrossedNs: null,
         fastForwardStreak: 0,
+        maxFastForwardStreak: 0,
         prevDeltaForward: 0,
         prevDeltaUp: 0,
         upDominantStreak: 0,
@@ -465,7 +542,9 @@ export function createQuestGestureClassifier(options?: {
     }
     const excursion = state.excursion;
     const delta = followLiveHead
-      ? questGestureBodyPoint(position, { yaw: excursion.yaw, origin: excursion.startWorld })
+      ? gazeAlignedTravel(
+          questGestureBodyPoint(position, { yaw: excursion.yaw, origin: excursion.startWorld })
+        )
       : sub(body, excursion.start);
     const dtSeconds = dtNs / NS_PER_S;
     const upVelocity = dtSeconds > 0 ? (delta.up - excursion.prevDeltaUp) / dtSeconds : 0;
@@ -500,6 +579,10 @@ export function createQuestGestureClassifier(options?: {
       const fastMps = thresholds.punchFastForwardMps ?? Number.POSITIVE_INFINITY;
       excursion.fastForwardStreak =
         forwardVelocity >= fastMps ? excursion.fastForwardStreak + 1 : 0;
+      excursion.maxFastForwardStreak = Math.max(
+        excursion.maxFastForwardStreak,
+        excursion.fastForwardStreak
+      );
       if (
         excursion.travelCrossedNs === null &&
         excursion.maxForward.forward >= thresholds.punchForwardM
@@ -549,17 +632,11 @@ export function createQuestGestureClassifier(options?: {
       const travel = bodyDistance(peakDelta, { forward: 0, lateral: 0, up: 0 });
       state.rearmDistance = travel * (1 - thresholds.rearmRetreatRatio);
       state.rearmRetreatM = Math.max(0.06, travel * thresholds.rearmRetreatRatio);
-      const start = done.start;
       state.completedStrike = {
         type: intent.type,
-        fastForwardStreak: done.fastForwardStreak,
+        maxFastForwardStreak: done.maxFastForwardStreak,
         maxForward: done.maxForward.forward,
-        startedInGuard:
-          start.forward >= thresholds.guardForwardMinM &&
-          start.forward <= thresholds.guardForwardMaxM &&
-          start.up >= thresholds.guardUpMinM &&
-          start.up <= thresholds.guardUpMaxM &&
-          Math.abs(start.lateral) <= thresholds.guardLateralMaxM,
+        startedInGuard: inGuardRegion(done.startStance),
       };
       if (allows(hand)) strikes.push(intent);
     };
@@ -589,10 +666,7 @@ export function createQuestGestureClassifier(options?: {
     state.excursion = null;
   }
 
-  function inGuardBox(hand: QuestHand): boolean {
-    const state = memory[hand];
-    if (!state.usable || !state.prev) return false;
-    const { forward, lateral, up } = state.prev.body;
+  function inGuardRegion({ forward, lateral, up }: BodyPoint): boolean {
     return (
       forward >= thresholds.guardForwardMinM &&
       forward <= thresholds.guardForwardMaxM &&
@@ -600,6 +674,12 @@ export function createQuestGestureClassifier(options?: {
       up <= thresholds.guardUpMaxM &&
       Math.abs(lateral) <= thresholds.guardLateralMaxM
     );
+  }
+
+  function inGuardBox(hand: QuestHand): boolean {
+    const state = memory[hand];
+    if (!state.usable || !state.prev) return false;
+    return inGuardRegion(state.prev.body) || inGuardRegion(state.prev.stance);
   }
 
   function inGuardVolume(hand: QuestHand): boolean {
@@ -697,6 +777,7 @@ export function createQuestGestureClassifier(options?: {
       } else {
         activeFrame = frame;
       }
+      stanceFrame = activeFrame;
       const sample = observation.sample;
       const validCapturedNs = sample ? Number.isFinite(sample.capturedNs) : false;
       const monotonicNs =
@@ -750,6 +831,7 @@ export function createQuestGestureClassifier(options?: {
       generation = sample.generation;
       refEpoch = sample.refEpoch;
       lastCapturedNs = sample.capturedNs;
+      if (followLiveHead) stanceFrame = stanceFrameFor(sample, activeFrame, poseSource);
       const wasGuarding = guard;
       const strikes: Extract<QuestGestureIntent, { hand: QuestHand }>[] = [];
       consumeHand('left', sample.left, sample.capturedNs, strikes);
@@ -759,7 +841,10 @@ export function createQuestGestureClassifier(options?: {
         const keptStrikes: Extract<QuestGestureIntent, { hand: QuestHand }>[] = [];
         for (const strike of strikes) {
           const otherHand: QuestHand = strike.hand === 'left' ? 'right' : 'left';
-          const settledForward = memory[strike.hand].prev?.body.forward ?? Number.POSITIVE_INFINITY;
+          const settledPrev = memory[strike.hand].prev;
+          const settledForward = settledPrev
+            ? Math.max(settledPrev.body.forward, settledPrev.stance.forward)
+            : Number.POSITIVE_INFINITY;
           const settledIntoGuard =
             !wasGuarding &&
             memory[strike.hand].speed <= thresholds.settleSpeedMps &&
@@ -767,15 +852,22 @@ export function createQuestGestureClassifier(options?: {
             inGuardBox(otherHand) &&
             settledForward <= Math.min(thresholds.guardForwardMaxM, 0.36);
           const completed = memory[strike.hand].completedStrike;
+          // A punch thrown from a resting guard is a jab, not a guard raise, so
+          // it lands for either hand even when it is short or slow and settles
+          // back inside the guard box. The suppression keys off the other
+          // hand resting in guard, which is true far more often for the hand
+          // the player holds steady, so it must never veto a strike that began
+          // in the box. A punch that began outside the box is only kept when
+          // it was fast or a full-length jab.
           const fastOrFullPunch =
             strike.type === 'punch' &&
             !!completed &&
-            (completed.fastForwardStreak >= (thresholds.punchFastCaptures ?? 2) ||
+            (completed.startedInGuard ||
+              completed.maxFastForwardStreak >= (thresholds.punchFastCaptures ?? 2) ||
               completed.maxForward >= thresholds.punchForwardM + 0.02);
-          // Completed uppercuts and fast/full punches land. Slow, short guard
-          // raises stay suppressed. A chin raise that classifies as an uppercut
-          // still starts outside the guard box, so it is not a completed strike
-          // thrown from guard.
+          // Completed uppercuts that began in guard land. A chin raise that
+          // classifies as an uppercut still starts outside the guard box, so it
+          // is not a completed strike thrown from guard.
           const keepRealStrike =
             strike.type === 'uppercut' ? completed?.startedInGuard === true : fastOrFullPunch;
           if (settledIntoGuard && !keepRealStrike) {
@@ -801,6 +893,7 @@ export function createQuestGestureClassifier(options?: {
       releaseGuard(out, lastCapturedNs);
       frame = resolveFrame(next);
       activeFrame = frame;
+      stanceFrame = frame;
       resetHands();
       return out;
     },
@@ -808,6 +901,7 @@ export function createQuestGestureClassifier(options?: {
     updateFrame(next: QuestBodyFrame) {
       frame = resolveFrame(next);
       activeFrame = frame;
+      stanceFrame = frame;
     },
     setThresholds(next: Partial<QuestGestureThresholds>) {
       thresholds = { ...thresholds, ...next };
