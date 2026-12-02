@@ -81,8 +81,23 @@ export const QUEST_TITLE_POSE = {
   },
 };
 
+export const QUEST_OPTIONS_TEXTURE = { widthPx: 960, heightPx: 640 } as const;
+export const QUEST_OPTIONS_SIZE = { widthM: 0.75, heightM: 0.5 } as const;
+// Right of the main card, yawed inward. Ring stays low so the opponent at [0, y, -2.6] stays clear.
+export const QUEST_OPTIONS_POSE = {
+  menu: {
+    position: [0.94, -0.18, -1.32] as [number, number, number],
+    rotation: [0, -24, 0] as [number, number, number],
+  },
+  ring: {
+    position: [0.92, -0.72, -1.2] as [number, number, number],
+    rotation: [0, -24, 0] as [number, number, number],
+  },
+} as const;
+
 export const QUEST_MENU_ACTIONS = [
   'solo',
+  'tutorial',
   'ready',
   'back',
   'exit',
@@ -95,6 +110,10 @@ export const QUEST_MENU_ACTIONS = [
   'turn-mode',
   'movement-mode',
   'pause-done',
+  'rounds-1',
+  'rounds-3',
+  'rounds-5',
+  'fight-indicators',
 ] as const;
 export type QuestMenuAction = (typeof QUEST_MENU_ACTIONS)[number];
 export type QuestMenuPage = 'menu' | 'ring' | 'pause' | 'settings' | 'result';
@@ -185,6 +204,25 @@ export interface QuestMenuBuildOptions {
   titles?: QuestMenuTitles;
   settings?: QuestUserSettings;
   canRematch?: boolean;
+}
+
+export interface QuestOptionsModel {
+  widthPx: number;
+  heightPx: number;
+  widthM: number;
+  heightM: number;
+  buttons: QuestMenuButton[];
+  ops: QuestMenuDrawOp[];
+  specKey: string;
+}
+
+type QuestOptionFields = { rounds: 1 | 3 | 5; fightIndicatorsEnabled: boolean };
+
+/** Lane 1 may not have landed rounds / fightIndicatorsEnabled yet. */
+export function readQuestOptionFields(settings?: QuestUserSettings | null): QuestOptionFields {
+  const extra = (settings ?? {}) as { rounds?: 1 | 3 | 5; fightIndicatorsEnabled?: boolean };
+  const rounds: 1 | 3 | 5 = extra.rounds === 1 || extra.rounds === 5 ? extra.rounds : 3;
+  return { rounds, fightIndicatorsEnabled: extra.fightIndicatorsEnabled === true };
 }
 
 const cardPaddingX = 48;
@@ -289,15 +327,11 @@ export function questMenuButtons(
 ): QuestMenuButton[] {
   const {
     acknowledged,
-    posture,
     hasMessages,
     settings = DEFAULT_QUEST_SETTINGS,
     canRematch,
   } = resolveButtonArgs(acknowledgedOrOptions, postureArg);
-  const postureButton = {
-    action: 'posture' as const,
-    label: posture === 'seated' ? 'Seated' : 'Standing',
-  };
+  const fightIndicators = readQuestOptionFields(settings).fightIndicatorsEnabled;
   const items: { action: QuestMenuAction; label: string; enabled?: boolean }[] =
     page === 'settings'
       ? [
@@ -313,12 +347,16 @@ export function questMenuButtons(
             label:
               settings.movementMode === 'opponent-relative' ? 'Opponent-relative' : 'View-relative',
           },
+          {
+            action: 'fight-indicators',
+            label: fightIndicators ? 'Indicators: On' : 'Indicators: Off',
+          },
           { action: 'pause-done', label: 'Done' },
         ]
       : page === 'menu'
         ? [
             { action: 'solo' as const, label: 'Solo' },
-            postureButton,
+            { action: 'tutorial' as const, label: 'Tutorial' },
             { action: 'exit' as const, label: 'Exit' },
           ]
         : page === 'pause'
@@ -337,10 +375,10 @@ export function questMenuButtons(
             : [
                 { action: 'ready' as const, label: acknowledged ? 'Set' : 'Ready' },
                 { action: 'back' as const, label: 'Back' },
-                postureButton,
                 { action: 'exit' as const, label: 'Exit' },
               ];
-  const topCount = page === 'settings' ? 3 : 2;
+  // Settings is 4 + 3 so seven labels stay inside the 1216×432 card.
+  const topCount = page === 'settings' ? 4 : 2;
   const { topRowY, bottomRowY } = buttonRowsY(hasMessages);
   return [
     ...placeRow(items.slice(0, topCount), topRowY),
@@ -391,6 +429,204 @@ export function questMenuHit(
   return null;
 }
 
+const OPTIONS_PAD_X = 40;
+const OPTIONS_ROW_H = 144;
+const OPTIONS_ROW_Y = [128, 292, 456] as const;
+const OPTIONS_FULL_W = QUEST_OPTIONS_TEXTURE.widthPx - OPTIONS_PAD_X * 2;
+
+export function questOptionsButtons(
+  options: { posture?: QuestMenuPosture; settings?: QuestUserSettings } = {}
+): QuestMenuButton[] {
+  const posture = options.posture ?? 'standing';
+  const { fightIndicatorsEnabled } = readQuestOptionFields(options.settings);
+  const labelW = 176;
+  const gap = 16;
+  const roundW = Math.floor((OPTIONS_FULL_W - labelW - gap * 3) / 3);
+  let roundX = OPTIONS_PAD_X + labelW + gap;
+  const roundsButtons = ([1, 3, 5] as const).map((value) => {
+    const button: QuestMenuButton = {
+      action: value === 1 ? 'rounds-1' : value === 5 ? 'rounds-5' : 'rounds-3',
+      label: String(value),
+      x: roundX,
+      y: OPTIONS_ROW_Y[1],
+      width: roundW,
+      height: OPTIONS_ROW_H,
+    };
+    roundX += roundW + gap;
+    return button;
+  });
+  return [
+    {
+      action: 'posture',
+      label: posture === 'seated' ? 'Mode: Seated' : 'Mode: Standing',
+      x: OPTIONS_PAD_X,
+      y: OPTIONS_ROW_Y[0],
+      width: OPTIONS_FULL_W,
+      height: OPTIONS_ROW_H,
+    },
+    ...roundsButtons,
+    {
+      action: 'fight-indicators',
+      label: fightIndicatorsEnabled ? 'Indicators: On' : 'Indicators: Off',
+      x: OPTIONS_PAD_X,
+      y: OPTIONS_ROW_Y[2],
+      width: OPTIONS_FULL_W,
+      height: OPTIONS_ROW_H,
+    },
+  ];
+}
+
+export function questOptionsButtonFrame(button: QuestMenuButton) {
+  const { widthPx, heightPx } = QUEST_OPTIONS_TEXTURE;
+  const { widthM, heightM } = QUEST_OPTIONS_SIZE;
+  return {
+    position: [
+      ((button.x + button.width / 2) / widthPx - 0.5) * widthM,
+      (0.5 - (button.y + button.height / 2) / heightPx) * heightM,
+      0.012,
+    ] as [number, number, number],
+    width: (button.width / widthPx) * widthM,
+    height: (button.height / heightPx) * heightM,
+  };
+}
+
+export function questOptionsHit(
+  localX: number,
+  localY: number,
+  options: { posture?: QuestMenuPosture; settings?: QuestUserSettings } = {}
+): QuestMenuAction | null {
+  const { widthPx, heightPx } = QUEST_OPTIONS_TEXTURE;
+  const { widthM, heightM } = QUEST_OPTIONS_SIZE;
+  const px = (localX / widthM + 0.5) * widthPx;
+  const py = (0.5 - localY / heightM) * heightPx;
+  for (const button of questOptionsButtons(options)) {
+    if (
+      px >= button.x &&
+      px < button.x + button.width &&
+      py >= button.y &&
+      py < button.y + button.height
+    )
+      return button.action;
+  }
+  return null;
+}
+
+function optionsButtonColors(
+  button: QuestMenuButton,
+  hovered: boolean,
+  rounds: 1 | 3 | 5,
+  fightIndicatorsEnabled: boolean
+) {
+  const selectedRound = button.action === `rounds-${rounds}`;
+  const selectedIndicators = button.action === 'fight-indicators' && fightIndicatorsEnabled;
+  if (selectedRound || selectedIndicators) {
+    return { fill: hovered ? '#0369a1' : SELECTED, text: PAPER };
+  }
+  if (button.action === 'posture' || button.action === 'fight-indicators') {
+    return { fill: hovered ? '#475569' : '#334155', text: PAPER };
+  }
+  return { fill: hovered ? '#334155' : '#1e293b', text: PAPER };
+}
+
+export function buildQuestOptionsPanel(
+  options: {
+    posture?: QuestMenuPosture;
+    settings?: QuestUserSettings;
+    hover?: QuestMenuAction | null;
+    fonts?: QuestMenuFonts;
+  } = {}
+): QuestOptionsModel {
+  const posture = options.posture ?? 'standing';
+  const fields = readQuestOptionFields(options.settings);
+  const font = options.fonts?.button ?? options.fonts?.body;
+  const { widthPx, heightPx } = QUEST_OPTIONS_TEXTURE;
+  const { widthM, heightM } = QUEST_OPTIONS_SIZE;
+  const buttons = questOptionsButtons({ posture, settings: options.settings });
+  const ops: QuestMenuDrawOp[] = [
+    {
+      op: 'roundRect',
+      x: 0,
+      y: 0,
+      width: widthPx,
+      height: heightPx,
+      radius: QUEST_MENU_CARD_RADIUS_PX,
+      color: CARD,
+    },
+    {
+      op: 'text',
+      text: 'Options',
+      x: widthPx / 2,
+      y: 28,
+      size: 48,
+      color: PAPER,
+      align: 'center',
+      bold: true,
+      ...(font ? { font } : {}),
+      maxWidth: OPTIONS_FULL_W,
+    },
+    {
+      op: 'roundRect',
+      x: OPTIONS_PAD_X,
+      y: 96,
+      width: OPTIONS_FULL_W,
+      height: 4,
+      radius: 2,
+      color: DIVIDER,
+    },
+    {
+      op: 'text',
+      text: 'Rounds',
+      x: OPTIONS_PAD_X,
+      y: OPTIONS_ROW_Y[1] + (OPTIONS_ROW_H - 40) / 2,
+      size: 40,
+      color: PAPER,
+      align: 'left',
+      bold: true,
+      ...(font ? { font } : {}),
+      maxWidth: 168,
+    },
+  ];
+  for (const button of buttons) {
+    const colors = optionsButtonColors(
+      button,
+      options.hover === button.action,
+      fields.rounds,
+      fields.fightIndicatorsEnabled
+    );
+    const size = button.action.startsWith('rounds-') ? 48 : 40;
+    ops.push({
+      op: 'roundRect',
+      x: button.x,
+      y: button.y,
+      width: button.width,
+      height: button.height,
+      radius: 32,
+      color: colors.fill,
+    });
+    ops.push({
+      op: 'text',
+      text: button.label,
+      x: button.x + button.width / 2,
+      y: button.y + (button.height - size) / 2,
+      size,
+      color: colors.text,
+      align: 'center',
+      bold: true,
+      ...(font ? { font } : {}),
+      maxWidth: button.width - 32,
+    });
+  }
+  return {
+    widthPx,
+    heightPx,
+    widthM,
+    heightM,
+    buttons,
+    ops,
+    specKey: JSON.stringify({ width: widthPx, height: heightPx, ops }),
+  };
+}
+
 export function wrapMenuLine(text: string, maxChars = 48): string[] {
   const words = text.split(/\s+/).filter(Boolean);
   const lines: string[] = [];
@@ -416,6 +652,14 @@ function buttonColors(action: QuestMenuAction, hovered: boolean, acknowledged: b
     return { fill: hovered ? '#0369a1' : SELECTED, text: PAPER };
   }
   return { fill: hovered ? '#93c5fd' : PRIMARY, text: INK };
+}
+
+/** Arena Noto Sans Semibold "Opponent-relative" is 286px at 32px, which fits a 354px settings button. */
+function buttonLabelMetrics(button: QuestMenuButton) {
+  const narrow = button.width < 400;
+  const size = narrow ? 32 : 54;
+  const maxWidth = button.width - (narrow ? 24 : 64);
+  return { size, maxWidth };
 }
 
 function pushButton(
@@ -460,7 +704,7 @@ function pushButton(
       color: colors.fill,
     });
   }
-  const size = 54;
+  const { size, maxWidth } = buttonLabelMetrics(button);
   ops.push({
     op: 'text',
     text: button.label,
@@ -471,7 +715,7 @@ function pushButton(
     align: 'center',
     bold: true,
     ...(font ? { font } : {}),
-    maxWidth: button.width - 64,
+    maxWidth,
   });
 }
 

@@ -1,35 +1,31 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const {
-  QUEST_COMBAT_HUD_HEIGHT_M,
   buildQuestCombatHud,
   questAnnouncementText,
-  questCombatHudCueViewPose,
   questCombatHudViewPose,
+  questCombatHudCueViewPose,
 } = require('../src/features/quest-vr/quest-combat-hud.ts');
-const {
-  DEFAULT_QUEST_SETTINGS,
-  QUEST_TUNING,
-} = require('../src/features/quest-vr/quest-tuning.ts');
-
 function hud(patch = {}) {
   return {
-    stage: 'countdown',
+    stage: 'fighting',
     outcome: null,
     playerHealth: 80,
     playerMaxHealth: 100,
     playerMode: 'idle',
-    playerGuardStamina: 100,
+    playerGuardStamina: 50,
     playerGuardMaxStamina: 100,
     playerGuardState: 'ready',
     playerGuardHeld: false,
-    playerPunchProgress: 0,
+    playerPunchProgress: 1,
     playerUppercutReady: false,
     playerUppercutWindowRemaining: 0,
     opponentHealth: 80,
     opponentMaxHealth: 100,
     opponentGuardState: 'ready',
     opponentMode: 'idle',
+    opponentGuardStamina: 25,
+    opponentGuardMaxStamina: 100,
     inPunchRange: true,
     inUppercutRange: true,
     evadeStatus: 'armed',
@@ -41,128 +37,128 @@ function hud(patch = {}) {
     ...patch,
   };
 }
-
-function textOps(state) {
-  const spec = buildQuestCombatHud(state);
+test('announcement phrases and result scores', () => {
+  for (let n = 1; n <= 5; n++)
+    assert.equal(questAnnouncementText(hud({ announcement: { key: `round${n}` } })), `Round ${n}`);
+  assert.equal(questAnnouncementText(hud({ announcement: { key: 'ready' } })), 'Ready');
+  assert.equal(questAnnouncementText(hud({ announcement: { key: 'fight' } })), 'Fight!');
+  assert.equal(questAnnouncementText(hud({ countdown: 2 })), null);
+  assert.equal(questAnnouncementText(hud({ countdownActive: true, roundNumber: 4 })), 'Round 4');
+  assert.equal(
+    questAnnouncementText(hud({ stage: 'finished', outcome: 'blue', wins: { blue: 8, red: -1 } })),
+    'You Win 3-0'
+  );
+  assert.equal(questAnnouncementText(hud({ stage: 'intermission', outcome: 'red' })), 'You Lost');
+  assert.equal(
+    questAnnouncementText(hud({ announcement: { key: 'result' }, outcome: 'draw' })),
+    'Draw'
+  );
+});
+test('compact cards, icon states and stamina colors', () => {
+  const icons = Object.fromEntries(
+    ['punchGray', 'punchGreen', 'uppercutGray', 'uppercutRed', 'shieldGray', 'shieldPurple'].map(
+      (k) => [k, k]
+    )
+  );
+  const spec = buildQuestCombatHud(
+    hud({ playerUppercutReady: true, playerGuardState: 'holding', opponentStaminaExhausted: true }),
+    {},
+    { icons }
+  );
+  assert.equal(spec.widthPx, 1600);
+  assert.equal(spec.heightPx, 260);
+  assert.equal(spec.heightM, 0.234);
   assert.ok(spec.ops.length <= 160);
-  return spec.ops.filter((op) => op.op === 'text');
-}
-
-test('countdown lettering matches Round N, Ready, Fight! and 3-2-1', () => {
-  const round = hud({
-    announcement: { id: 'round', key: 'round1' },
-    countdown: 3,
-    roundNumber: 1,
-    wins: { blue: 0, red: 0 },
-    countdownActive: true,
-  });
-  assert.equal(questAnnouncementText(round), 'Round 1');
-  const roundText = textOps(round).find((op) => op.text === 'Round 1');
-  assert.ok(roundText);
-  assert.ok(roundText.size > 30);
-  assert.equal(
-    textOps(round).some((op) => /GET READY/.test(op.text)),
-    false
+  assert.ok(spec.ops.every((op) => ['roundRect', 'text', 'image'].includes(op.op)));
+  assert.deepEqual(
+    spec.ops.filter((op) => op.op === 'image').map((op) => op.uri),
+    ['punchGreen', 'uppercutRed', 'shieldPurple']
   );
-
-  const ready = hud({ announcement: { id: 'ready', key: 'ready' }, countdownActive: true });
-  assert.equal(questAnnouncementText(ready), 'Ready');
-  const readyText = textOps(ready).find((op) => op.text === 'Ready!');
-  assert.ok(readyText);
-  assert.ok(readyText.size > 30);
-
-  for (const numeral of [3, 2, 1]) {
-    const counting = hud({ announcement: null, countdown: numeral });
-    assert.equal(questAnnouncementText(counting), String(numeral));
-    const numeralText = textOps(counting).find((op) => op.text === String(numeral));
-    assert.ok(numeralText);
-    assert.ok(numeralText.size >= 60);
+  assert.ok(
+    spec.ops.some(
+      (op) => op.op === 'roundRect' && op.x === 994 && op.y === 118 && op.color === '#fff97316'
+    )
+  );
+  assert.ok(!spec.ops.some((op) => op.y >= 260));
+  assert.deepEqual(
+    spec.ops
+      .filter((op) => op.op === 'text' && (op.text === 'You' || op.text === 'CPU'))
+      .map((op) => op.text),
+    ['You', 'CPU', 'You', 'CPU']
+  );
+  const fallback = buildQuestCombatHud(hud({ inPunchRange: false, playerStaminaExhausted: true }));
+  assert.ok(
+    fallback.ops.some((op) => op.op === 'roundRect' && op.x === 136 && op.color === '#ff64748b')
+  );
+  assert.ok(
+    fallback.ops.some(
+      (op) => op.op === 'roundRect' && op.x === 44 && op.y === 118 && op.color === '#fff97316'
+    )
+  );
+});
+test('round squares have one, three or two-over-three layout per side', () => {
+  for (const n of [1, 3, 5]) {
+    const spec = buildQuestCombatHud(hud({ totalRounds: n, wins: { blue: 1, red: 2 } }));
+    const squares = spec.ops.filter(
+      (op) => op.op === 'roundRect' && op.width === 24 && op.height === 24
+    );
+    assert.equal(squares.length, n * 2);
+    if (n === 5) {
+      assert.equal(squares.filter((op) => op.y === 136).length, 4);
+      assert.equal(squares.filter((op) => op.y === 170).length, 6);
+    }
   }
-  assert.equal(questAnnouncementText(hud({ announcement: null, countdown: 0.4 })), '1');
-
-  const fight = hud({
-    stage: 'fighting',
-    inPunchRange: true,
-    announcement: { id: 'fight', key: 'fight' },
-    countdown: 0,
-  });
-  assert.equal(questAnnouncementText(fight), 'Fight!');
-  const fightText = textOps(fight).find((op) => op.text === 'Fight!');
-  assert.ok(fightText);
-  assert.ok(fightText.size > 30);
-  assert.equal(
-    textOps(fight).some((op) => /THROW PUNCHES/.test(op.text)),
-    false
-  );
 });
-
-test('missing announcement falls back to the generic countdown banner', () => {
-  const absent = hud({ announcement: null, countdown: 0 });
-  assert.equal(questAnnouncementText(absent), null);
-  assert.ok(textOps(absent).some((op) => /GET READY/.test(op.text)));
-
-  const result = hud({
-    announcement: { id: 'result', key: 'result' },
-    countdown: 0,
-    wins: { blue: 1, red: 0 },
-  });
-  assert.equal(questAnnouncementText(result), null);
-  assert.ok(textOps(result).some((op) => /GET READY/.test(op.text)));
-
-  const numbered = hud({ announcement: null, countdown: 0, roundNumber: 4, countdownActive: true });
-  assert.equal(questAnnouncementText(numbered), 'Round 4');
-});
-
-test('raised combat HUD pose keeps the fixed panel height', () => {
-  assert.equal(DEFAULT_QUEST_SETTINGS.turnMode, 'smooth');
-  assert.equal(DEFAULT_QUEST_SETTINGS.snapTurnAngleDeg, 30);
-  assert.equal(DEFAULT_QUEST_SETTINGS.smoothTurnDegPerSec, 120);
-  assert.equal(QUEST_COMBAT_HUD_HEIGHT_M, 0.72);
-  const pose = questCombatHudViewPose();
-  assert.deepEqual(pose.position, [...QUEST_TUNING.hud.position]);
-  assert.deepEqual(pose.rotation, [QUEST_TUNING.hud.pitchDeg, 0, 0]);
-  assert.equal(pose.widthM, QUEST_TUNING.hud.widthM);
-  assert.equal(pose.heightM, QUEST_TUNING.hud.heightM);
-  assert.equal(pose.pose[0], QUEST_TUNING.hud.position[0]);
-  assert.equal(pose.pose[1], QUEST_TUNING.hud.position[1]);
-  assert.equal(pose.pose[2], QUEST_TUNING.hud.position[2]);
-});
-
-test('Round Ready Fight artwork extends the HUD downward under the health bars', () => {
+test('optional indicator rows keep result phrases out and right pill fits', () => {
   const spec = buildQuestCombatHud(
     hud({
-      announcement: { id: 'round', key: 'round1' },
-      countdown: 3,
-      roundNumber: 1,
-      countdownActive: true,
-    }),
-    {},
-    { cueUri: 'file:///round-1.png', cueAspect: 333 / 106 }
+      isTutorial: true,
+      tutorialStepLabel: 'Step 1',
+      tutorialPrompt: 'Raise hands',
+      playerStaminaExhausted: true,
+      stage: 'finished',
+      outcome: 'draw',
+    })
   );
-  assert.equal(spec.widthPx, 1280);
-  assert.equal(spec.heightPx, 960);
-  assert.equal(spec.heightM, 0.72);
-  assert.equal(spec.expanded, true);
-  assert.equal(spec.widthM, QUEST_TUNING.hud.widthM);
-  assert.equal(
-    spec.ops.some((op) => op.op === 'text' && op.text === 'Round 1'),
-    false
+  assert.ok(spec.ops.some((op) => op.op === 'text' && op.text === 'Step 1 \u2022 Raise hands'));
+  const pill = spec.ops.find((op) => op.op === 'text' && op.text === 'STAMINA RECHARGING');
+  assert.equal(pill.x, 1195);
+  assert.equal(pill.maxWidth, 730);
+  assert.ok(
+    spec.ops
+      .filter((op) => op.op === 'text' && op.y >= 272 && op.y < 480)
+      .every(
+        (op) =>
+          !/round|ready|fight|win|lost|draw|victory|defeat|paused/i.test(op.text) ||
+          /DODGE READY|DASH READY|UPPERCUT READY/.test(op.text)
+      )
   );
-  const image = spec.ops.find((op) => op.op === 'image');
-  assert.ok(image);
-  assert.equal(image.uri, 'file:///round-1.png');
-  assert.ok(image.y >= 360);
-  const panel = spec.ops.find((op) => op.op === 'roundRect' || op.op === 'rect');
-  assert.ok(panel);
-  assert.equal(panel.height, 360);
-
+});
+test('cues float over transparent extended area and preserve top edge', () => {
+  for (const withArt of [false, true]) {
+    const spec = buildQuestCombatHud(
+      hud({ announcement: { key: 'fight' } }),
+      {},
+      withArt ? { cueUri: 'file:///cue.png', cueAspect: 4 } : {}
+    );
+    assert.equal(spec.heightPx, 1080);
+    assert.equal(spec.heightM, 0.972);
+    assert.equal(spec.ops[0].height, 260);
+    assert.ok(
+      spec.ops.some(
+        (op) =>
+          op.op === (withArt ? 'image' : 'text') &&
+          op.y >= 260 &&
+          (withArt ? op.uri === 'file:///cue.png' : op.text === 'Fight!')
+      )
+    );
+    assert.ok(!spec.ops.some((op) => op.op === 'roundRect' && op.y + op.height > 260));
+  }
   const base = questCombatHudViewPose();
   const cue = questCombatHudCueViewPose();
-  const pitch = (base.rotation[0] * Math.PI) / 180;
-  assert.equal(cue.widthM, base.widthM);
-  assert.equal(cue.heightM, 0.72);
-  assert.ok(Math.abs(cue.position[0] - base.position[0]) < 1e-9);
-  assert.ok(Math.abs(cue.position[1] - (base.position[1] - 0.225 * Math.cos(pitch))) < 1e-9);
-  assert.ok(Math.abs(cue.position[2] - (base.position[2] - 0.225 * Math.sin(pitch))) < 1e-9);
-  assert.deepEqual(cue.rotation, base.rotation);
+  const pitch = (16 * Math.PI) / 180;
+  const shift = (0.972 - 0.234) / 2;
+  assert.ok(Math.abs(cue.position[1] - (base.position[1] - shift * Math.cos(pitch))) < 1e-9);
+  assert.ok(Math.abs(cue.position[2] - (base.position[2] - shift * Math.sin(pitch))) < 1e-9);
+  assert.equal(cue.widthM, 1.44);
 });

@@ -1147,3 +1147,183 @@ test('damage vignette clears immediately on pause, focus loss, disabled tint, an
   assert.equal(resultFight.session.getDamageTintOpacity(), 0);
   resultFight.session.dispose();
 });
+
+test('QUEST_ARENA_RULES adopts unified stamina and session persists rounds & fightIndicatorsEnabled', () => {
+  assert.equal(QUEST_ARENA_RULES.staminaUnifiedEnabled, true);
+  assert.equal(QUEST_ARENA_RULES.guardDrain, 0);
+  assert.equal(QUEST_ARENA_RULES.guardPunchCost, 30);
+  assert.equal(QUEST_ARENA_RULES.dashStaminaCost, 30);
+  assert.equal(QUEST_ARENA_RULES.guardRegenDelay, 3.0);
+  assert.equal(QUEST_ARENA_RULES.guardMinimum, 1);
+
+  let storedMode = 'view-relative';
+  let storedRounds = 5;
+  let storedIndicators = true;
+  const pref = {
+    read: () => storedMode,
+    write: (m) => {
+      storedMode = m;
+    },
+    readRounds: () => storedRounds,
+    writeRounds: (r) => {
+      storedRounds = r;
+    },
+    readFightIndicators: () => storedIndicators,
+    writeFightIndicators: (v) => {
+      storedIndicators = v;
+    },
+  };
+
+  const mc = manualClock(6000);
+  const session = createQuestArenaSession(mc.clock, undefined, undefined, undefined, pref);
+  assert.deepEqual(
+    {
+      rounds: session.getSettings().rounds,
+      fightIndicatorsEnabled: session.getSettings().fightIndicatorsEnabled,
+    },
+    { rounds: 5, fightIndicatorsEnabled: true }
+  );
+
+  // Invalid rounds normalize to 3 and persist; false fightIndicatorsEnabled persists.
+  const updated = session.updateSettings({ rounds: 2, fightIndicatorsEnabled: false });
+  assert.equal(updated.rounds, 3);
+  assert.equal(updated.fightIndicatorsEnabled, false);
+  assert.equal(storedRounds, 3);
+  assert.equal(storedIndicators, false);
+
+  session.updateSettings({ rounds: 1, fightIndicatorsEnabled: true });
+  assert.equal(storedRounds, 1);
+  assert.equal(storedIndicators, true);
+
+  assert.equal(session.solo(), true);
+  const view = session.getSnapshot();
+  assert.equal(view.isTutorial, false);
+  assert.equal(session.getMatchSnapshot().rounds, 1);
+  for (const a of ['arena', 'blue', 'red']) {
+    session.assetLoaded(view.lease, view.token, view.placementVersion, a);
+  }
+  assert.equal(session.ready().started, true);
+  const hud = session.getSnapshot().combatHud;
+  assert.ok(hud);
+  assert.equal(hud.totalRounds, 1);
+  assert.equal(hud.fightIndicatorsEnabled, true);
+  assert.equal(hud.isTutorial, false);
+  assert.equal(hud.tutorialStepLabel, null);
+  assert.equal(hud.tutorialPrompt, null);
+  assert.equal(typeof hud.opponentGuardStamina, 'number');
+  assert.equal(hud.opponentGuardMaxStamina, QUEST_ARENA_RULES.guardCapacity ?? 100);
+  assert.equal(hud.playerStaminaExhausted, false);
+  assert.equal(hud.opponentStaminaExhausted, false);
+  session.dispose();
+
+  // Corrupt preference readers fall back safely to defaults (rounds: 3, fightIndicatorsEnabled: false).
+  const badSession = createQuestArenaSession(mc.clock, undefined, undefined, undefined, {
+    read: () => {
+      throw new Error('bad mode');
+    },
+    write: () => {},
+    readRounds: () => {
+      throw new Error('bad rounds');
+    },
+    readFightIndicators: () => {
+      throw new Error('bad indicators');
+    },
+  });
+  assert.equal(badSession.getSettings().rounds, 3);
+  assert.equal(badSession.getSettings().fightIndicatorsEnabled, false);
+  badSession.dispose();
+});
+
+test('combatHud caps exhausted stamina below 100% and lowering/re-raising hands while staminaExhausted clears physical-release lock', () => {
+  const mc = manualClock(7000);
+  const headState = {
+    calibration: { ...DEFAULT_CALIBRATION, yaw: 180, origin: [0, 1.5, 0] },
+    sample: { t: 7000, position: [0, 1.5, 0], forward: [0, 0, -1], up: [0, 1, 0] },
+    recentering: false,
+    refEpoch: 1,
+    nowMs: 7000,
+    staleMs: 500,
+  };
+  const session = createQuestArenaSession(
+    mc.clock,
+    {
+      getLiveHeadState: () => headState,
+      getSnapshot: () => ({ calibration: headState.calibration }),
+    },
+    { cpuEnabled: false }
+  );
+  assert.equal(session.solo(), true);
+  const s0 = session.getSnapshot();
+  for (const a of ['arena', 'blue', 'red']) session.assetLoaded(s0.lease, s0.token, s0.placementVersion, a);
+  assert.equal(session.ready().started, true);
+  for (let i = 0; i < 280; i++) {
+    mc.advance(20);
+    headState.sample.t += 20;
+    headState.nowMs = headState.sample.t;
+    session.stepExternalFrame(0.02);
+    if (session.getSnapshot().stage === 'fighting' && session.getSnapshot().presentation === 'eyes') break;
+  }
+
+  const match = session.getMatch();
+  const origGetSnapshot = match.getSnapshot;
+  let mockExhausted = true;
+  let mockStamina = 98;
+  let mockGuardState = 'exhausted';
+  match.getSnapshot = () => {
+    const real = origGetSnapshot();
+    return {
+      ...real,
+      blue: {
+        ...real.blue,
+        guardStamina: mockStamina,
+        guardState: mockGuardState,
+        staminaExhausted: mockExhausted,
+        canBlock: !mockExhausted,
+      },
+    };
+  };
+
+  let seq = 1;
+  let nowNs = 10_000_000_000;
+  const pushHands = (leftPos, rightPos, dtMs = 16) => {
+    mc.advance(dtMs);
+    headState.sample.t += dtMs;
+    headState.nowMs = headState.sample.t;
+    nowNs += dtMs * 1_000_000;
+    const base = makeSample(seq++, { capturedNs: nowNs, refEpoch: 1 });
+    base.left.hand = 'left';
+    base.left.grip.position = leftPos;
+    base.left.position = leftPos;
+    base.right.hand = 'right';
+    base.right.grip.position = rightPos;
+    base.right.position = rightPos;
+    session.setInputState(base, 'live', undefined, nowNs + 1_000_000);
+    session.stepExternalFrame(dtMs / 1000);
+  };
+
+  // Raise hands into guard, then exhaust stamina -> exhausted 98% caps at 95 (not 100).
+  mockExhausted = false;
+  mockGuardState = 'off';
+  for (let i = 0; i < 8; i++) pushHands([-0.15, 1.48, -0.3], [0.15, 1.48, -0.3]);
+  mockExhausted = true;
+  mockGuardState = 'exhausted';
+  mockStamina = 98;
+  pushHands([-0.15, 1.48, -0.3], [0.15, 1.48, -0.3]);
+  assert.equal(session.getSnapshot().combatHud.playerStaminaExhausted, true);
+  assert.equal(session.getSnapshot().combatHud.playerGuardStamina, 95);
+
+  // Lower hands physically, then re-raise while staminaExhausted is STILL true (now guardState='off').
+  mockGuardState = 'off';
+  for (let i = 0; i < 8; i++) pushHands([-0.2, 1.15, -0.1], [0.2, 1.15, -0.1]);
+  for (let i = 0; i < 8; i++) pushHands([-0.15, 1.48, -0.3], [0.15, 1.48, -0.3]);
+
+  // Clear exhaustion at 100% -> guard raises automatically without needing another drop!
+  mockExhausted = false;
+  mockStamina = 100;
+  pushHands([-0.15, 1.48, -0.3], [0.15, 1.48, -0.3]);
+  assert.equal(session.getSnapshot().combatHud.playerGuardStamina, 100);
+  assert.equal(session.getSnapshot().combatHud.playerStaminaExhausted, false);
+  assert.equal(origGetSnapshot().blue.guardHeld, true);
+
+  session.dispose();
+});

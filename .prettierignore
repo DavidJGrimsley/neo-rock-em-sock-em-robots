@@ -9,3 +9,6 @@ assets/arena/fighter-animation-manifest.json
 assets/arena/combat-collision-data.json
 # Generated font contours use compact encoding.
 assets/arena/ui/lettering.json
+modules/*/native/build/
+modules/*/native/.gradle/
+**/__pycache__/

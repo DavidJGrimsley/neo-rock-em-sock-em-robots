@@ -2132,7 +2132,7 @@ test('evaluateQuestDashInput enforces rising-edge A capture, right/left button i
   assert.match(patch0003, /readBool\(_aButtonAction,\s*right\.primaryActive,\s*right\.primary\)/);
 });
 
-test('QuestArenaSession executes Quest A-button directional dash across cardinals/diagonals, latches live head yaw, preserves bounds/separation, neutralizes safely, and leaves phone/CPU/guardStamina unaffected', () => {
+test('QuestArenaSession executes Quest A-button directional dash across cardinals/diagonals, latches live head yaw, preserves bounds/separation, neutralizes safely, and spends unified guard stamina', () => {
   const fc = makeFrameClock();
   let refEpoch = 1;
   const tracker = createQuestHeadTracker({
@@ -2143,6 +2143,9 @@ test('QuestArenaSession executes Quest A-button directional dash across cardinal
     refSpaceEpoch: () => refEpoch,
   });
   const session = createQuestArenaSession(fc.clock, tracker, { cpuEnabled: false });
+  assert.equal(QUEST_ARENA_RULES.dashStaminaCost, 30);
+  assert.equal(QUEST_ARENA_RULES.guardRegenDelay, 3.0);
+  assert.equal(ARENA_RULES.dashStaminaCost, 0);
 
   // Calibrate looking along 180 deg (+Z? wait: yawFromForward([0,0,-1])=180; worldForwardXZ(180)=[0,-1]).
   for (let i = 0; i < 10; i++) {
@@ -2193,9 +2196,15 @@ test('QuestArenaSession executes Quest A-button directional dash across cardinal
     const startCal = tracker.getLiveHeadState().calibration;
     const startRig = questComposedRigTransform(startCal, start);
 
-    // Rising edge of A with desired stick intent.
+    // Rising edge of A with desired stick intent. Quest dash spends unified guard stamina.
+    const staminaBeforeDash = session.getMatchSnapshot().blue.guardStamina;
+    assert.equal(staminaBeforeDash, ARENA_RULES.guardCapacity);
     session.setInputState(makeSample({ seq: 101, stick, rightPrimary: true, refEpoch }), 'live');
     assert.equal(session.isDashing(), true);
+    assert.equal(
+      session.getMatchSnapshot().blue.guardStamina,
+      ARENA_RULES.guardCapacity - QUEST_ARENA_RULES.dashStaminaCost
+    );
 
     // Holding A and releasing/changing stick or turning head mid-dash must NOT alter direction or trigger twice.
     for (let f = 0; f < 16; f++) {
@@ -2229,8 +2238,8 @@ test('QuestArenaSession executes Quest A-button directional dash across cardinal
     near(settled.x, end.x, 1e-6, 'zero drift after dash completion and A release');
     near(settled.z, end.z, 1e-6, 'zero drift after dash completion and A release');
 
-    //Wait out dashRecovery before next dash.
-    for (let f = 0; f < 20; f++) fc.stepFrame(16.6667);
+    // Wait out the 3.0s unified recharge delay plus refill to 100% (6.0s).
+    for (let f = 0; f < 360; f++) fc.stepFrame(16.6667);
 
     return {
       start,
@@ -2355,7 +2364,13 @@ test('QuestArenaSession executes Quest A-button directional dash across cardinal
       'live'
     );
     assert.equal(session.isDashing(), false, `${interruptCase}: no dash on recovery with A held`);
-    for (let f = 0; f < 30; f++) fc.stepFrame(16.6667);
+    // A stays held so the next case must release it. Neutral stick avoids walking into the ropes
+    // during the 6.0s unified stamina refill.
+    session.setInputState(
+      makeSample({ seq: 306, stick: [0, 0], rightPrimary: true, refEpoch }),
+      'live'
+    );
+    for (let f = 0; f < 360; f++) fc.stepFrame(16.6667);
   }
 
   // Stationary Stage 05 opponent remained idle throughout all dashes.

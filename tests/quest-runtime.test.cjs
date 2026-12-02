@@ -384,6 +384,35 @@ test('vrActivityStateChanged keeps paused sessions resumable and reconciles fini
   assert.equal(runtime.getSnapshot().sceneMounts, 0);
 });
 
+test('a fresh scene mount clears a wedged Home+Quit lifecycle when destroyed was missed', () => {
+  const runtime = createQuestRuntime(fakeClock());
+  runtime.sceneMounted();
+  const entries = runtime.getSnapshot().entries;
+  runtime.vrActivityStateChanged('paused');
+  runtime.vrActivityStateChanged('stopped');
+  runtime.appStateChanged(false);
+  runtime.sceneUnmounted();
+  assert.equal(runtime.getSnapshot().status, 'returned');
+  assert.equal(runtime.getSnapshot().vrActivityState, 'stopped');
+  assert.equal(runtime.getSnapshot().appActive, false);
+
+  runtime.sceneMounted();
+  assert.equal(runtime.getSnapshot().status, 'immersive');
+  assert.equal(runtime.getSnapshot().vrActivityState, 'unknown');
+  assert.equal(runtime.getSnapshot().appActive, true);
+  assert.equal(runtime.getSnapshot().entries, entries);
+
+  runtime.vrActivityStateChanged('paused');
+  runtime.vrActivityStateChanged('stopped');
+  runtime.appStateChanged(false);
+  runtime.sceneUnmounted();
+  runtime.vrActivityStateChanged('resumed');
+  runtime.sceneMounted();
+  assert.equal(runtime.getSnapshot().status, 'immersive');
+  assert.equal(runtime.getSnapshot().vrActivityState, 'resumed');
+  assert.equal(runtime.getSnapshot().appActive, true);
+});
+
 test('the shared onExitViro is stable and records the request on the shared store', () => {
   const { questOnExitViro: again } = require('../src/features/quest-vr/quest-runtime-store.ts');
   assert.equal(again, questOnExitViro);
@@ -908,6 +937,86 @@ test('registerQuestVRScene registers custom VRQuestScene root, wires BackHandler
   for (const cleanup of effects) cleanup();
 });
 
+test('registerQuestVRScene keeps VRActivity and AppState listeners after the surface unmounts', () => {
+  let intent = null;
+  const effects = [];
+  const vrStateListeners = new Set();
+  const appStateListeners = new Set();
+  const runtime = createQuestRuntime(fakeClock());
+  const mod = component('src/features/quest-vr/quest-xr-navigator.native.tsx', {
+    'react/jsx-runtime': jsxRuntime,
+    react: {
+      Component: class {},
+      useEffect: (fn) => {
+        const cleanup = fn();
+        if (cleanup) effects.push(cleanup);
+      },
+      useRef: (v) => ({ current: v }),
+      useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
+    },
+    'react-native': {
+      AppRegistry: { registerComponent: () => {} },
+      AppState: {
+        currentState: 'active',
+        addEventListener: (_event, fn) => {
+          appStateListeners.add(fn);
+          return { remove: () => appStateListeners.delete(fn) };
+        },
+      },
+      BackHandler: {
+        addEventListener: () => ({ remove: () => {} }),
+        exitApp: () => {},
+      },
+      DeviceEventEmitter: {
+        addListener: (event, fn) => {
+          if (event === 'questVRActivityState') vrStateListeners.add(fn);
+          return { remove: () => vrStateListeners.delete(fn) };
+        },
+      },
+      StyleSheet: { absoluteFill: { flex: 1 } },
+      findNodeHandle: () => 7,
+    },
+    '@reactvision/react-viro': {
+      ViroXRSceneNavigator: 'ViroXRSceneNavigator',
+      ViroVRSceneNavigator: 'ViroVRSceneNavigator',
+      ViroScene: 'ViroScene',
+      ViroSkyBox: 'ViroSkyBox',
+      ViroAmbientLight: 'ViroAmbientLight',
+      ViroText: 'ViroText',
+      ViroBox: 'ViroBox',
+      ViroMaterials: { createMaterials: () => {} },
+      VRQuestNavigatorBridge: {
+        getIntent: () => intent,
+        setIntent: (initialScene, rendererConfig) => {
+          intent = { initialScene, rendererConfig };
+          return 'vr-default';
+        },
+        onIntent: () => () => {},
+        subscribeOps: () => () => {},
+        setVRActive: () => {},
+        setViewTag: () => {},
+        onQuestError: () => () => {},
+      },
+    },
+    '../../../modules/quest-panel/src/index': { questPanelNative: { exitApp: () => true } },
+    './quest-arena-scene.native': { __esModule: true, default: 'QuestArenaScene' },
+    './quest-runtime-store': { questOnExitViro, questRuntime: runtime },
+  });
+
+  mod.registerQuestVRScene();
+  assert.equal(vrStateListeners.size, 1);
+  assert.equal(appStateListeners.size, 1);
+  mod.QuestVRSceneRoot();
+  for (const cleanup of effects) cleanup();
+  assert.equal(vrStateListeners.size, 1, 'questVRActivityState stays subscribed across unloadApp');
+  assert.equal(appStateListeners.size, 1, 'AppState stays subscribed across unloadApp');
+
+  for (const listener of vrStateListeners) listener({ state: 'destroyed', finishing: true });
+  assert.equal(runtime.getSnapshot().vrActivityState, 'destroyed');
+  for (const listener of vrStateListeners) listener({ state: 'resumed', finishing: false });
+  assert.equal(runtime.getSnapshot().vrActivityState, 'resumed');
+});
+
 test('Home offers the Quest runtime on a Quest and the AR arena elsewhere', () => {
   const routes = [];
   const load = (platform) =>
@@ -1134,7 +1243,10 @@ test('Quest VRActivity prebuild plugin configures VR launcher manifest, system s
     assert.equal(withQuestVRActivity.patchVRActivitySource(patched), patched);
     const previouslyPatched = patched
       .replace(/^import android\.view\.WindowManager\r?\n/m, '')
-      .replace(/^ +window\.clearFlags\(WindowManager\.LayoutParams\.FLAG_KEEP_SCREEN_ON\)\r?\n/gm, '');
+      .replace(
+        /^ +window\.clearFlags\(WindowManager\.LayoutParams\.FLAG_KEEP_SCREEN_ON\)\r?\n/gm,
+        ''
+      );
     assert.equal(withQuestVRActivity.patchVRActivitySource(previouslyPatched), patched);
     const mainActivityPath = path.join(pkgDir, 'MainActivity.kt');
     const patchedMain = fs.readFileSync(mainActivityPath, 'utf8');

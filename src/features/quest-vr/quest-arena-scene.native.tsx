@@ -61,12 +61,11 @@ import { questDiagLayerMaterials } from './quest-diagnostics-layout.ts';
 import {
   buildQuestCombatHud,
   questAnnouncementText,
-  questCombatHudCueViewPose,
   questCombatHudViewPose,
   type QuestCombatHudState,
 } from './quest-combat-hud.ts';
 import { useQuestArenaAudio } from './quest-arena-audio.native.ts';
-import { QUEST_TUNING, type QuestUserSettings } from './quest-tuning.ts';
+import { QUEST_TUNING, type QuestMovementMode, type QuestUserSettings } from './quest-tuning.ts';
 import {
   createQuestMenuCompositor,
   questMenuLayerMaterials,
@@ -74,6 +73,7 @@ import {
   questMenuLayerVisible,
   questMenuPanelPose,
   questMenuTitlePose,
+  questOptionsPanelPose,
   type QuestMenuLayerSnapshot,
 } from './quest-menu-compositor.ts';
 import { questMenuFileUri, resolveQuestMenuAssetFile } from './quest-menu-asset-uri.ts';
@@ -82,16 +82,22 @@ import { questMenuLayer } from './quest-menu-layer.ts';
 import {
   QUEST_MENU_ALERT_SHIFT_M,
   QUEST_MENU_POSE,
+  QUEST_OPTIONS_POSE,
+  QUEST_OPTIONS_SIZE,
   QUEST_TITLE_POSE,
   QUEST_TITLE_SIZE,
   QUEST_TITLE_TEXTURE,
   buildQuestMenu,
   buildQuestMenuTitle,
+  buildQuestOptionsPanel,
   buildQuestOutcomeTitle,
   questOutcomePhrase,
   questMenuButtonFrame,
   questMenuButtons,
   questMenuCardMetrics,
+  questOptionsButtonFrame,
+  questOptionsButtons,
+  readQuestOptionFields,
   type QuestMenuAction,
   type QuestMenuButton,
   type QuestMenuFonts,
@@ -158,6 +164,43 @@ function loadQuestLetteringRegistry(): QuestLetteringRegistry | null {
 }
 
 const questLetteringRegistry = loadQuestLetteringRegistry();
+
+type QuestHudIconRegistry = {
+  QUEST_HUD_ICON_MODULES: Record<string, number>;
+};
+
+function loadQuestHudIconRegistry(): QuestHudIconRegistry | null {
+  try {
+    // Static string so Metro bundles the icons. Scene tests that mock require() keep working.
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const loaded = require('./quest-hud-icons.ts') as QuestHudIconRegistry | undefined;
+    if (!loaded?.QUEST_HUD_ICON_MODULES) return null;
+    return loaded;
+  } catch {
+    return null;
+  }
+}
+
+const questHudIconRegistry = loadQuestHudIconRegistry();
+
+/** One flag restores the sky diagnostics panel and releases the diagnostics quad. */
+export const QUEST_DEVELOPER_VIEW_ENABLED = false;
+
+type QuestInputOptionNative = {
+  readMatchRounds?: () => unknown;
+  writeMatchRounds?: (rounds: 1 | 3 | 5) => void;
+  readFightIndicators?: () => unknown;
+  writeFightIndicators?: (enabled: boolean) => void;
+  openDiagnostics?: () => number;
+  drawDiagnostics?: (owner: number, specJson: string) => void;
+  invalidateDiagnostics?: (owner: number) => void;
+  statusDiagnostics?: (owner: number) => number;
+  hideDiagnostics?: (owner: number) => void;
+};
+
+function questInputOptionNative(): QuestInputOptionNative | null {
+  return questInputNative as QuestInputOptionNative | null;
+}
 
 function initialAssetRef(moduleId: number): string | null {
   try {
@@ -1413,14 +1456,20 @@ function QuestRing({
 function QuestMenuFallbackButtons({
   buttons,
   hasMessages,
+  frameFor,
 }: {
   buttons: QuestMenuButton[];
   hasMessages: boolean;
+  frameFor?: (button: QuestMenuButton) => {
+    position: [number, number, number];
+    width: number;
+    height: number;
+  };
 }) {
   return (
     <>
       {buttons.map((button) => {
-        const buttonFrame = questMenuButtonFrame(button, hasMessages);
+        const buttonFrame = frameFor ? frameFor(button) : questMenuButtonFrame(button, hasMessages);
         const dark = button.action === 'back' || button.action === 'posture';
         return (
           <ViroNode
@@ -1474,11 +1523,17 @@ function QuestMenuText({
 function QuestMenuFocus({
   button,
   hasMessages,
+  frameFor,
 }: {
   button: QuestMenuButton;
   hasMessages: boolean;
+  frameFor?: (button: QuestMenuButton) => {
+    position: [number, number, number];
+    width: number;
+    height: number;
+  };
 }) {
-  const frame = questMenuButtonFrame(button, hasMessages);
+  const frame = frameFor ? frameFor(button) : questMenuButtonFrame(button, hasMessages);
   const width = frame.width + focusPad * 2;
   const height = frame.height + focusPad * 2;
   const edges: [number, number, number, number][] = [
@@ -1512,6 +1567,7 @@ function QuestMenu({
   lines,
   layer,
   titleLayer,
+  optionsLayer,
   combatHud,
   settings,
   hover,
@@ -1529,6 +1585,7 @@ function QuestMenu({
   lines: string[];
   layer: QuestMenuLayerSnapshot;
   titleLayer: QuestMenuLayerSnapshot;
+  optionsLayer: QuestMenuLayerSnapshot;
   combatHud: QuestCombatHudState | null;
   settings?: QuestUserSettings;
   hover: QuestMenuAction | null;
@@ -1565,6 +1622,14 @@ function QuestMenu({
     canRematch,
   });
   const hovered = buttons.find((button) => button.action === hover) ?? null;
+  const optionsPose =
+    menuVisible && (page === 'menu' || page === 'ring') ? QUEST_OPTIONS_POSE?.[page] : undefined;
+  const optionsButtons =
+    optionsPose && typeof questOptionsButtons === 'function'
+      ? questOptionsButtons({ posture, settings })
+      : [];
+  const optionsLayerOn = Boolean(optionsLayer && questMenuLayerVisible(optionsLayer.mode));
+  const optionsHovered = optionsButtons.find((button) => button.action === hover) ?? null;
   const textWidth = card.widthM * 0.9;
   const textHeight = 0.2;
   const titlePose = QUEST_TITLE_POSE[page];
@@ -1711,23 +1776,99 @@ function QuestMenu({
           })}
         </ViroNode>
       ) : null}
+      {optionsPose && QUEST_OPTIONS_SIZE ? (
+        <ViroNode position={optionsPose.position} rotation={optionsPose.rotation}>
+          {optionsLayerOn ? (
+            <ViroQuad
+              width={QUEST_OPTIONS_SIZE.widthM}
+              height={QUEST_OPTIONS_SIZE.heightM}
+              materials={['questOptionsLayerMask']}
+              renderingOrder={-100}
+              ignoreEventHandling
+            />
+          ) : (
+            <>
+              <ViroQuad
+                width={QUEST_OPTIONS_SIZE.widthM}
+                height={QUEST_OPTIONS_SIZE.heightM}
+                materials={['questMenuBacking']}
+                ignoreEventHandling
+              />
+              <ViroText
+                text="Options"
+                position={[0, QUEST_OPTIONS_SIZE.heightM * 0.32, 0.004]}
+                scale={textScale}
+                width={QUEST_OPTIONS_SIZE.widthM / TEXT_SCALE}
+                height={0.08 / TEXT_SCALE}
+                style={fallbackTitleMainStyle}
+                ignoreEventHandling
+              />
+              <QuestMenuFallbackButtons
+                buttons={optionsButtons}
+                hasMessages={false}
+                frameFor={questOptionsButtonFrame}
+              />
+            </>
+          )}
+          {optionsHovered ? (
+            <QuestMenuFocus
+              button={optionsHovered}
+              hasMessages={false}
+              frameFor={questOptionsButtonFrame}
+            />
+          ) : null}
+          {optionsButtons.map((button) => {
+            const buttonFrame = questOptionsButtonFrame(button);
+            return (
+              <ViroQuad
+                key={`hit-${button.action}`}
+                position={buttonFrame.position}
+                width={buttonFrame.width}
+                height={buttonFrame.height}
+                materials={['questMenuHit']}
+                onClickState={(clickState: number, _position: unknown, source: unknown) =>
+                  onPress(button.action, clickState, source)
+                }
+                onHover={(isHovering: boolean, _position: unknown, source: unknown) =>
+                  onHover(button.action, isHovering, source)
+                }
+              />
+            );
+          })}
+        </ViroNode>
+      ) : null}
     </ViroNode>
   );
 }
 
 export default function QuestArenaScene() {
-  const [session] = useState(() =>
-    createQuestArenaSession(undefined, questHeadTracker, undefined, undefined, {
+  const [session] = useState(() => {
+    const movementPreference = {
       read: () => questInputNative?.readMovementMode?.(),
-      write: (mode) => {
+      write: (mode: QuestMovementMode) => {
         if (!questInputNative?.writeMovementMode?.(mode)) {
           console.warn(
             '[Quest] Movement preference could not be saved; native rebuild may be required.'
           );
         }
       },
-    })
-  );
+      readRounds: () => questInputOptionNative()?.readMatchRounds?.(),
+      writeRounds: (rounds: 1 | 3 | 5) => {
+        questInputOptionNative()?.writeMatchRounds?.(rounds);
+      },
+      readFightIndicators: () => questInputOptionNative()?.readFightIndicators?.(),
+      writeFightIndicators: (enabled: boolean) => {
+        questInputOptionNative()?.writeFightIndicators?.(enabled);
+      },
+    };
+    return createQuestArenaSession(
+      undefined,
+      questHeadTracker,
+      undefined,
+      undefined,
+      movementPreference
+    );
+  });
   const view = useSyncExternalStore(session.subscribe, session.getSnapshot);
   const tracker = useSyncExternalStore(questHeadTracker.subscribe, questHeadTracker.getSnapshot);
   const [compositor] = useState(() =>
@@ -1771,8 +1912,42 @@ export default function QuestArenaScene() {
       { enabled: questMenuLayer.get() === 'compositor' }
     )
   );
+  const [optionsCompositor] = useState(() =>
+    createQuestMenuCompositor(
+      {
+        available: () => {
+          const native = questInputOptionNative();
+          return (
+            typeof native?.openDiagnostics === 'function' &&
+            typeof native?.drawDiagnostics === 'function' &&
+            typeof native?.statusDiagnostics === 'function' &&
+            typeof native?.hideDiagnostics === 'function'
+          );
+        },
+        open: () => {
+          const native = questInputOptionNative();
+          if (!native?.openDiagnostics) {
+            throw new Error('Quest input options layer is not linked.');
+          }
+          return native.openDiagnostics();
+        },
+        draw: (owner, spec) => questInputOptionNative()?.drawDiagnostics?.(owner, spec),
+        invalidate: (owner) => questInputOptionNative()?.invalidateDiagnostics?.(owner),
+        status: (owner) => questInputOptionNative()?.statusDiagnostics?.(owner) ?? -1,
+        hide: (owner) => questInputOptionNative()?.hideDiagnostics?.(owner),
+        log: (level, message) => logMenu(level, `options ${message}`),
+      },
+      {
+        enabled: !QUEST_DEVELOPER_VIEW_ENABLED && questMenuLayer.get() === 'compositor',
+      }
+    )
+  );
   const layer = useSyncExternalStore(compositor.subscribe, compositor.getSnapshot);
   const titleLayer = useSyncExternalStore(titleCompositor.subscribe, titleCompositor.getSnapshot);
+  const optionsLayer = useSyncExternalStore(
+    optionsCompositor.subscribe,
+    optionsCompositor.getSnapshot
+  );
   const [input] = useState(createSceneQuestInputSource);
   const [markerPipeline, setMarkerPipeline] = useState<'render-thread' | 'js-fallback'>(
     'render-thread'
@@ -1786,6 +1961,16 @@ export default function QuestArenaScene() {
     rock: initialAssetRef(menuTitleModules.rock),
     robots: initialAssetRef(menuTitleModules.robots),
   }));
+  const [iconUris, setIconUris] = useState<Record<string, string>>(() => {
+    const modules = questHudIconRegistry?.QUEST_HUD_ICON_MODULES;
+    if (!modules) return {};
+    const seeded: Record<string, string> = {};
+    for (const [key, moduleId] of Object.entries(modules)) {
+      const uri = initialAssetRef(moduleId);
+      if (uri) seeded[key] = uri;
+    }
+    return seeded;
+  });
   const [letteringUris, setLetteringUris] = useState<Record<string, string>>(() => {
     const modules = questLetteringRegistry?.QUEST_LETTERING_MODULES;
     if (!modules) return {};
@@ -1809,6 +1994,9 @@ export default function QuestArenaScene() {
   const syncedTransformsRef = useRef<SyncedTransformCache>({});
   const rigSyncActive = useMemo(() => questRigSyncAvailable(), []);
   const appActiveRef = useRef(true);
+  // Last live OpenXR session generation. A new generation means the renderer
+  // replaced the session, so the quad layers have to be uploaded again.
+  const lastLiveGenRef = useRef(0);
   const appliedAnimationsRef = useRef<
     Record<
       FighterId,
@@ -1970,20 +2158,31 @@ export default function QuestArenaScene() {
     announcementPhrase &&
     (announcementPhrase.startsWith('Round ') ||
       announcementPhrase === 'Ready' ||
-      announcementPhrase === 'Fight!')
+      announcementPhrase === 'Fight!' ||
+      announcementPhrase === 'You Lost' ||
+      announcementPhrase === 'Draw' ||
+      announcementPhrase.startsWith('You Win '))
       ? announcementPhrase
       : null;
 
   // Pose, panel and hit targets all follow the requested screen at once.
   const inputKey = `${view.page}:${view.acknowledged}:${view.menuVisible}:${view.appActive}`;
   const inputKeyRef = useRef(inputKey);
+  const optionActions =
+    typeof questOptionsButtons === 'function' && (view.page === 'menu' || view.page === 'ring')
+      ? questOptionsButtons({ posture, settings: view.settings })
+      : [];
   const visibleHover =
     view.menuVisible &&
-    questMenuButtons(view.page, {
-      acknowledged: view.acknowledged,
-      posture,
-      hasMessages: menuLines.length > 0,
-    }).some((button) => button.action === hover)
+    [
+      ...questMenuButtons(view.page, {
+        acknowledged: view.acknowledged,
+        posture,
+        hasMessages: menuLines.length > 0,
+        settings: view.settings,
+      }),
+      ...optionActions,
+    ].some((button) => button.action === hover)
       ? hover
       : null;
   // Hover is not part of the panel image; only page, text, posture and fonts are.
@@ -2009,6 +2208,13 @@ export default function QuestArenaScene() {
     }
     return buildQuestMenuTitle({ titles, fonts });
   }, [fonts, letteringUris, outcomePhrase, titles, view.page]);
+  const optionsPanel = useMemo(
+    () =>
+      typeof buildQuestOptionsPanel === 'function' && (view.page === 'menu' || view.page === 'ring')
+        ? buildQuestOptionsPanel({ posture, settings: view.settings, fonts })
+        : null,
+    [fonts, posture, view.page, view.settings]
+  );
   const combatHudModel = useMemo(
     () =>
       view.combatHud && (view.presentation === 'eyes' || view.stage === 'countdown')
@@ -2017,9 +2223,18 @@ export default function QuestArenaScene() {
             cueAspect: cueArtworkPhrase
               ? (questLetteringRegistry?.QUEST_LETTERING_ASPECT[cueArtworkPhrase] ?? null)
               : null,
+            icons: iconUris,
           })
         : null,
-    [cueArtworkPhrase, fonts, letteringUris, view.combatHud, view.presentation, view.stage]
+    [
+      cueArtworkPhrase,
+      fonts,
+      iconUris,
+      letteringUris,
+      view.combatHud,
+      view.presentation,
+      view.stage,
+    ]
   );
   const panelLabel = `${view.page} ack=${view.acknowledged} ${posture}`;
 
@@ -2037,6 +2252,22 @@ export default function QuestArenaScene() {
   }, [session]);
 
   useEffect(() => {
+    questHeadTracker.setRefSpaceEpochSource(() => questPanelNative?.refSpaceEpoch?.() ?? 0);
+    questRuntime.sceneMounted();
+    input.start();
+    return () => {
+      input.stop();
+      if (rigSyncActive) questInputNative?.clearRigState?.();
+      questHeadTracker.dispose();
+      session.dispose();
+      compositor.dispose();
+      optionsCompositor.dispose();
+      titleCompositor.dispose();
+      questRuntime.sceneUnmounted();
+    };
+  }, [compositor, input, optionsCompositor, rigSyncActive, session, titleCompositor]);
+
+  useEffect(() => {
     const hasMenuHover = () => {
       for (const s of hoverSources.current.values()) {
         if (s.size > 0) return true;
@@ -2044,6 +2275,22 @@ export default function QuestArenaScene() {
       return false;
     };
     const stopInput = input.onSample((sample, status, batch) => {
+      if (status === 'live') {
+        const reported = (batch as { generation?: unknown } | undefined)?.generation;
+        const gen = typeof reported === 'number' ? reported : input.getLiveState?.().generation;
+        if (typeof gen === 'number' && gen > 0) {
+          if (
+            lastLiveGenRef.current > 0 &&
+            gen !== lastLiveGenRef.current &&
+            appActiveRef.current
+          ) {
+            compositor.replay();
+            optionsCompositor.replay();
+            titleCompositor.replay();
+          }
+          lastLiveGenRef.current = gen;
+        }
+      }
       if (status === 'live' && sample?.focused) {
         const hadPress = press.current.down.size > 0;
         for (const [source, hand] of [
@@ -2093,6 +2340,7 @@ export default function QuestArenaScene() {
       appActiveRef.current = active;
       if (!active) {
         compositor.hide();
+        optionsCompositor.hide();
         titleCompositor.hide();
       }
       session.setAppActive(active);
@@ -2106,22 +2354,7 @@ export default function QuestArenaScene() {
       stopFrames();
       stopInput();
     };
-  }, [compositor, input, rigSyncActive, session, titleCompositor]);
-
-  useEffect(() => {
-    questHeadTracker.setRefSpaceEpochSource(() => questPanelNative?.refSpaceEpoch?.() ?? 0);
-    questRuntime.sceneMounted();
-    input.start();
-    return () => {
-      input.stop();
-      if (rigSyncActive) questInputNative?.clearRigState?.();
-      questHeadTracker.dispose();
-      session.dispose();
-      compositor.dispose();
-      titleCompositor.dispose();
-      questRuntime.sceneUnmounted();
-    };
-  }, [compositor, input, rigSyncActive, session, titleCompositor]);
+  }, [compositor, input, optionsCompositor, rigSyncActive, session, titleCompositor]);
 
   useEffect(() => {
     if (view.mode !== 'solo') {
@@ -2446,6 +2679,45 @@ export default function QuestArenaScene() {
   }, [fonts.body, fonts.button, titles.neo, titles.rock, titles.robots]);
 
   useEffect(() => {
+    const modules = questHudIconRegistry?.QUEST_HUD_ICON_MODULES;
+    if (!modules) return;
+    let cancelled = false;
+    const resolveAsset = async (moduleId: number) => {
+      const asset = Asset.fromModule(moduleId);
+      return resolveQuestMenuAssetFile(asset, async () => {
+        await asset.downloadAsync();
+        return asset.localUri ?? asset.uri;
+      });
+    };
+    Promise.all(
+      Object.entries(modules).map(async ([key, moduleId]) => {
+        if (iconUris[key]) return [key, iconUris[key]] as const;
+        try {
+          return [key, await resolveAsset(moduleId)] as const;
+        } catch {
+          return [key, null] as const;
+        }
+      })
+    ).then((resolved) => {
+      if (cancelled) return;
+      setIconUris((current) => {
+        let changed = false;
+        const next = { ...current };
+        for (const [key, uri] of resolved) {
+          if (uri && next[key] !== uri) {
+            next[key] = uri;
+            changed = true;
+          }
+        }
+        return changed ? next : current;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [iconUris]);
+
+  useEffect(() => {
     const modules = questLetteringRegistry?.QUEST_LETTERING_MODULES;
     if (!modules) return;
     let cancelled = false;
@@ -2539,6 +2811,42 @@ export default function QuestArenaScene() {
   ]);
 
   useEffect(() => {
+    const page = view.page === 'menu' || view.page === 'ring' ? view.page : null;
+    if (
+      !view.menuVisible ||
+      view.appActive === false ||
+      !page ||
+      !optionsPanel ||
+      typeof questOptionsPanelPose !== 'function' ||
+      typeof readQuestOptionFields !== 'function'
+    ) {
+      optionsCompositor.hide();
+      return;
+    }
+    const optionFields = readQuestOptionFields(view.settings);
+    optionsCompositor.present({
+      label: `options ${page} ${posture} ${optionFields.rounds} ind=${
+        optionFields.fightIndicatorsEnabled ? 1 : 0
+      }`,
+      pose: questOptionsPanelPose(menuCalibration, page).pose,
+      ops: optionsPanel.ops,
+      widthPx: optionsPanel.widthPx,
+      heightPx: optionsPanel.heightPx,
+      widthM: optionsPanel.widthM,
+      heightM: optionsPanel.heightM,
+    });
+  }, [
+    menuCalibration,
+    optionsCompositor,
+    optionsPanel,
+    posture,
+    view.appActive,
+    view.menuVisible,
+    view.page,
+    view.settings,
+  ]);
+
+  useEffect(() => {
     questInputNative?.setPointersVisible?.(
       Boolean(view.menuVisible && view.appActive !== false && resultPresented)
     );
@@ -2562,9 +2870,7 @@ export default function QuestArenaScene() {
       view.combatHud &&
       combatHudModel
     ) {
-      const viewHudPose = combatHudModel.expanded
-        ? questCombatHudCueViewPose()
-        : questCombatHudViewPose();
+      const viewHudPose = questCombatHudViewPose(combatHudModel.heightM);
       titleCompositor.present({
         label: 'combat hud',
         pose: viewHudPose.pose,
@@ -2572,7 +2878,7 @@ export default function QuestArenaScene() {
         ops: combatHudModel.ops,
         widthPx: combatHudModel.widthPx,
         heightPx: combatHudModel.heightPx,
-        widthM: viewHudPose.widthM,
+        widthM: combatHudModel.widthM ?? viewHudPose.widthM,
         heightM: viewHudPose.heightM,
       });
       return;
@@ -2636,6 +2942,12 @@ export default function QuestArenaScene() {
         const next = session.getSnapshot();
         if (next.transforms) questHeadTracker.calibrateForSolo(next.transforms.blue);
       }
+    } else if (action === 'tutorial') {
+      const startTutorial = (session as QuestArenaSession & { tutorial?: () => boolean }).tutorial;
+      if (startTutorial?.()) {
+        const next = session.getSnapshot();
+        if (next.transforms) questHeadTracker.calibrateForSolo(next.transforms.blue);
+      }
     } else if (action === 'ready') {
       if (current.page === 'result' && current.canRematch === false) return;
       session.ready();
@@ -2658,6 +2970,14 @@ export default function QuestArenaScene() {
       const volume =
         QUEST_TUNING.audio.volumeLevels.find((level) => level > current.settings[key]) ?? 0;
       session.updateSettings({ [key]: volume });
+    } else if (action === 'rounds-1' || action === 'rounds-3' || action === 'rounds-5') {
+      const rounds = action === 'rounds-1' ? 1 : action === 'rounds-5' ? 5 : 3;
+      session.updateSettings({ rounds });
+      questInputOptionNative()?.writeMatchRounds?.(rounds);
+    } else if (action === 'fight-indicators') {
+      const enabled = !readQuestOptionFields(current.settings).fightIndicatorsEnabled;
+      session.updateSettings({ fightIndicatorsEnabled: enabled });
+      questInputOptionNative()?.writeFightIndicators?.(enabled);
     } else if (action === 'back') session.back();
     else if (action === 'posture') questHeadTracker.cyclePosture();
     else leave(session);
@@ -2730,14 +3050,16 @@ export default function QuestArenaScene() {
       {introCoverElement}
       {damageVignetteElement}
       <QuestInputMarkers source={input} onPipelineChange={setMarkerPipeline} enabled={false} />
-      <QuestDiagnosticsPanel
-        source={input}
-        tracker={tracker}
-        developerLines={developerLines}
-        fonts={fonts}
-        menuLayer={layer}
-        markerPipeline={markerPipeline}
-      />
+      {QUEST_DEVELOPER_VIEW_ENABLED ? (
+        <QuestDiagnosticsPanel
+          source={input}
+          tracker={tracker}
+          developerLines={developerLines}
+          fonts={fonts}
+          menuLayer={layer}
+          markerPipeline={markerPipeline}
+        />
+      ) : null}
       <QuestMenu
         page={view.page}
         menuVisible={view.menuVisible && view.appActive !== false && resultPresented}
@@ -2747,6 +3069,7 @@ export default function QuestArenaScene() {
         lines={menuLines}
         layer={layer}
         titleLayer={titleLayer}
+        optionsLayer={optionsLayer}
         combatHud={
           view.appActive !== false &&
           !view.paused &&

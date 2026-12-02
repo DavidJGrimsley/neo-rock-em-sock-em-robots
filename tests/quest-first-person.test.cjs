@@ -22,14 +22,20 @@ const {
   QUEST_MENU_CARD_RADIUS_PX,
   QUEST_MENU_POSE,
   QUEST_MENU_SIZE,
+  QUEST_OPTIONS_POSE,
+  QUEST_OPTIONS_SIZE,
   QUEST_TITLE_POSE,
   QUEST_TITLE_SIZE,
   QUEST_TITLE_TEXTURE,
   buildQuestMenu,
   buildQuestMenuTitle,
+  buildQuestOptionsPanel,
   questMenuButtonFrame,
   questMenuButtons,
   questMenuCardMetrics,
+  questOptionsButtonFrame,
+  questOptionsButtons,
+  readQuestOptionFields,
 } = require('../src/features/quest-vr/quest-menu-layout.ts');
 const {
   questPointerHover,
@@ -41,7 +47,7 @@ const {
   QUEST_DIAG_SIZE,
 } = require('../src/features/quest-vr/quest-diagnostics-layout.ts');
 const { questMenuLayer } = require('../src/features/quest-vr/quest-menu-layer.ts');
-const { questMenuPanelPose, questMenuTitlePose } = compositorModule;
+const { questMenuPanelPose, questMenuTitlePose, questOptionsPanelPose } = compositorModule;
 
 const repoRoot = path.resolve(__dirname, '..');
 const source = (file) => fs.readFileSync(path.join(repoRoot, file), 'utf8');
@@ -198,6 +204,26 @@ test('ring-page menu rectangle placed through menuFrame(DEFAULT) clears the oppo
       false,
       `Sky diagnostics panel occluded opponent ray to ${JSON.stringify(corner)}`
     );
+    const optionsCenter = addVec(
+      frame.position,
+      rotateYDeg(QUEST_OPTIONS_POSE.ring.position, frame.rotationY)
+    );
+    const rotateOptions = (vec) =>
+      rotateYDeg(rotateEulerDeg(vec, QUEST_OPTIONS_POSE.ring.rotation), frame.rotationY);
+    assert.equal(
+      rayHitsRectangle(
+        DEFAULT_CALIBRATION.origin,
+        corner,
+        optionsCenter,
+        rotateOptions([1, 0, 0]),
+        rotateOptions([0, 1, 0]),
+        rotateOptions([0, 0, 1]),
+        QUEST_OPTIONS_SIZE.widthM / 2,
+        QUEST_OPTIONS_SIZE.heightM / 2
+      ),
+      false,
+      `Options window occluded opponent ray to ${JSON.stringify(corner)}`
+    );
   }
 });
 
@@ -287,14 +313,19 @@ function fakePanel() {
     available: true,
     status: 1,
     titleStatus: 1,
+    optionsStatus: 1,
     owner: 0,
     titleOwner: 0,
+    optionsOwner: 0,
     opened: 0,
     titleOpened: 0,
+    optionsOpened: 0,
     draws: [],
     titleDraws: [],
+    optionsDraws: [],
     hidden: [],
     titleHidden: [],
+    optionsHidden: [],
   };
   panel.native = {
     isAvailable: () => panel.available,
@@ -315,6 +346,14 @@ function fakePanel() {
     drawTitle: (owner, json) => panel.titleDraws.push({ owner, spec: JSON.parse(json) }),
     statusTitle: (owner) => (owner === panel.titleOwner ? panel.titleStatus : -1),
     hideTitle: (owner) => panel.titleHidden.push(owner),
+    openDiagnostics: () => {
+      panel.optionsOpened += 1;
+      panel.optionsOwner += 1;
+      return panel.optionsOwner;
+    },
+    drawDiagnostics: (owner, json) => panel.optionsDraws.push({ owner, spec: JSON.parse(json) }),
+    statusDiagnostics: (owner) => (owner === panel.optionsOwner ? panel.optionsStatus : -1),
+    hideDiagnostics: (owner) => panel.optionsHidden.push(owner),
     exitApp: () => {
       panel.exited += 1;
       return true;
@@ -324,6 +363,9 @@ function fakePanel() {
   panel.latest = () => panel.draws.at(-1)?.spec ?? null;
   panel.latestTitle = () => panel.titleDraws.at(-1)?.spec ?? null;
   panel.texts = (spec = panel.latest()) =>
+    (spec?.ops ?? []).filter((op) => op.op === 'text').map((op) => op.text);
+  panel.latestOptions = () => panel.optionsDraws.at(-1)?.spec ?? null;
+  panel.optionTexts = (spec = panel.latestOptions()) =>
     (spec?.ops ?? []).filter((op) => op.op === 'text').map((op) => op.text);
   return panel;
 }
@@ -535,11 +577,16 @@ function createSceneHarness(
       QUEST_MENU_CARD_RADIUS_PX,
       QUEST_MENU_POSE,
       QUEST_MENU_SIZE,
+      QUEST_OPTIONS_POSE,
+      QUEST_OPTIONS_SIZE,
       QUEST_TITLE_POSE,
       QUEST_TITLE_SIZE,
       QUEST_TITLE_TEXTURE,
       questMenuButtonFrame,
       questMenuCardMetrics,
+      questOptionsButtonFrame,
+      questOptionsButtons,
+      readQuestOptionFields,
       questMenuButtons: (page, arg, posture) => {
         harness.buttonLookups.push({ page, arg, posture });
         return questMenuButtons(page, arg, posture);
@@ -549,19 +596,26 @@ function createSceneHarness(
         return buildQuestMenu(page, lines, options);
       },
       buildQuestMenuTitle,
+      buildQuestOptionsPanel,
     },
     './quest-runtime-store.ts': { questRuntime: mockRuntime },
     '../../../modules/quest-input/src/index.ts': {
       questRigSyncAvailable: () => false,
-      questInputNative: nativeHands
-        ? {
-            handsVisualNodesReady: nativeMeshes === undefined ? undefined : () => nativeMeshes,
-            setHandsEnabled: (active) => {
-              calls.nativeHands.push(active);
-              return true;
-            },
-          }
-        : null,
+      questInputNative: {
+        openDiagnostics: (...args) => panel.native.openDiagnostics(...args),
+        drawDiagnostics: (...args) => panel.native.drawDiagnostics(...args),
+        statusDiagnostics: (...args) => panel.native.statusDiagnostics(...args),
+        hideDiagnostics: (...args) => panel.native.hideDiagnostics(...args),
+        ...(nativeHands
+          ? {
+              handsVisualNodesReady: nativeMeshes === undefined ? undefined : () => nativeMeshes,
+              setHandsEnabled: (active) => {
+                calls.nativeHands.push(active);
+                return true;
+              },
+            }
+          : {}),
+      },
     },
     './quest-diagnostics-layout.ts': {
       questDiagLayerMaterials: () => ({
@@ -725,8 +779,9 @@ function panelNode(all) {
   );
 }
 
-const MENU_LABELS = ['Solo', 'Standing', 'Exit'];
-const RING_LABELS = ['Ready', 'Back', 'Standing', 'Exit'];
+const MENU_LABELS = ['Solo', 'Tutorial', 'Exit'];
+const RING_LABELS = ['Ready', 'Back', 'Exit'];
+const OPTIONS_LABELS = ['Options', 'Mode: Standing', 'Rounds', '1', '3', '5', 'Indicators: Off'];
 
 test('QuestArenaScene wires onCameraTransformUpdate, solo calibration, posture, packaged fonts, and visible={false} blue model', (t) => {
   questMenuLayer.set('compositor');
@@ -740,6 +795,11 @@ test('QuestArenaScene wires onCameraTransformUpdate, solo calibration, posture, 
   assert.equal(panel.titleOpened, 1);
   assert.equal(panel.titleDraws.length, 1);
   for (const label of MENU_LABELS) assert.ok(panel.texts().includes(label), `layer label ${label}`);
+  assert.equal(panel.optionsOpened, 1);
+  assert.equal(panel.optionsDraws.length, 1);
+  for (const label of OPTIONS_LABELS)
+    assert.ok(panel.optionTexts().includes(label), `options label ${label}`);
+  assert.equal(panel.texts().includes('Mode: Standing'), false);
   assert.equal(panel.latest().ops[0].op, 'roundRect');
   assert.equal(panel.latest().ops[0].color, '#0f172a');
   assert.equal(panel.latest().ops[0].radius, QUEST_MENU_CARD_RADIUS_PX);
@@ -749,11 +809,14 @@ test('QuestArenaScene wires onCameraTransformUpdate, solo calibration, posture, 
   );
   const textOps = panel.latest().ops.filter((op) => op.op === 'text');
   assert.ok(textOps.some((op) => op.font === 'file:///sans-semibold.ttf'));
-  // Normal menu stays free of developer prose (moved to QuestDiagnosticsPanel).
+  // Normal menu stays free of developer prose. The diagnostics panel stays unmounted
+  // so its OpenXR quad is free for the right-hand Options window.
   assert.equal(harness.builtMenus.at(-1).lines.length, 0);
-  const diagNode = initial.all.find((n) => n.type === 'QuestDiagnosticsPanel');
-  assert.ok(diagNode);
-  assert.ok(diagNode.props.developerLines.some((line) => /Hold Meta button/.test(line)));
+  assert.equal(initial.all.find((n) => n.type === 'QuestDiagnosticsPanel'), undefined);
+  assert.match(
+    source('src/features/quest-vr/quest-arena-scene.native.tsx'),
+    /export const QUEST_DEVELOPER_VIEW_ENABLED = false/
+  );
   const imageOps = panel.latestTitle().ops.filter((op) => op.op === 'image');
   assert.deepEqual(
     imageOps.map((op) => op.uri),
@@ -768,8 +831,18 @@ test('QuestArenaScene wires onCameraTransformUpdate, solo calibration, posture, 
     questMenuTitlePose(DEFAULT_CALIBRATION, 'menu').pose.map((v) => Math.round(v * 1e5) / 1e5 || 0)
   );
   assert.equal(withMaterial(initial.all, 'questMenuLayerMask').length, 1);
+  assert.equal(withMaterial(initial.all, 'questOptionsLayerMask').length, 1);
   assert.equal(fallbackQuads(initial.all).length, 0, 'no Viro loading block over the layer');
-  for (const action of ['solo', 'posture', 'exit']) {
+  for (const action of [
+    'solo',
+    'tutorial',
+    'exit',
+    'posture',
+    'rounds-1',
+    'rounds-3',
+    'rounds-5',
+    'fight-indicators',
+  ]) {
     assert.ok(hitQuad(initial.all, action), `missing hit target ${action}`);
   }
   assert.equal(hitQuad(initial.all, 'recenter'), undefined);
@@ -1014,6 +1087,7 @@ test('QuestArenaScene wires onCameraTransformUpdate, solo calibration, posture, 
   assert.equal(calls.inputStopped, 1);
   assert.deepEqual(panel.hidden, [1], 'unmount hides the layer once');
   assert.deepEqual(panel.titleHidden, [1], 'unmount hides the title layer once');
+  assert.deepEqual(panel.optionsHidden, [1], 'unmount hides the options layer once');
   assert.equal(harness.clock.pending.size, 0, 'no status poll outlives the scene');
 });
 
@@ -1022,7 +1096,8 @@ test('controller trigger hits flip the Posture label and Exit leaves; gaze never
   const harness = createSceneHarness(t);
   const { calls, panel } = harness;
   let frame = harness.render();
-  assert.ok(panel.texts().includes('Standing'));
+  assert.ok(panel.optionTexts().includes('Mode: Standing'));
+  assert.equal(panel.texts().includes('Standing'), false);
 
   // Gaze (source 12) and grips are ignored.
   clickAction(frame.all, 'posture', 12);
@@ -1032,12 +1107,15 @@ test('controller trigger hits flip the Posture label and Exit leaves; gaze never
 
   // Left trigger (1) flips the label in the very next panel image.
   const before = panel.draws.length;
+  const beforeOptions = panel.optionsDraws.length;
   clickAction(frame.all, 'posture', 1);
   assert.equal(calls.posture, 1);
   frame = harness.render();
   assert.equal(panel.draws.length, before + 1);
-  assert.ok(panel.texts().includes('Seated'));
-  assert.ok(!panel.texts().includes('Standing'));
+  assert.equal(panel.optionsDraws.length, beforeOptions + 1);
+  assert.ok(panel.optionTexts().includes('Mode: Seated'));
+  assert.equal(panel.optionTexts().includes('Mode: Standing'), false);
+  assert.equal(panel.texts().includes('Seated'), false);
 
   // Right trigger (4) on Exit closes the Quest app cleanly without Viro launchPanelThroughHome.
   clickAction(frame.all, 'exit', 4);
@@ -1070,6 +1148,8 @@ test('page changes move the layer, panel and targets together with no loading bl
   frame = harness.render();
   assert.equal(panelNode(frame.all).props.position, QUEST_MENU_POSE.ring.position);
   for (const label of RING_LABELS) assert.ok(panel.texts().includes(label), `ring layer ${label}`);
+  assert.ok(panel.optionTexts().includes('Mode: Standing'));
+  assert.equal(panel.texts().includes('Standing'), false);
   assert.deepEqual(
     panel
       .latestTitle()
@@ -1091,10 +1171,20 @@ test('page changes move the layer, panel and targets together with no loading bl
   );
   assert.equal(fallbackQuads(frame.all).length, 0, 'no fallback block during navigation');
   assert.equal(withMaterial(frame.all, 'questMenuLayerMask').length, 1);
-  for (const action of ['ready', 'back', 'posture', 'exit']) {
+  for (const action of [
+    'ready',
+    'back',
+    'exit',
+    'posture',
+    'rounds-1',
+    'rounds-3',
+    'rounds-5',
+    'fight-indicators',
+  ]) {
     assert.ok(hitQuad(frame.all, action), `ring hit ${action}`);
   }
   assert.ok(!hitQuad(frame.all, 'solo'));
+  assert.ok(!hitQuad(frame.all, 'tutorial'));
   assert.ok(!hitQuad(frame.all, 'recenter'));
 
   // A press on a target from the previous screen is dropped and logged once.
@@ -1142,6 +1232,7 @@ test('pointer hover draws a Viro outline and never redraws the panel; gaze does 
   const { panel } = harness;
   let frame = await harness.settle();
   const drawn = panel.draws.length;
+  const drawnOptions = panel.optionsDraws.length;
 
   hoverAction(frame.all, 'solo', true, 12);
   frame = harness.render();
@@ -1173,6 +1264,7 @@ test('pointer hover draws a Viro outline and never redraws the panel; gaze does 
   frame = harness.render();
   assert.equal(withMaterial(frame.all, 'questMenuFocus').length, 0);
   assert.equal(panel.draws.length, drawn, 'hover never sends a new panel image');
+  assert.equal(panel.optionsDraws.length, drawnOptions, 'hover never sends a new options image');
   assert.ok(harness.builtMenus.every((entry) => entry.options?.hover === undefined));
   harness.unmount();
 });
@@ -1216,7 +1308,10 @@ test('a failed or missing layer falls back to Viro buttons that still work', asy
   const off = createSceneHarness(t);
   frame = off.render();
   assert.equal(off.panel.opened, 0);
-  assert.equal(fallbackQuads(frame.all).length, 3);
+  assert.equal(off.panel.optionsOpened, 0);
+  assert.equal(fallbackQuads(frame.all).length, 8);
+  assert.ok(hasText(frame.all, 'Options'));
+  assert.ok(hasText(frame.all, 'Mode: Standing'));
   off.unmount();
   questMenuLayer.set('compositor');
 
@@ -1231,6 +1326,39 @@ test('a failed or missing layer falls back to Viro buttons that still work', asy
   assert.equal(fallbackQuads(frame.all).length, 0);
   assert.equal(withMaterial(frame.all, 'questMenuLayerMask').length, 1);
   slow.unmount();
+});
+
+test('Tutorial calibrates into the ring, and Options stores rounds and fight indicators', (t) => {
+  questMenuLayer.set('compositor');
+  const harness = createSceneHarness(t);
+  const { panel } = harness;
+  let frame = harness.render();
+  clickAction(frame.all, 'tutorial', 1);
+  assert.ok(harness.calls.calibratedWith, 'Tutorial calibrates from the blue transform');
+  frame = harness.render();
+  assert.ok(hitQuad(frame.all, 'ready'));
+  assert.equal(hitQuad(frame.all, 'tutorial'), undefined);
+  assert.match(panel.latestOptions().label, /options ring standing 3 ind=0/);
+
+  clickAction(frame.all, 'back', 1);
+  frame = harness.render();
+  clickAction(frame.all, 'rounds-5', 1);
+  frame = harness.render();
+  assert.match(panel.latestOptions().label, /options menu standing 5 ind=0/);
+  const five = questOptionsButtons({
+    posture: 'standing',
+    settings: { rounds: 5, fightIndicatorsEnabled: false },
+  }).find((button) => button.action === 'rounds-5');
+  assert.equal(
+    panel.latestOptions().ops.find((op) => op.op === 'roundRect' && op.x === five.x && op.y === five.y)
+      .color,
+    '#075985'
+  );
+  clickAction(frame.all, 'fight-indicators', 1);
+  frame = harness.render();
+  assert.match(panel.latestOptions().label, /options menu standing 5 ind=1/);
+  assert.ok(panel.optionTexts().includes('Indicators: On'));
+  harness.unmount();
 });
 
 test('only menu hit targets take rays: scenery, mask, labels and outline ignore events', (t) => {
@@ -1248,8 +1376,12 @@ test('only menu hit targets take rays: scenery, mask, labels and outline ignore 
   assert.deepEqual(interactive.map((n) => n.key).sort(), [
     'hit-back',
     'hit-exit',
+    'hit-fight-indicators',
     'hit-posture',
     'hit-ready',
+    'hit-rounds-1',
+    'hit-rounds-3',
+    'hit-rounds-5',
   ]);
   for (const node of frame.all) {
     if (node.type === 'Viro3DObject')
@@ -1258,10 +1390,15 @@ test('only menu hit targets take rays: scenery, mask, labels and outline ignore 
       assert.equal(node.props.ignoreEventHandling, true, JSON.stringify(node.props.materials));
   }
   // Hit targets match the drawn buttons and sit in front of the mask.
-  const buttons = questMenuButtons('ring', { acknowledged: false, posture: 'standing' });
+  const menuButtons = questMenuButtons('ring', { acknowledged: false, posture: 'standing' });
+  const optionButtons = questOptionsButtons({ posture: 'standing' });
+  const buttons = [...menuButtons, ...optionButtons];
+  const optionActions = new Set(optionButtons.map((button) => button.action));
   for (const button of buttons) {
     const quad = hitQuad(frame.all, button.action);
-    const expected = questMenuButtonFrame(button);
+    const expected = optionActions.has(button.action)
+      ? questOptionsButtonFrame(button)
+      : questMenuButtonFrame(button);
     assert.deepEqual(quad.props.position, expected.position);
     assert.equal(quad.props.width, expected.width);
     assert.equal(quad.props.height, expected.height);
@@ -1273,6 +1410,10 @@ test('only menu hit targets take rays: scenery, mask, labels and outline ignore 
   assert.equal(mask.props.renderingOrder, -100);
   assert.equal(mask.props.width, QUEST_MENU_SIZE.widthM);
   assert.equal(mask.props.height, QUEST_MENU_SIZE.heightM);
+  const optionsMask = withMaterial(frame.all, 'questOptionsLayerMask')[0];
+  assert.equal(optionsMask.props.renderingOrder, -100);
+  assert.equal(optionsMask.props.width, QUEST_OPTIONS_SIZE.widthM);
+  assert.equal(optionsMask.props.height, QUEST_OPTIONS_SIZE.heightM);
   // The registered materials: a depth-writing zero-alpha hole, invisible hits.
   const { questMenuLayerMask, questMenuHit } = harness.materials;
   assert.equal(questMenuLayerMask.writesToDepthBuffer, true);

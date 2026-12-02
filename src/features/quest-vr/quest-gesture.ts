@@ -91,9 +91,11 @@ export const QUEST_COMBAT_GESTURE_THRESHOLDS: QuestGestureThresholds = {
   punchForwardM: 0.14,
   punchMaxUpRatio: 0.6,
   punchMaxLateralM: 0.28,
-  uppercutUpM: 0.12,
-  uppercutMinUpRatio: 1.0,
-  uppercutMaxLateralM: 0.22,
+  // A headset uppercut scoops forward as it rises. 0.08 m and 0.6x forward
+  // accept that arc. Two upward-dominant samples can still win below the ratio.
+  uppercutUpM: 0.08,
+  uppercutMinUpRatio: 0.6,
+  uppercutMaxLateralM: 0.3,
   startSpeedMps: 0.4,
   settleSpeedMps: 0.32,
   peakReversalM: 0.035,
@@ -189,6 +191,12 @@ interface HandMemory {
     travelCrossedNs: number | null;
     fastForwardStreak: number;
     prevDeltaForward: number;
+    prevDeltaUp: number;
+    upDominantStreak: number;
+    /** Samples that set a new height while upward speed beat forward speed. */
+    upDominantSamplesAtPeak: number;
+    /** Metres of that upward-dominant climb. */
+    upDominantRise: number;
   } | null;
   usable: boolean;
   speed: number;
@@ -348,11 +356,18 @@ export function createQuestGestureClassifier(options?: {
   ) {
     const up = excursion.maxUp;
     const fwd = excursion.maxForward;
-    if (
-      up.up >= thresholds.uppercutUpM &&
-      up.up >= thresholds.uppercutMinUpRatio * Math.max(up.forward, 0) &&
-      Math.abs(up.lateral) <= thresholds.uppercutMaxLateralM
-    ) {
+    const upTravelOk = up.up >= thresholds.uppercutUpM;
+    const lateralOk = Math.abs(up.lateral) <= thresholds.uppercutMaxLateralM;
+    const ratioOk = up.up >= thresholds.uppercutMinUpRatio * Math.max(up.forward, 0);
+    // Net forward can exceed the ratio after a scoop. A two-sample climb whose
+    // upward speed beat its forward speed still wins, short of a flat punch.
+    const riseWins =
+      upTravelOk &&
+      lateralOk &&
+      excursion.upDominantSamplesAtPeak >= 2 &&
+      excursion.upDominantRise + 1e-6 >= thresholds.uppercutUpM * 0.5 &&
+      up.up + 1e-6 >= 0.45 * Math.max(up.forward, 0);
+    if (upTravelOk && lateralOk && (ratioOk || riseWins)) {
       return { type: 'uppercut' as const, hand, capturedNs };
     }
     if (
@@ -434,30 +449,46 @@ export function createQuestGestureClassifier(options?: {
         travelCrossedNs: null,
         fastForwardStreak: 0,
         prevDeltaForward: 0,
+        prevDeltaUp: 0,
+        upDominantStreak: 0,
+        upDominantSamplesAtPeak: 0,
+        upDominantRise: 0,
       };
     }
     const excursion = state.excursion;
     const delta = followLiveHead
       ? questGestureBodyPoint(position, { yaw: excursion.yaw, origin: excursion.startWorld })
       : sub(body, excursion.start);
+    const dtSeconds = dtNs / NS_PER_S;
+    const upVelocity = dtSeconds > 0 ? (delta.up - excursion.prevDeltaUp) / dtSeconds : 0;
+    const forwardVelocity =
+      dtSeconds > 0 ? (delta.forward - excursion.prevDeltaForward) / dtSeconds : 0;
+    const upDominant = upVelocity > 0 && upVelocity >= Math.abs(forwardVelocity);
+    excursion.upDominantStreak = upDominant ? excursion.upDominantStreak + 1 : 0;
     if (delta.forward > excursion.maxForward.forward) {
       excursion.maxForward = delta;
       excursion.maxForwardWorld = position;
     }
     if (delta.up > excursion.maxUp.up) {
+      const gained =
+        excursion.maxUp.up === Number.NEGATIVE_INFINITY
+          ? Math.max(0, delta.up)
+          : delta.up - excursion.maxUp.up;
+      if (upDominant && gained > 0) {
+        excursion.upDominantRise += gained;
+        excursion.upDominantSamplesAtPeak = excursion.upDominantStreak;
+      }
       excursion.maxUp = delta;
       excursion.maxUpWorld = position;
     }
+    excursion.prevDeltaUp = delta.up;
+    excursion.prevDeltaForward = delta.forward;
     const punchEase =
       thresholds.punchFastForwardMps !== undefined ||
       thresholds.punchReleaseSpeedMps !== undefined ||
       thresholds.punchReleaseReversalM !== undefined ||
       thresholds.punchTravelHoldNs !== undefined;
     if (punchEase) {
-      const dtSeconds = dtNs / NS_PER_S;
-      const forwardVelocity =
-        dtSeconds > 0 ? (delta.forward - excursion.prevDeltaForward) / dtSeconds : 0;
-      excursion.prevDeltaForward = delta.forward;
       const fastMps = thresholds.punchFastForwardMps ?? Number.POSITIVE_INFINITY;
       excursion.fastForwardStreak =
         forwardVelocity >= fastMps ? excursion.fastForwardStreak + 1 : 0;
@@ -520,6 +551,12 @@ export function createQuestGestureClassifier(options?: {
       return;
     }
     if (intent?.type === 'punch') {
+      // Keep the excursion open while the hand is still climbing into an uppercut.
+      const climbing =
+        excursion.upDominantStreak > 0 &&
+        excursion.maxUp.up < thresholds.uppercutUpM &&
+        Math.abs(excursion.maxUp.lateral) <= thresholds.uppercutMaxLateralM;
+      if (climbing && legacyHold) return;
       if (!punchReady && legacyHold) return;
       finish(intent);
       return;

@@ -39,6 +39,10 @@ export interface QuestInputNative {
   isAvailable(): boolean;
   readMovementMode?(): string | null;
   writeMovementMode?(mode: 'view-relative' | 'opponent-relative'): boolean;
+  readMatchRounds?(): number | null;
+  writeMatchRounds?(rounds: 1 | 3 | 5): boolean;
+  readFightIndicators?(): boolean | null;
+  writeFightIndicators?(enabled: boolean): boolean;
   setMarkersEnabled?(enabled: boolean): boolean;
   read(afterSeq: number): QuestInputBatch;
   /** OpenXR interaction profile paths, left then right; empty strings until bound. */
@@ -47,6 +51,8 @@ export interface QuestInputNative {
   statusDiagnostics?(owner: number): number;
   drawDiagnostics?(owner: number, specJson: string): void;
   patchDiagnostics?(owner: number, patchJson: string): void;
+  /** Drops the drawn-pixels cache so the next draw of the same spec is uploaded again. */
+  invalidateDiagnostics?(owner: number): void;
   hideDiagnostics?(owner: number): void;
   handsVersion?(): number;
   handsVisualNodesReady?(): boolean;

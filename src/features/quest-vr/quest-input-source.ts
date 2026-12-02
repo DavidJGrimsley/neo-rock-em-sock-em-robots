@@ -475,6 +475,7 @@ export function createQuestInputSource(deps: {
     getSnapshot: () => snapshot,
     getLiveState: () => ({
       latest,
+      generation,
       nowNs:
         nativeNowNs === null
           ? null

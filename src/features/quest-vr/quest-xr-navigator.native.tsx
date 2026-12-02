@@ -169,9 +169,6 @@ export function attachQuestRuntimeLifecycle(): () => void {
         questRuntime.vrActivityStateChanged(nextState, Boolean(event?.finishing));
       }
     );
-    questRuntime.appStateChanged?.(
-      AppState?.currentState !== 'background' && AppState?.currentState !== 'inactive'
-    );
     const appStateSub = AppState?.addEventListener?.('change', (nextState) => {
       questRuntime.appStateChanged?.(nextState === 'active');
     });
@@ -181,6 +178,11 @@ export function attachQuestRuntimeLifecycle(): () => void {
       removeLifecycleListeners = null;
     };
   }
+  // Every attach reads the live AppState, including a second subscriber that
+  // finds the listeners already installed.
+  questRuntime.appStateChanged?.(
+    AppState?.currentState !== 'background' && AppState?.currentState !== 'inactive'
+  );
   return () => {
     lifecycleSubscriptionCount = Math.max(0, lifecycleSubscriptionCount - 1);
     if (lifecycleSubscriptionCount === 0) {
@@ -270,6 +272,7 @@ export function QuestVRSceneRoot() {
 
 let errorSubscription: (() => void) | null = null;
 let sceneRootRegistered = false;
+let bootstrapLifecycleAttached = false;
 
 /**
  * Ensures VRQuestScene is registered with our custom root (replacing Viro's
@@ -277,6 +280,12 @@ let sceneRootRegistered = false;
  * a default scene intent so direct VRActivity launches mount immediately.
  */
 export function registerQuestVRScene(): void {
+  // Stay subscribed across VRActivity surface unmounts so 'destroyed' during
+  // teardown and 'resumed' during onResume are not missed before the scene effect.
+  if (!bootstrapLifecycleAttached) {
+    bootstrapLifecycleAttached = true;
+    attachQuestRuntimeLifecycle();
+  }
   if (!sceneRootRegistered) {
     sceneRootRegistered = true;
     AppRegistry?.registerComponent?.('VRQuestScene', () => QuestVRSceneRoot);

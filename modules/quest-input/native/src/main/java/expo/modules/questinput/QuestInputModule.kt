@@ -564,6 +564,34 @@ class QuestInputModule : Module() {
       true
     }
 
+    Function("readMatchRounds") {
+      val context = appContext.reactContext ?: return@Function null
+      val value = context.getSharedPreferences("quest_preferences", Context.MODE_PRIVATE)
+        .getInt("match_rounds", 3)
+      if (value == 1 || value == 3 || value == 5) value else 3
+    }
+
+    Function("writeMatchRounds") { rounds: Int ->
+      if (rounds != 1 && rounds != 3 && rounds != 5) return@Function false
+      val context = appContext.reactContext ?: return@Function false
+      context.getSharedPreferences("quest_preferences", Context.MODE_PRIVATE)
+        .edit().putInt("match_rounds", rounds).apply()
+      true
+    }
+
+    Function("readFightIndicators") {
+      appContext.reactContext
+        ?.getSharedPreferences("quest_preferences", Context.MODE_PRIVATE)
+        ?.getBoolean("fight_indicators", false)
+    }
+
+    Function("writeFightIndicators") { enabled: Boolean ->
+      val context = appContext.reactContext ?: return@Function false
+      context.getSharedPreferences("quest_preferences", Context.MODE_PRIVATE)
+        .edit().putBoolean("fight_indicators", enabled).apply()
+      true
+    }
+
     Function("setMarkersEnabled") { enabled: Boolean ->
       if (!available) return@Function false
       nativeSetMarkersEnabled(enabled)
@@ -621,6 +649,12 @@ class QuestInputModule : Module() {
           if (available) nativeDiagHide()
           releaseDiagRaster()
         }
+      }
+    }
+
+    Function("invalidateDiagnostics") { id: Int ->
+      synchronized(diagDrawLock) {
+        if (id == diagOwner) drawnDiagPixelsKey = null
       }
     }
 

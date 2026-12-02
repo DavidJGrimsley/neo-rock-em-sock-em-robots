@@ -41,7 +41,8 @@ export interface HeadEvasionInput {
 }
 /**
  * Hook for future general dash stamina (Stage 06+).
- * Stage 05 keeps `dashStaminaCost = 0`; `guardStamina` belongs exclusively to blocking and is never charged here.
+ * Stage 05 / Phone AR keep `dashStaminaCost = 0`; `guardStamina` belongs exclusively to blocking
+ * unless `staminaUnifiedEnabled` is true, in which case dash spends `dashStaminaCost` from it.
  */
 export interface DashStaminaHook {
   canAfford?: (fighter: FighterId, cost: number) => boolean;
@@ -115,6 +116,7 @@ export const ARENA_RULES = {
   dashDuration: 0.24,
   dashRecovery: 0.25,
   dashStaminaCost: 0,
+  staminaUnifiedEnabled: false,
   headEvasionEnabled: false,
   evadeDuration: 0.75,
   evadeCooldown: 0.35,
@@ -298,6 +300,7 @@ interface Fighter {
   dodgeCounterUntil: number;
   lightHitReaction: boolean;
   guardStamina: number;
+  staminaExhausted: boolean;
   guardState: GuardState;
   guardHeld: boolean;
   guardNeedsRelease: boolean;
@@ -349,6 +352,9 @@ export interface QuestCombatTelemetry {
     hitAt: number;
     hitChecked: boolean;
   } | null;
+  blueStaminaExhausted: boolean;
+  redStaminaExhausted: boolean;
+  redGuardStamina: number;
 }
 
 export interface FighterView {
@@ -362,6 +368,7 @@ export interface FighterView {
   motionElapsed: number;
   impact: ArenaImpact | null;
   guardStamina: number;
+  staminaExhausted?: boolean;
   guardState: GuardState;
   guardHeld: boolean;
   pendingBlock: boolean;
@@ -449,6 +456,7 @@ export class ArenaController {
   };
   private analog: Record<FighterId, AnalogMovement | null> = { blue: null, red: null };
   private dashStaminaHook?: DashStaminaHook;
+  private tutorialFloorHealth = 0;
   private blueStartsLeft = true;
   private arenaYaw = 0;
   private cpuAttackAt: number | null = null;
@@ -523,6 +531,41 @@ export class ArenaController {
   };
   setDashStaminaHook = (hook?: DashStaminaHook) => {
     this.dashStaminaHook = hook;
+  };
+  setCpuEnabled = (enabled: boolean) => {
+    this.rules = { ...this.rules, cpuEnabled: enabled };
+    if (!enabled) {
+      this.cpuAttackAt = null;
+      this.cpuTelegraph = null;
+      this.cpuLockedAttackYaw = null;
+      if (this.fighters.red.guardHeld) this.block(false, 'red');
+    }
+    this.publish();
+  };
+  setTutorialFloorHealth = (minHealth: number) => {
+    this.tutorialFloorHealth = Math.max(0, minHealth);
+  };
+  resetFightersForSparring = () => {
+    this.tutorialFloorHealth = 0;
+    for (const id of ['blue', 'red'] as const) {
+      const f = this.fighters[id];
+      f.health = this.rules.health;
+      f.guardStamina = this.rules.guardCapacity;
+      f.staminaExhausted = false;
+      f.guardNeedsRelease = false;
+      f.guardRegenAt = 0;
+      f.poise = this.rules.poiseMax;
+      this.clearReward(f);
+    }
+    this.publish();
+  };
+  grantUppercutOpening = (id: FighterId, durationSeconds: number) => {
+    const f = this.fighters[id];
+    f.punchProgress = this.rules.punchStringLength;
+    f.rewardAt = this.clock;
+    f.uppercutWindowUntil = Math.max(f.uppercutWindowUntil, this.clock + durationSeconds);
+    f.punchRestUntil = 0;
+    this.publish();
   };
   setVictoryCelebration = (matchVictory: boolean) => {
     if (this.phase === 'ending' && this.victoryPlays === 0) this.fullVictory = matchVictory;
@@ -820,24 +863,35 @@ export class ArenaController {
             hitChecked: red.attack.hitChecked,
           }
         : null,
+      blueStaminaExhausted: blue.staminaExhausted,
+      redStaminaExhausted: red.staminaExhausted,
+      redGuardStamina: Math.round(red.guardStamina * 10) / 10,
     };
   };
 
+  private hasBlockStamina(f: Fighter) {
+    if (this.rules.staminaUnifiedEnabled) {
+      return !f.staminaExhausted && f.guardStamina > epsilon;
+    }
+    return f.guardStamina + epsilon >= this.rules.guardMinimum;
+  }
   private canRaiseGuard(f: Fighter) {
+    if (this.rules.staminaUnifiedEnabled && f.staminaExhausted) return false;
     return (
       ['idle', 'walk'].includes(f.mode) &&
       f.guardRecoveryRemaining <= epsilon &&
       !f.guardNeedsRelease &&
-      f.guardStamina + epsilon >= this.rules.guardMinimum
+      this.hasBlockStamina(f)
     );
   }
   private canAcceptBlock(f: Fighter) {
+    if (this.rules.staminaUnifiedEnabled && f.staminaExhausted) return false;
     const lightHitCancel = this.isLightHitReaction(f);
     return (
       (['idle', 'walk'].includes(f.mode) || lightHitCancel) &&
       f.guardRecoveryRemaining <= epsilon &&
       !f.guardNeedsRelease &&
-      f.guardStamina + epsilon >= this.rules.guardMinimum
+      this.hasBlockStamina(f)
     );
   }
   private isLightHitReaction(f: Fighter) {
@@ -877,7 +931,9 @@ export class ArenaController {
         this.setAnimation(f, 'guard-exit', 'BlockExit', true);
       }
     }
-    f.guardRegenAt = this.clock + this.rules.guardRegenDelay;
+    if (!this.rules.staminaUnifiedEnabled) {
+      f.guardRegenAt = this.clock + this.rules.guardRegenDelay;
+    }
     this.publish();
     return true;
   }
@@ -945,8 +1001,8 @@ export class ArenaController {
 
   /**
    * Quest-only local directional dash along current movement intent.
-   * Uses `dashStaminaCost` / `dashStaminaHook` for future general stamina (Stage 06+);
-   * never reads or modifies `guardStamina`.
+   * Phone AR uses `dashStaminaCost` / `dashStaminaHook` and never reads `guardStamina`.
+   * Unified stamina spends `dashStaminaCost` from `guardStamina` and shares exhaustion with block.
    */
   dash = (direction: AnalogMovement, roundId = this.roundId, id: FighterId = 'blue') => {
     if (
@@ -968,7 +1024,9 @@ export class ArenaController {
     ) {
       return false;
     }
-    if (
+    if (this.rules.staminaUnifiedEnabled) {
+      if (f.staminaExhausted || f.guardStamina <= epsilon) return false;
+    } else if (
       this.rules.dashStaminaCost > 0 &&
       this.dashStaminaHook?.canAfford &&
       !this.dashStaminaHook.canAfford(id, this.rules.dashStaminaCost)
@@ -1004,7 +1062,11 @@ export class ArenaController {
       1
     );
     if (distance(f, simulated[id]) + epsilon < this.rules.dashMinimum) return false;
-    if (this.rules.dashStaminaCost > 0) {
+    if (this.rules.staminaUnifiedEnabled) {
+      f.guardStamina = Math.max(0, f.guardStamina - this.rules.dashStaminaCost);
+      f.guardRegenAt = this.clock + this.rules.guardRegenDelay;
+      if (f.guardStamina <= epsilon) f.staminaExhausted = true;
+    } else if (this.rules.dashStaminaCost > 0) {
       this.dashStaminaHook?.spend?.(id, this.rules.dashStaminaCost);
     }
     const clip =
@@ -1339,6 +1401,7 @@ export class ArenaController {
         fighter.guardRegenAt = this.clock + this.rules.guardRegenDelay;
         const broken = fighter.guardStamina <= epsilon;
         if (broken) {
+          if (this.rules.staminaUnifiedEnabled) fighter.staminaExhausted = true;
           this.exhaustGuard(fighter);
           if (hit.defender === 'red') {
             this.cpuTelegraph = null;
@@ -1363,10 +1426,9 @@ export class ArenaController {
       }
 
       if (!this.rules.combatFeelEnabled) {
-        fighter.health = Math.max(
-          0,
-          fighter.health -
-            (hit.kind === 'punch' ? this.rules.punchDamage : this.rules.uppercutDamage)
+        this.applyCombatDamage(
+          fighter,
+          hit.kind === 'punch' ? this.rules.punchDamage : this.rules.uppercutDamage
         );
         fighter.attack = null;
         fighter.buffered = null;
@@ -1383,7 +1445,9 @@ export class ArenaController {
         if (hit.kind === 'uppercut') fighter.guardHeld = false;
         fighter.guardState = 'off';
         fighter.guardElapsed = 0;
-        fighter.guardRegenAt = this.clock + this.rules.guardRegenDelay;
+        if (!this.rules.staminaUnifiedEnabled) {
+          fighter.guardRegenAt = this.clock + this.rules.guardRegenDelay;
+        }
         this.impactPauseRemaining = Math.max(
           this.impactPauseRemaining,
           hit.kind === 'uppercut' ? this.rules.uppercutHitstop : this.rules.punchHitstop
@@ -1422,7 +1486,7 @@ export class ArenaController {
       const appliedDamage = counterActive
         ? Math.round(baseDamage * this.rules.dodgeCounterDamageMultiplier)
         : baseDamage;
-      fighter.health = Math.max(0, fighter.health - appliedDamage);
+      this.applyCombatDamage(fighter, appliedDamage);
       const poiseHit =
         hit.kind === 'uppercut' ? this.rules.poiseUppercutDamage : this.rules.poisePunchDamage;
       fighter.poise = Math.max(0, fighter.poise - poiseHit);
@@ -1518,7 +1582,9 @@ export class ArenaController {
       if (hit.kind === 'uppercut') fighter.guardHeld = false;
       fighter.guardState = 'off';
       fighter.guardElapsed = 0;
-      fighter.guardRegenAt = this.clock + this.rules.guardRegenDelay;
+      if (!this.rules.staminaUnifiedEnabled) {
+        fighter.guardRegenAt = this.clock + this.rules.guardRegenDelay;
+      }
       this.impactPauseRemaining = Math.max(
         this.impactPauseRemaining,
         heavyStagger ? this.rules.uppercutHitstop : this.rules.punchHitstop
@@ -1652,6 +1718,7 @@ export class ArenaController {
       dodgeCounterUntil: 0,
       lightHitReaction: false,
       guardStamina: this.rules.guardCapacity,
+      staminaExhausted: false,
       guardState: 'off',
       guardHeld: false,
       guardNeedsRelease: false,
@@ -2154,6 +2221,12 @@ export class ArenaController {
     this.redLocoCandidateSeconds = elapsed;
   }
 
+  private applyCombatDamage(fighter: Fighter, amount: number) {
+    fighter.health = Math.max(0, fighter.health - amount);
+    if (this.tutorialFloorHealth > 0) {
+      fighter.health = Math.max(this.tutorialFloorHealth, fighter.health);
+    }
+  }
   private exhaustGuard(f: Fighter) {
     f.guardState = 'exhausted';
     f.guardHeld = false;
@@ -2180,13 +2253,20 @@ export class ArenaController {
         return;
       }
       f.guardElapsed = f.guardState === 'raising' ? f.elapsed : f.guardElapsed + dt;
-      f.guardStamina = Math.max(
-        0,
-        f.guardStamina - this.rules.guardDrain * Math.min(dt, f.elapsed)
-      );
-      f.guardRegenAt = this.clock + this.rules.guardRegenDelay;
-      if (f.guardStamina <= epsilon) this.exhaustGuard(f);
-      else if (f.guardState === 'raising' && f.guardElapsed + epsilon >= this.rules.guardStartup) {
+      if (!this.rules.staminaUnifiedEnabled) {
+        f.guardStamina = Math.max(
+          0,
+          f.guardStamina - this.rules.guardDrain * Math.min(dt, f.elapsed)
+        );
+        f.guardRegenAt = this.clock + this.rules.guardRegenDelay;
+        if (f.guardStamina <= epsilon) this.exhaustGuard(f);
+      }
+      if (
+        f.mode === 'guard' &&
+        f.guardStamina > epsilon &&
+        f.guardState === 'raising' &&
+        f.guardElapsed + epsilon >= this.rules.guardStartup
+      ) {
         f.guardState = 'holding';
       }
       // Quest guardStartup (0.05s) arms blocking before BlockEnter (0.10s) visually finishes.
@@ -2217,15 +2297,28 @@ export class ArenaController {
       f.guardState = 'off';
       this.setAnimation(f, 'idle', 'IdleAggro');
     }
-    if (
+    if (this.rules.staminaUnifiedEnabled) {
+      if (this.clock > f.guardRegenAt && f.guardStamina < this.rules.guardCapacity) {
+        f.guardStamina = Math.min(
+          this.rules.guardCapacity,
+          f.guardStamina + this.rules.guardRegen * Math.min(dt, this.clock - f.guardRegenAt)
+        );
+      }
+      if (f.guardStamina + epsilon >= this.rules.guardCapacity) {
+        f.guardStamina = this.rules.guardCapacity;
+        f.staminaExhausted = false;
+        f.guardNeedsRelease = false;
+      }
+    } else if (
       ['idle', 'walk', 'attack', 'hit', 'landing', 'guard-exit', 'guard-break'].includes(f.mode) &&
       !f.guardHeld &&
       this.clock > f.guardRegenAt
-    )
+    ) {
       f.guardStamina = Math.min(
         this.rules.guardCapacity,
         f.guardStamina + this.rules.guardRegen * Math.min(dt, this.clock - f.guardRegenAt)
       );
+    }
     if (f.mode === 'hop' && f.hop) {
       const h = f.hop;
       const t = Math.max(
@@ -2734,6 +2827,7 @@ export class ArenaController {
         : 0,
       impact: fighter.impact,
       guardStamina: Math.round(fighter.guardStamina * 10) / 10,
+      staminaExhausted: fighter.staminaExhausted,
       guardState: fighter.guardState,
       guardHeld: fighter.guardHeld,
       pendingBlock: fighter.guardHeld && fighter.mode !== 'guard',

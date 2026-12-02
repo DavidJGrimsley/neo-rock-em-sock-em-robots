@@ -16,6 +16,9 @@ import {
   QUEST_MENU_POSE,
   QUEST_MENU_SIZE,
   QUEST_MENU_TEXTURE,
+  QUEST_OPTIONS_POSE,
+  QUEST_OPTIONS_SIZE,
+  QUEST_OPTIONS_TEXTURE,
   QUEST_TITLE_POSE,
   type QuestMenuDrawOp,
   type QuestMenuPage,
@@ -69,6 +72,11 @@ export function questMenuPanelPose(cal: Calibration, page: QuestMenuPage, hasMes
 export function questMenuTitlePose(cal: Calibration, page: QuestMenuPage, hasMessages = false) {
   const raiseTitle = hasMessages && (page === 'menu' || page === 'pause' || page === 'settings');
   return worldPoseFromLocal(cal, QUEST_TITLE_POSE[page], raiseTitle ? QUEST_MENU_ALERT_SHIFT_M : 0);
+}
+
+/** Right-hand Options quad. Local yaw of -24 deg is added to the menu frame. */
+export function questOptionsPanelPose(cal: Calibration, page: 'menu' | 'ring') {
+  return worldPoseFromLocal(cal, QUEST_OPTIONS_POSE[page]);
 }
 
 export interface QuestMenuPanelFrame {
@@ -126,6 +134,12 @@ export const QUEST_MENU_ALERT_LAYER_MASK_FRAGMENT = roundedMaskFragment(
   QUEST_MENU_TEXTURE.widthPx
 );
 
+export const QUEST_OPTIONS_LAYER_MASK_FRAGMENT = roundedMaskFragment(
+  QUEST_OPTIONS_SIZE.widthM,
+  QUEST_OPTIONS_SIZE.heightM,
+  QUEST_OPTIONS_TEXTURE.widthPx
+);
+
 function maskMaterial(fragment: string) {
   return {
     lightingModel: 'Constant' as const,
@@ -148,6 +162,7 @@ export function questMenuLayerMaterials() {
   return {
     questMenuLayerMask: maskMaterial(QUEST_MENU_LAYER_MASK_FRAGMENT),
     questMenuLayerMaskAlert: maskMaterial(QUEST_MENU_ALERT_LAYER_MASK_FRAGMENT),
+    questOptionsLayerMask: maskMaterial(QUEST_OPTIONS_LAYER_MASK_FRAGMENT),
     // Hover outline drawn by Viro, so pointing never redraws the panel.
     questMenuFocus: {
       lightingModel: 'Constant' as const,

@@ -212,19 +212,58 @@ test('Quest CPU guard still exhausts and releases before the hold deadline', () 
     cpuGuardChance: 1,
     cpuGuardHoldSeconds: QUEST_TUNING.cpu.guardHoldSeconds,
     cpuRetreatChance: 0,
-    guardDrain: 300,
+    cpuPauseChance: 0,
+    guardPunchCost: 50,
+    punchHitstop: 0,
+    blockHitstop: 0,
   });
+  assert.equal(QUEST_ARENA_RULES.staminaUnifiedEnabled, true);
   arena.cpuAttacks = 2;
   arena.cpuAiState = 'hold-range';
   arena.cpuStateUntil = 0;
-  step();
+  for (let i = 0; i < 100 && !arena.fighters.red.guardHeld; i++) step();
   assert.equal(snapshot().red.clip, 'BlockEnter');
-  step(40);
-  assert.ok(arena.clock < arena.cpuGuardUntil);
+  const holdDeadline = arena.cpuGuardUntil;
+  step(8);
+  assert.ok(arena.clock < holdDeadline);
+  assert.equal(snapshot().red.guardState, 'holding');
+  assert.equal(snapshot().red.guardStamina, 100);
+  assert.equal(arena.fighters.red.staminaExhausted, false);
+
+  for (let punch = 0; punch < 2; punch++) {
+    for (let i = 0; i < 90 && arena.fighters.blue.attack; i++) step();
+    assert.equal(arena.fighters.blue.attack, null);
+    assert.ok(arena.clock < holdDeadline, 'second punch still inside the CPU hold');
+    assert.equal(arena.attack('punch'), true);
+    step();
+    assert.equal(snapshot().red.impact?.outcome, punch === 0 ? 'blocked' : 'guard-break');
+  }
+  assert.ok(arena.clock < holdDeadline);
   assert.equal(snapshot().red.guardState, 'exhausted');
   assert.equal(snapshot().red.guardStamina, 0);
+  assert.equal(arena.fighters.red.staminaExhausted, true);
   assert.equal(arena.fighters.red.guardHeld, false);
-  assert.equal(arena.fighters.red.guardNeedsRelease, false);
+
+  const passive = combat({
+    cpuEnabled: true,
+    cpuGuardChance: 1,
+    cpuGuardHoldSeconds: QUEST_TUNING.cpu.guardHoldSeconds,
+    cpuRetreatChance: 0,
+    cpuPauseChance: 0,
+    staminaUnifiedEnabled: false,
+    guardDrain: 300,
+  });
+  passive.arena.cpuAttacks = 2;
+  passive.arena.cpuAiState = 'hold-range';
+  passive.arena.cpuStateUntil = 0;
+  passive.step();
+  assert.equal(passive.snapshot().red.clip, 'BlockEnter');
+  passive.step(40);
+  assert.ok(passive.arena.clock < passive.arena.cpuGuardUntil);
+  assert.equal(passive.snapshot().red.guardState, 'exhausted');
+  assert.equal(passive.snapshot().red.guardStamina, 0);
+  assert.equal(passive.arena.fighters.red.guardHeld, false);
+  assert.equal(passive.arena.fighters.red.guardNeedsRelease, false);
 });
 
 test('a held Round cue survives pause and starts at elapsed zero before Ready and Fight', () => {

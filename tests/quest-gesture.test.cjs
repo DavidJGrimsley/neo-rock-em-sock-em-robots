@@ -1489,6 +1489,8 @@ test('Stage 06 QuestArenaSession requires physical hand exit after guard-exhaust
     cpuFirstDelay: 0.05,
     cpuRecovery: 1.5,
     guardPunchCost: 95,
+    punchDamage: 2,
+    uppercutDamage: 4,
     punchHitstop: 0,
     uppercutHitstop: 0,
     blockHitstop: 0,
@@ -1508,9 +1510,11 @@ test('Stage 06 QuestArenaSession requires physical hand exit after guard-exhaust
   }
   assert.equal(sawExhausted, true, 'CPU punches break guard into exhausted state');
 
-  // Keep hands stationary inside guard volume past guardRecovery (0.65s) + regen > guardMinimum -> must NOT auto-re-raise!
+  // Hands stay inside the guard volume through the 3.0s recharge delay and refill to 100.
+  // That is ~5.86s, up to 360 frames at 20ms. Guard must not auto-re-raise.
+  const fullGuardStamina = QUEST_ARENA_RULES.guardCapacity ?? ARENA_RULES.guardCapacity;
   let sawRecoveredStamina = false;
-  for (let i = 0; i < 120; i++) {
+  for (let i = 0; i < 360; i++) {
     ctx.feedHead([0, 1.5, 0], 180);
     pushGrip({ leftGripPos: [-0.15, 1.48, -0.3], rightGripPos: [0.15, 1.48, -0.3] });
     fc.stepFrame(20);
@@ -1518,7 +1522,8 @@ test('Stage 06 QuestArenaSession requires physical hand exit after guard-exhaust
     assert.equal(blue.guardHeld, false);
     if (
       blue.guardState === 'off' &&
-      blue.guardStamina >= ARENA_RULES.guardMinimum &&
+      blue.guardStamina === fullGuardStamina &&
+      !blue.staminaExhausted &&
       blue.guardRecoveryRemaining === 0
     ) {
       sawRecoveredStamina = true;
@@ -1889,6 +1894,258 @@ test('combat punch settle dispatches a fast follow-through without stealing uppe
   );
 });
 
+test('combat thresholds register scooping uppercuts without turning punches, guard raises, or ducks into uppercuts', () => {
+  const { QUEST_COMBAT_GESTURE_THRESHOLDS } = require('../src/features/quest-vr/quest-gesture.ts');
+  assert.equal(QUEST_COMBAT_GESTURE_THRESHOLDS.uppercutUpM, 0.08);
+  assert.equal(QUEST_COMBAT_GESTURE_THRESHOLDS.uppercutMinUpRatio, 0.6);
+  assert.equal(QUEST_COMBAT_GESTURE_THRESHOLDS.uppercutMaxLateralM, 0.3);
+  assert.equal(PROVISIONAL_QUEST_GESTURE_THRESHOLDS.uppercutUpM, 0.12);
+  assert.equal(PROVISIONAL_QUEST_GESTURE_THRESHOLDS.uppercutMinUpRatio, 1.2);
+  assert.equal(PROVISIONAL_QUEST_GESTURE_THRESHOLDS.uppercutMaxLateralM, 0.1);
+  assert.equal(QUEST_COMBAT_GESTURE_THRESHOLDS.punchForwardM, 0.14);
+  assert.equal(QUEST_COMBAT_GESTURE_THRESHOLDS.punchMaxUpRatio, 0.6);
+  assert.equal(QUEST_COMBAT_GESTURE_THRESHOLDS.punchMaxLateralM, 0.28);
+  assert.equal(ARENA_RULES.uppercutWindow, 0.45);
+  assert.equal(QUEST_ARENA_RULES.uppercutWindow, 2);
+
+  const head = { t: 0, position: [0, 1.5, 0], forward: [0, 0, -1], up: [0, 1, 0] };
+  const calibration = {
+    origin: [0, 1.5, 0],
+    yaw: 180,
+    posture: 'standing',
+    source: 'solo',
+    entry: 1,
+  };
+  const strikesOf = (rights, lefts) => {
+    const classifier = createQuestGestureClassifier({
+      poseSource: 'grip',
+      thresholds: QUEST_COMBAT_GESTURE_THRESHOLDS,
+      followLiveHead: true,
+      frame: { yaw: 180, origin: [0, 1.5, 0] },
+    });
+    const intents = [];
+    rights.forEach((right, index) => {
+      const ns = (index + 1) * 14 * 1_000_000;
+      intents.push(
+        ...classifier.push({
+          sample: makeGripCombatSample({
+            seq: 12000 + index,
+            capturedNs: ns,
+            leftGripPos: lefts?.[index] ?? [-0.24, 1.15, -0.04],
+            rightGripPos: right,
+          }),
+          status: 'live',
+          head: { ...head, t: index },
+          calibration,
+          nowNs: ns + 1_000_000,
+        })
+      );
+    });
+    return intents.filter((intent) => intent.type === 'punch' || intent.type === 'uppercut');
+  };
+  const line = (from, to, steps, hold = 2) => {
+    const points = [];
+    for (let i = 0; i <= steps; i += 1) points.push(lerp(from, to, i / steps));
+    for (let i = 0; i < hold; i += 1) points.push(to);
+    return points;
+  };
+
+  // 0.14 m up and 0.18 m forward. The old 1.0 ratio rejected this, and the punch gate rejected it too.
+  const scoop = strikesOf(line([0.16, 1.22, -0.12], [0.16, 1.36, -0.3], 5));
+  assert.equal(
+    scoop.some((intent) => intent.type === 'uppercut' && intent.hand === 'right'),
+    true
+  );
+  assert.equal(
+    scoop.some((intent) => intent.type === 'punch'),
+    false
+  );
+
+  // 0.09 m up is under the old 0.12 m bar and under punch travel.
+  const shortScoop = strikesOf(line([0.16, 1.22, -0.12], [0.16, 1.31, -0.17], 4));
+  assert.equal(
+    shortScoop.some((intent) => intent.type === 'uppercut' && intent.hand === 'right'),
+    true
+  );
+  assert.equal(
+    shortScoop.some((intent) => intent.type === 'punch'),
+    false
+  );
+
+  // Peak reversal of 0.04 m ends the excursion without a zero-speed hold.
+  const reversed = strikesOf([
+    [0.16, 1.2, -0.12],
+    [0.16, 1.24, -0.15],
+    [0.16, 1.28, -0.18],
+    [0.16, 1.3, -0.2],
+    [0.16, 1.26, -0.2],
+  ]);
+  assert.equal(
+    reversed.some((intent) => intent.type === 'uppercut' && intent.hand === 'right'),
+    true
+  );
+  assert.equal(
+    reversed.some((intent) => intent.type === 'punch'),
+    false
+  );
+
+  // Forward chamber, then two upward-dominant samples. Ratio at the crest stays under 0.6.
+  const velocityScoop = strikesOf([
+    [0.16, 1.2, -0.08],
+    [0.16, 1.2, -0.18],
+    [0.16, 1.2, -0.21],
+    [0.16, 1.255, -0.24],
+    [0.16, 1.31, -0.27],
+    [0.16, 1.315, -0.3],
+    [0.16, 1.315, -0.3],
+  ]);
+  assert.equal(
+    velocityScoop.some((intent) => intent.type === 'uppercut' && intent.hand === 'right'),
+    true,
+    'upward-dominant crest still uppercuts when forward travel wins the ratio'
+  );
+  assert.equal(
+    velocityScoop.some((intent) => intent.type === 'punch'),
+    false
+  );
+
+  const straight = strikesOf(line([0.16, 1.3, -0.08], [0.16, 1.32, -0.32], 4));
+  assert.equal(
+    straight.some((intent) => intent.type === 'punch' && intent.hand === 'right'),
+    true
+  );
+  assert.equal(
+    straight.some((intent) => intent.type === 'uppercut'),
+    false
+  );
+
+  // 0.09 m up against 0.24 m forward is a rising punch, not an uppercut.
+  const risingPunch = strikesOf(line([0.16, 1.22, -0.08], [0.16, 1.31, -0.32], 5));
+  assert.equal(
+    risingPunch.some((intent) => intent.type === 'punch' && intent.hand === 'right'),
+    true
+  );
+  assert.equal(
+    risingPunch.some((intent) => intent.type === 'uppercut'),
+    false
+  );
+
+  const guardClassifier = createQuestGestureClassifier({
+    poseSource: 'grip',
+    thresholds: QUEST_COMBAT_GESTURE_THRESHOLDS,
+    followLiveHead: true,
+    frame: { yaw: 180, origin: [0, 1.5, 0] },
+  });
+  const guardIntents = [];
+  const guardKeys = [
+    [
+      [-0.14, 1.15, -0.05],
+      [0.14, 1.15, -0.05],
+    ],
+    [
+      [-0.14, 1.28, -0.16],
+      [0.14, 1.28, -0.16],
+    ],
+    [
+      [-0.14, 1.38, -0.26],
+      [0.14, 1.38, -0.26],
+    ],
+    [
+      [-0.14, 1.38, -0.26],
+      [0.14, 1.38, -0.26],
+    ],
+    [
+      [-0.14, 1.38, -0.26],
+      [0.14, 1.38, -0.26],
+    ],
+    [
+      [-0.14, 1.38, -0.26],
+      [0.14, 1.38, -0.26],
+    ],
+    [
+      [-0.14, 1.38, -0.26],
+      [0.14, 1.38, -0.26],
+    ],
+    [
+      [-0.14, 1.38, -0.26],
+      [0.14, 1.38, -0.26],
+    ],
+  ];
+  guardKeys.forEach(([left, right], index) => {
+    const ns = (index + 1) * 14 * 1_000_000;
+    guardIntents.push(
+      ...guardClassifier.push({
+        sample: makeGripCombatSample({
+          seq: 13000 + index,
+          capturedNs: ns,
+          leftGripPos: left,
+          rightGripPos: right,
+        }),
+        status: 'live',
+        head: { ...head, t: index },
+        calibration,
+        nowNs: ns + 1_000_000,
+      })
+    );
+  });
+  assert.equal(
+    guardIntents.some((intent) => intent.type === 'punch' || intent.type === 'uppercut'),
+    false,
+    'chin-level guard raise does not strike'
+  );
+  assert.equal(guardClassifier.snapshot().guard, true);
+
+  const duckClassifier = createQuestGestureClassifier({
+    poseSource: 'grip',
+    thresholds: QUEST_COMBAT_GESTURE_THRESHOLDS,
+    followLiveHead: true,
+    frame: { yaw: 180, origin: [0, 1.5, 0] },
+  });
+  const duckIntents = [];
+  for (let index = 0; index < 4; index += 1) {
+    const ns = (index + 1) * 14 * 1_000_000;
+    duckIntents.push(
+      ...duckClassifier.push({
+        sample: makeGripCombatSample({
+          seq: 14000 + index,
+          capturedNs: ns,
+          leftGripPos: [-0.24, 1.15, -0.04],
+          rightGripPos: [0.16, 1.22, -0.12],
+        }),
+        status: 'live',
+        head: {
+          t: index,
+          position: [0, index === 0 ? 1.5 : 1.3, 0],
+          forward: [0, 0, -1],
+          up: [0, 1, 0],
+        },
+        calibration,
+        nowNs: ns + 1_000_000,
+      })
+    );
+  }
+  assert.equal(
+    duckIntents.some((intent) => intent.type === 'head' && intent.duck),
+    true
+  );
+  assert.equal(
+    duckIntents.some((intent) => intent.type === 'punch' || intent.type === 'uppercut'),
+    false
+  );
+
+  const wide = strikesOf(line([0.05, 1.22, -0.12], [0.33, 1.34, -0.2], 5));
+  assert.equal(
+    wide.some((intent) => intent.type === 'uppercut' && intent.hand === 'right'),
+    true,
+    '0.28 m of lateral travel still fits the widened uppercut'
+  );
+  const tooWide = strikesOf(line([0.05, 1.22, -0.12], [0.41, 1.34, -0.18], 5));
+  assert.equal(
+    tooWide.some((intent) => intent.type === 'uppercut' || intent.type === 'punch'),
+    false
+  );
+});
+
 test('QuestArenaSession dispatches targeted OpenXR haptics, live combatHud, dodge feedback, and handles haptic errors safely', () => {
   const hapticsLog = [];
   let shouldThrowHaptic = false;
@@ -2020,7 +2277,13 @@ test('QuestArenaSession dispatches targeted OpenXR haptics, live combatHud, dodg
     playerHealth: 70,
     opponentHealth: 0,
   });
-  assert.ok(presentingKo.ops.some((op) => op.op === 'text' && /KNOCKOUT/.test(op.text)));
+  assert.equal(presentingKo.heightPx, 260);
+  assert.ok(presentingKo.ops.some((op) => op.op === 'text' && op.text.includes('You')));
+  assert.ok(presentingKo.ops.some((op) => op.op === 'text' && op.text.includes('CPU')));
+  assert.equal(
+    presentingKo.ops.some((op) => op.op === 'text' && /KNOCKOUT/.test(op.text)),
+    false
+  );
   assert.equal(
     presentingKo.ops.some((op) => op.op === 'text' && /DRAW/.test(op.text)),
     false
@@ -2034,17 +2297,24 @@ test('QuestArenaSession dispatches targeted OpenXR haptics, live combatHud, dodg
     evadeStatus: 'armed',
     event: null,
   });
+  assert.equal(countdownHud.expanded, true);
+  assert.equal(countdownHud.heightPx, 1080);
   assert.ok(countdownHud.ops.some((op) => op.op === 'text' && /Round 1/.test(op.text)));
-  const countdownFallbackHud = buildQuestCombatHud({
+  const indicatorHud = buildQuestCombatHud({
     ...session.getSnapshot().combatHud,
-    stage: 'countdown',
-    evadeStatus: 'armed',
-    event: null,
-    roundNumber: undefined,
-    countdown: undefined,
-    announcement: null,
+    fightIndicatorsEnabled: true,
   });
-  assert.ok(countdownFallbackHud.ops.some((op) => op.op === 'text' && /GET READY/.test(op.text)));
+  assert.equal(indicatorHud.heightPx, 480);
+  assert.ok(indicatorHud.ops.length <= 160);
+  assert.ok(
+    indicatorHud.ops.some(
+      (op) =>
+        op.op === 'text' &&
+        /IN RANGE|STEP CLOSER|UPPERCUT READY|INCOMING ATTACK|WATCH THE WINDUP|DODGE READY|DODGE COOLDOWN|EVADING|RETURN TO CENTER|RESET DODGE|DODGE UNAVAILABLE|DASH READY \(A\)|GUARD UP|STAMINA RECHARGING/.test(
+          op.text
+        )
+    )
+  );
 
   // Haptic callback throwing must never crash session frame advance.
   shouldThrowHaptic = true;

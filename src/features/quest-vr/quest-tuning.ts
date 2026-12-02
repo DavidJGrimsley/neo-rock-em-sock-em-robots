@@ -11,14 +11,29 @@ import type { QuestCombatFeedbackEventKind } from './quest-combat-feedback.ts';
 
 export type QuestTurnMode = 'snap' | 'smooth';
 export type QuestMovementMode = 'view-relative' | 'opponent-relative';
+export type QuestMatchRounds = 1 | 3 | 5;
 
 export interface QuestMovementPreference {
   read(): unknown;
   write(mode: QuestMovementMode): void;
+  readRounds?(): unknown;
+  writeRounds?(rounds: QuestMatchRounds): void;
+  readFightIndicators?(): unknown;
+  writeFightIndicators?(enabled: boolean): void;
 }
 
 export function normalizeQuestMovementMode(value: unknown): QuestMovementMode {
   return value === 'opponent-relative' ? value : 'view-relative';
+}
+
+export function normalizeQuestMatchRounds(value: unknown): QuestMatchRounds {
+  if (value === 1 || value === 3 || value === 5) return value;
+  if (value === '1' || value === '3' || value === '5') return Number(value) as QuestMatchRounds;
+  return 3;
+}
+
+export function normalizeQuestFightIndicators(value: unknown): boolean {
+  return value === true || value === 'true' || value === 1 || value === '1';
 }
 
 export interface QuestUserSettings {
@@ -30,6 +45,8 @@ export interface QuestUserSettings {
   audioEnabled: boolean;
   musicVolume: number;
   sfxVolume: number;
+  rounds: QuestMatchRounds;
+  fightIndicatorsEnabled: boolean;
 }
 
 export const DEFAULT_QUEST_SETTINGS: QuestUserSettings = {
@@ -41,6 +58,8 @@ export const DEFAULT_QUEST_SETTINGS: QuestUserSettings = {
   audioEnabled: true,
   musicVolume: 0.32,
   sfxVolume: 0.95,
+  rounds: 3,
+  fightIndicatorsEnabled: false,
 };
 
 export const QUEST_TUNING = {
@@ -59,13 +78,16 @@ export const QUEST_TUNING = {
     maxSnapDeg: 45,
   },
 
-  // Top-of-view HUD in XR_REFERENCE_SPACE_TYPE_VIEW (raised, 16 deg pitch at 1.85 m).
+  // Top-of-view HUD in XR_REFERENCE_SPACE_TYPE_VIEW (raised, 16 deg pitch at 1.80 m).
   hud: {
-    position: [0, 0.56, -1.85] as const,
+    position: [0, 0.56, -1.8] as const,
     pitchDeg: 16,
-    widthM: 0.96,
-    heightM: 0.27,
+    widthM: 1.44,
+    heightM: 0.234,
   },
+
+  // Unified Quest stamina: equal block/dash cost, delayed recharge, lockout until 100%.
+  stamina: { blockAndDashCost: 30, regenDelaySeconds: 3.0, regenPerSecond: 35 },
 
   // Phase 1: Distinguishable hit reactions, poise bar, and anti-stunlock protection.
   hitReactions: {
@@ -106,7 +128,7 @@ export const QUEST_TUNING = {
     requireFov: true,
     fovHalfDeg: 68,
     turnDegPerSec: 180,
-    uppercutWindow: 1.4,
+    uppercutWindow: 2,
     reaction: 0.32,
     guardReaction: 0.18,
     rewardReaction: 0.28,
