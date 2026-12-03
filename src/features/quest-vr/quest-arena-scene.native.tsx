@@ -3044,7 +3044,7 @@ export default function QuestArenaScene() {
       questInputOptionNative()?.writeFightIndicators?.(enabled);
     } else if (action === 'back') session.back();
     else if (action === 'posture') questHeadTracker.cyclePosture();
-    else leave(session);
+    else if (action === 'exit' && current.page === 'menu') leave(session);
   };
 
   const ringOutOfBounds = tracker.outOfBounds;

@@ -118,8 +118,8 @@ test('menu pixels and controller frames describe the same buttons', () => {
 
   const pages = {
     menu: ['solo', 'tutorial', 'exit'],
-    ring: ['ready', 'back', 'exit'],
-    pause: ['resume', 'back', 'settings', 'exit'],
+    ring: ['ready', 'back'],
+    pause: ['resume', 'back', 'settings'],
     settings: [
       'music-volume',
       'sfx-volume',
@@ -129,7 +129,7 @@ test('menu pixels and controller frames describe the same buttons', () => {
       'fight-indicators',
       'pause-done',
     ],
-    result: ['ready', 'back', 'exit'],
+    result: ['ready', 'back'],
   };
   const seen = new Set();
   for (const page of Object.keys(pages)) {
@@ -139,7 +139,10 @@ test('menu pixels and controller frames describe the same buttons', () => {
         buttons.map((button) => button.action),
         pages[page]
       );
-      assert.equal(new Set(buttons.map((button) => button.y)).size, 2);
+      assert.equal(
+        new Set(buttons.map((button) => button.y)).size,
+        page === 'ring' || page === 'result' ? 1 : 2
+      );
       const postureButton = buttons.find((button) => button.action === 'posture');
       if (postureButton) {
         assert.equal(postureButton.label, posture === 'seated' ? 'Seated' : 'Standing');
@@ -309,12 +312,18 @@ test('menu pixels and controller frames describe the same buttons', () => {
     const built = buildQuestMenu('menu', sampleLines);
     assert.equal(built.lineCount, expectedLines);
     if (expectedLines > 0) {
-      const texts = built.ops.filter((op) => op.op === 'text' && op.align === 'center' && op.size === 36);
+      const texts = built.ops.filter(
+        (op) => op.op === 'text' && op.align === 'center' && op.size === 36
+      );
       const divider = built.ops.find((op) => op.op === 'roundRect' && op.color === '#334155');
       assert.equal(texts.length, expectedLines);
       assert.ok(divider);
       const lastBottom = texts.at(-1).y + 40;
-      assert.equal(divider.y - lastBottom, 28, `${expectedLines}-line divider clears last line by 28px`);
+      assert.equal(
+        divider.y - lastBottom,
+        28,
+        `${expectedLines}-line divider clears last line by 28px`
+      );
       assert.equal(built.buttons[0].y - (divider.y + divider.height), 24);
     }
   }

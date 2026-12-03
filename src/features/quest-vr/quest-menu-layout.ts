@@ -408,22 +408,22 @@ export function questMenuButtons(
               { action: 'resume' as const, label: 'Resume' },
               { action: 'back' as const, label: 'Menu' },
               { action: 'settings' as const, label: 'Options' },
-              { action: 'exit' as const, label: 'Exit' },
             ]
           : page === 'result'
             ? [
                 { action: 'ready' as const, label: 'Rematch', enabled: canRematch !== false },
                 { action: 'back' as const, label: 'Menu' },
-                { action: 'exit' as const, label: 'Exit' },
               ]
             : [
                 { action: 'ready' as const, label: acknowledged ? 'Set' : 'Ready' },
                 { action: 'back' as const, label: 'Back' },
-                { action: 'exit' as const, label: 'Exit' },
               ];
   // Settings is 4 + 3 so seven labels stay inside the 1216×432 card.
   const topCount = page === 'settings' ? 4 : 2;
   const { topRowY, bottomRowY } = buttonRowsY(hasMessages);
+  if (page === 'ring' || page === 'result') {
+    return placeRow(items, (topRowY + bottomRowY) / 2);
+  }
   return [
     ...placeRow(items.slice(0, topCount), topRowY),
     ...placeRow(items.slice(topCount), bottomRowY),

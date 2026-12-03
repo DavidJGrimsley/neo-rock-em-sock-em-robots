@@ -790,7 +790,7 @@ function panelNode(all) {
 }
 
 const MENU_LABELS = ['Solo', 'Tutorial', 'Exit'];
-const RING_LABELS = ['Ready', 'Back', 'Exit'];
+const RING_LABELS = ['Ready', 'Back'];
 const OPTIONS_LABELS = ['Options', 'Mode: Standing', 'Rounds', '1', '3', '5', 'Indicators: Off'];
 
 test('QuestArenaScene wires onCameraTransformUpdate, solo calibration, posture, packaged fonts, and visible={false} blue model', (t) => {
@@ -1190,9 +1190,11 @@ test('page changes move the layer, panel and targets together with no loading bl
   );
   assert.equal(fallbackQuads(frame.all).length, 0, 'no fallback block during navigation');
   assert.equal(withMaterial(frame.all, 'questMenuLayerMask').length, 1);
-  for (const action of ['ready', 'back', 'exit']) {
+  for (const action of ['ready', 'back']) {
     assert.ok(hitQuad(frame.all, action), `ring hit ${action}`);
   }
+  assert.equal(hitQuad(frame.all, 'exit'), undefined, 'ring has no Exit target');
+  assert.equal(panel.texts().includes('Exit'), false, 'ring does not draw Exit');
   for (const action of ['posture', 'rounds-1', 'rounds-3', 'rounds-5', 'fight-indicators']) {
     assert.equal(hitQuad(frame.all, action), undefined, `ring hides options hit ${action}`);
   }
@@ -1392,7 +1394,7 @@ test('only menu hit targets take rays: scenery, mask, labels and outline ignore 
       typeof n.type === 'string' &&
       (typeof n.props.onClickState === 'function' || typeof n.props.onHover === 'function')
   );
-  assert.deepEqual(interactive.map((n) => n.key).sort(), ['hit-back', 'hit-exit', 'hit-ready']);
+  assert.deepEqual(interactive.map((n) => n.key).sort(), ['hit-back', 'hit-ready']);
   for (const node of frame.all) {
     if (node.type === 'Viro3DObject')
       assert.equal(node.props.ignoreEventHandling, true, node.props.source);
@@ -1666,13 +1668,13 @@ test('QuestArenaScene aligns compositor & Viro fallback message cards, masks, ti
   // Viro fallback prepends the 2-line launcher notice ahead of the 2-line OOB warning (4 lines -> 0.525 m).
   assert.equal(backing.props.height, 0.525);
   const msgText = fallbackView.all.find(
-    (n) => n.type === 'ViroText' && typeof n.props.text === 'string' && /Outside bounds/.test(n.props.text)
+    (n) =>
+      n.type === 'ViroText' &&
+      typeof n.props.text === 'string' &&
+      /Outside bounds/.test(n.props.text)
   );
   assert.ok(msgText, 'Viro fallback renders message text');
-  const topButtonFrame = questMenuButtonFrame(
-    questMenuButtons('menu', { hasMessages: 4 })[0],
-    4
-  );
+  const topButtonFrame = questMenuButtonFrame(questMenuButtons('menu', { hasMessages: 4 })[0], 4);
   const topButtonTop = topButtonFrame.position[1] + topButtonFrame.height / 2;
   const textBottom = msgText.props.position[1] - (msgText.props.height * 0.02) / 2;
   assert.ok(textBottom > topButtonTop, 'fallback message stays above top button row');
@@ -1680,7 +1682,9 @@ test('QuestArenaScene aligns compositor & Viro fallback message cards, masks, ti
     (n) =>
       n.type === 'ViroNode' &&
       Array.isArray(n.props.position) &&
-      Math.abs(n.props.position[1] - (QUEST_TITLE_POSE.menu.position[1] + questMenuTitleShiftM('menu', 4))) < 1e-9
+      Math.abs(
+        n.props.position[1] - (QUEST_TITLE_POSE.menu.position[1] + questMenuTitleShiftM('menu', 4))
+      ) < 1e-9
   );
   assert.ok(fallbackTitleNode, 'Viro fallback raises menu title above expanded card');
   questMenuLayer.set('compositor');
