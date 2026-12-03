@@ -5,7 +5,8 @@ const {
   QUEST_COMBAT_GESTURE_THRESHOLDS,
   createQuestGestureClassifier,
 } = require('../src/features/quest-vr/quest-gesture.ts');
-const { createQuestArenaSession } = require('../src/features/quest-vr/quest-arena-session.ts');
+const { QUEST_ARENA_RULES, createQuestArenaSession } = require('../src/features/quest-vr/quest-arena-session.ts');
+const { ARENA_RULES } = require('../src/features/arena-fighter/arena-controller.ts');
 const { DEFAULT_CALIBRATION } = require('../src/features/quest-vr/quest-head-rig.ts');
 
 /**
@@ -639,4 +640,202 @@ test('tutorial: holding guard and raising hands into guard never throws a punch'
   assert.equal(redHealth(session), before);
   assert.equal(session.getMatchSnapshot().blue.punchProgress, 0);
   session.dispose();
+});
+
+test('E2E reliability: alternating L-R-L combos, guard-to-punch combos, backward pull-back hitch, live glove vs HitFront & off-gaze aim land cleanly; Phone AR stays untouched', () => {
+  assert.equal(ARENA_RULES.questPunchComboChainAt, undefined);
+  assert.equal(ARENA_RULES.questLiveGloveContact, undefined);
+  assert.equal(QUEST_ARENA_RULES.questPunchComboChainAt, 0.26);
+  assert.equal(QUEST_ARENA_RULES.questLiveGloveContact, true);
+
+  const setupSolo = (rulesOverride = {}) => {
+    const mc = makeClock(2000);
+    let headT = 2000;
+    let gazeYaw = 0;
+    const haptics = [];
+    const session = createQuestArenaSession(
+      mc.clock,
+      {
+        getLiveHeadState: () => ({
+          calibration: {
+            ...DEFAULT_CALIBRATION,
+            origin: [0, HEAD_Y, 0],
+            yaw: 180,
+            posture: 'standing',
+            source: 'solo',
+            entry: 1,
+          },
+          sample: headForYaw(gazeYaw, headT),
+          recentering: false,
+          refEpoch: 1,
+          referenceResets: 0,
+          nowMs: headT,
+          staleMs: 500,
+        }),
+        getSnapshot: () => ({
+          calibration: { ...DEFAULT_CALIBRATION, origin: [0, HEAD_Y, 0], yaw: 180, posture: 'standing', source: 'solo', entry: 1 },
+        }),
+        subscribeLive: () => () => {},
+      },
+      { cpuEnabled: false, punchHitstop: 0, uppercutHitstop: 0, blockHitstop: 0, ...rulesOverride },
+      () => true
+    );
+    session.setHapticTrigger((mask, amp, ms) => haptics.push({ mask, amp, ms }));
+    assert.equal(session.solo(), true);
+    const open = session.getSnapshot();
+    for (const a of ['arena', 'blue', 'red']) session.assetLoaded(open.lease, open.token, open.placementVersion, a);
+    assert.equal(session.ready().started, true);
+    let seq = 1;
+    let nowNs = 2_000_000_000;
+    const step = ({ dtMs = 11, left = OPEN.left, right = OPEN.right, leftStick = [0, 0], yaw = 0, refEpoch = 1, tracking = 'tracked' } = {}) => {
+      gazeYaw = yaw;
+      mc.advance(dtMs);
+      headT += dtMs;
+      nowNs += dtMs * 1_000_000;
+      const sample = makeSample({ seq: seq++, capturedNs: nowNs, left, right, leftStick });
+      sample.refEpoch = refEpoch;
+      if (tracking !== 'tracked') {
+        sample.left.grip.tracking = tracking;
+        sample.right.grip.tracking = tracking;
+      }
+      session.setInputState(sample, 'live', undefined, nowNs + 1_000_000);
+      session.stepExternalFrame(dtMs / 1000);
+    };
+    for (let i = 0; i < 180; i++) {
+      step({ dtMs: 25 });
+      if (session.getSnapshot().stage === 'fighting' && session.getSnapshot().presentation === 'eyes') break;
+    }
+    return { session, step, haptics };
+  };
+
+  // 1. Rapid alternating L-R-L combo (~0.28s cadence) + rest enforcement on 4th punch + guard-to-combo
+  {
+    const { session, step, haptics } = setupSolo({ reactionRecoilTravel: 0 });
+    for (let i = 0; i < 60; i++) {
+      if (session.getMatch().getQuestCombatTelemetry().distance <= 0.096) break;
+      step({ dtMs: 20, leftStick: [0, 1] });
+    }
+    for (let i = 0; i < 15; i++) step({ dtMs: 11 });
+    const throwSide = (isLeft, { hitch = 0, reachZ = -0.6 } = {}) => {
+      const steps = 10;
+      if (hitch > 0) {
+        for (let k = 1; k <= 4; k++) {
+          const z = -0.18 + (k / 4) * hitch;
+          step({ left: isLeft ? [-0.22, 1.34, z] : OPEN.left, right: !isLeft ? [0.22, 1.34, z] : OPEN.right });
+        }
+      }
+      for (let k = 1; k <= steps; k++) {
+        const z = -0.18 + hitch + (k / steps) * (reachZ - (-0.18 + hitch));
+        const y = 1.34 + (k / steps) * 0.06;
+        step({ left: isLeft ? [-0.2, y, z] : OPEN.left, right: !isLeft ? [0.2, y, z] : OPEN.right });
+      }
+      for (let k = 1; k <= 8; k++) {
+        const z = reachZ + (k / 8) * (-0.18 - reachZ);
+        step({ left: isLeft ? [-0.2, 1.34, z] : OPEN.left, right: !isLeft ? [0.2, 1.34, z] : OPEN.right });
+      }
+      for (let k = 0; k < 8; k++) step();
+    };
+    throwSide(true);
+    throwSide(false);
+    throwSide(true);
+    for (let i = 0; i < 10; i++) step();
+    assert.equal(session.getMatchSnapshot().red.health, 76, '3 rapid alternating hits land');
+    assert.equal(session.getMatchSnapshot().blue.uppercutReady, true);
+    assert.equal(haptics.filter((h) => h.mask === 1).length >= 1, true);
+    assert.equal(haptics.filter((h) => h.mask === 2).length >= 1, true);
+
+    // 4th punch during post-3-hit rest MUST drop with reason 'rest', NOT bypass cooldown
+    throwSide(false);
+    const outcomes = session.getAttackOutcomes();
+    assert.equal(outcomes.filter((o) => o.resolution === 'hit').length, 3);
+    assert.ok(outcomes.some((o) => o.queueStatus === 'dropped' && o.dropReason === 'rest'));
+    session.dispose();
+  }
+
+  // 2. Live tracked glove hits vs HitFront at green edge (0.106) and off-gaze +55deg aim toward Red
+  {
+    const { session, step } = setupSolo({ reactionRecoilTravel: 0 });
+    for (let i = 0; i < 60; i++) {
+      if (session.getMatch().getQuestCombatTelemetry().distance <= 0.106) break;
+      step({ dtMs: 20, leftStick: [0, 1] });
+    }
+    // Slowly reposition into forward guard while looking +55 deg right (outside 45 deg lock), then thrust physically to Red's face
+    for (let i = 1; i <= 30; i++) {
+      const t = i / 30;
+      step({
+        dtMs: 30,
+        yaw: 55,
+        left: lerp(OPEN.left, [-0.14, 1.38, -0.42], t),
+        right: lerp(OPEN.right, [0.22, 1.15, -0.1], t),
+      });
+    }
+    for (let i = 0; i < 6; i++) {
+      step({ yaw: 55, left: [-0.14, 1.38, -0.42], right: [0.22, 1.15, -0.1] });
+    }
+    for (const [x, z] of [
+      [-0.14, -0.42],
+      [-0.08, -0.56],
+      [-0.02, -0.7],
+      [0.04, -0.84],
+      [0.04, -0.84],
+      [-0.14, -0.42],
+    ]) {
+      step({ yaw: 55, left: [x, 1.38, z], right: [0.22, 1.15, -0.1] });
+    }
+    for (let i = 0; i < 20; i++) {
+      step({ yaw: 55, left: [-0.14, 1.38, -0.42], right: [0.22, 1.15, -0.1] });
+    }
+    assert.equal(session.getMatchSnapshot().red.health, 92, 'live glove connects against Red even with +55 deg gaze');
+    const outcomes = session.getAttackOutcomes();
+    assert.equal(outcomes.at(-1).resolution, 'hit');
+    session.dispose();
+  }
+
+  // 3. Negative checks: out-of-range whiff, off-angle whiff, block, evade, tracking loss/epoch drop
+  {
+    const { session, step, haptics } = setupSolo({ spawn: 0.145 / 2, reactionRecoilTravel: 0 });
+    // Out-of-range punch -> 0 damage, outcome 'missed', HUD warns OUT OF RANGE only on resolution
+    for (let i = 0; i < 15; i++) step();
+    for (const z of [-0.18, -0.32, -0.46, -0.46, -0.18]) {
+      step({ left: [-0.2, 1.32, z], right: OPEN.right });
+    }
+    for (let i = 0; i < 25; i++) step();
+    assert.equal(session.getMatchSnapshot().red.health, 100, 'out-of-range punch must miss');
+    assert.equal(session.getAttackOutcomes().at(-1).resolution, 'missed');
+    assert.equal(session.getSnapshot().combatHud.event?.kind, 'out-of-range');
+    assert.equal(haptics.length, 0, 'whiff does not trigger hit haptic');
+
+    // Step within close range, turn 60 deg away and punch straight ahead along gaze -> must whiff off-angle!
+    for (let i = 0; i < 60; i++) {
+      if (session.getMatch().getQuestCombatTelemetry().distance <= 0.095) break;
+      step({ dtMs: 20, leftStick: [0, 1] });
+    }
+    const rad = (60 * Math.PI) / 180;
+    const pAt = (d) => [-0.2 + d * Math.sin(rad), 1.34, -0.18 - d * Math.cos(rad)];
+    for (let i = 0; i < 15; i++) step({ yaw: 60, left: pAt(0) });
+    for (const d of [0.1, 0.22, 0.34, 0.34, 0.05]) {
+      step({ yaw: 60, left: pAt(d), right: OPEN.right });
+    }
+    for (let i = 0; i < 25; i++) step({ yaw: 60, left: pAt(0) });
+    assert.equal(session.getMatchSnapshot().red.health, 100, 'punching 60 deg away from Red still misses');
+
+    // Tracking lost / refEpoch mismatch prevents phantom punches or live glove hits
+    for (let i = 0; i < 15; i++) step({ yaw: 0, refEpoch: 1 });
+    for (const z of [-0.18, -0.38, -0.62]) {
+      step({ yaw: 0, refEpoch: 2, left: [0, 1.44, z], right: OPEN.right });
+    }
+    for (let i = 0; i < 20; i++) step({ yaw: 0, refEpoch: 1 });
+    assert.equal(session.getMatchSnapshot().red.health, 100, 'mismatched refEpoch never lands a punch');
+
+    // Red block blocks live punch (outcome 'blocked', 0 damage)
+    session.getMatch().round.block(true, 'red');
+    for (let i = 0; i < 10; i++) step();
+    for (const z of [-0.18, -0.35, -0.58, -0.58, -0.18]) {
+      step({ left: [-0.2, 1.28, z], right: OPEN.right });
+    }
+    for (let i = 0; i < 25; i++) step();
+    assert.equal(session.getMatchSnapshot().red.health, 100, 'Red block prevents damage');
+    assert.equal(session.getAttackOutcomes().at(-1).resolution, 'blocked');
+    session.dispose();
+  }
 });

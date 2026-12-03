@@ -14,7 +14,7 @@ import {
   pathTravel,
   type ArenaPoint,
 } from './arena-combat-motion.ts';
-import { sweptContact, type ContactPose } from './arena-contact.ts';
+import { sweptContact, sweptPointContact, type ContactPose } from './arena-contact.ts';
 import { arenaLinearMovement, arenaMovement } from './arena-movement.ts';
 
 // The manifest is the exported motion contract, not executable Unreal montage logic.
@@ -179,7 +179,38 @@ export const ARENA_RULES = {
 type ArenaRules = typeof ARENA_RULES & {
   questImmediateBlueContact?: boolean;
   cpuGuardHoldSeconds?: number;
+  questPunchComboChainAt?: number;
+  questLiveGloveContact?: boolean;
+  questGloveContactRadius?: number;
 };
+
+export type ArenaAttackQueueStatus = 'applied' | 'buffered' | 'dropped';
+export type ArenaAttackResolution =
+  'pending' | 'hit' | 'blocked' | 'guard-break' | 'evaded' | 'missed';
+export type ArenaAttackDropReason =
+  | 'inactive'
+  | 'guard-held'
+  | 'staggered'
+  | 'recovery'
+  | 'rest'
+  | 'uppercut-locked'
+  | 'buffer-full'
+  | 'interrupted'
+  | 'expired';
+export interface ArenaAttackOutcome {
+  id: number;
+  fighter: FighterId;
+  kind: AttackKind;
+  hand: 'L' | 'R' | null;
+  roundId: number;
+  timeSeconds: number;
+  distanceAtRequest: number;
+  queueStatus: ArenaAttackQueueStatus;
+  dropReason?: ArenaAttackDropReason;
+  resolution: ArenaAttackResolution;
+  resolutionTimeSeconds?: number;
+  distanceAtResolution?: number;
+}
 
 // GLB already rotates its source mesh into Y-up. Its base is at Y=-0.14273847.
 // Largest horizontal span=1.139190018m; the fighting floor is at about Y=-0.027.
@@ -243,6 +274,9 @@ interface Attack {
   step: number;
   direction: ArenaPoint;
   yaw: number;
+  outcomeId?: number;
+  immediateSwept?: boolean;
+  liveGloveCheckedNs?: number;
 }
 export type CpuAiState =
   | 'approach'
@@ -482,6 +516,16 @@ export class ArenaController {
   private guardMoveSeconds: Record<FighterId, number> = { blue: 0, red: 0 };
   private redLocoCandidate: string | null = null;
   private redLocoCandidateSeconds = 0;
+  private attackOutcomeSequence = 0;
+  private attackOutcomes: ArenaAttackOutcome[] = [];
+  private bufferedOutcomeId: Record<FighterId, number | null> = { blue: null, red: null };
+  private blueGloveTrack: Record<
+    'L' | 'R',
+    { point: [number, number, number]; capturedNs: number }[]
+  > = { L: [], R: [] };
+  private blueGloveRoundId = -1;
+  private blueGloveEpoch: number | null = null;
+  private blueGloveFloorNs: Record<'L' | 'R', number> = { L: 0, R: 0 };
   /** Quest-only. Phone AR leaves this undefined so attack clips stay on the stock names. */
   private questAttackClipSuffix?: string;
   /** Added only to Quest uppercut sweeps. Phone AR stays at `contactTolerance`. */
@@ -687,6 +731,7 @@ export class ArenaController {
     this.cpuAttackAt = null;
     this.resetCpuStateMachine();
     this.combatYaw = { blue: null, red: null };
+    this.clearQuestGlovePoses();
     this.publish();
     return true;
   };
@@ -723,6 +768,7 @@ export class ArenaController {
     this.cpuAttackAt = null;
     this.resetCpuStateMachine();
     this.combatYaw = { blue: null, red: null };
+    this.clearQuestGlovePoses();
     this.publish();
     return true;
   };
@@ -823,6 +869,70 @@ export class ArenaController {
   };
 
   takeEvadedHits = (id: FighterId = 'blue') => this.fighters[id].evadeHits.splice(0);
+
+  getAttackOutcomes = (sinceId = 0): ArenaAttackOutcome[] =>
+    this.attackOutcomes.filter((entry) => entry.id > sinceId).map((entry) => ({ ...entry }));
+
+  recordDroppedAttack = (
+    id: FighterId,
+    kind: AttackKind,
+    preferredHand: 'L' | 'R' | undefined,
+    reason?: ArenaAttackDropReason
+  ): ArenaAttackOutcome => {
+    const fighter = this.fighters[id];
+    const resolvedReason = reason ?? this.classifyDropReason(fighter, kind);
+    return this.recordAttackOutcome({
+      fighter: id,
+      kind,
+      hand: preferredHand ?? null,
+      roundId: this.roundId,
+      timeSeconds: this.clock,
+      distanceAtRequest: distance(this.fighters.blue, this.fighters.red),
+      queueStatus: 'dropped',
+      dropReason: resolvedReason,
+      resolution: 'missed',
+      resolutionTimeSeconds: this.clock,
+      distanceAtResolution: distance(this.fighters.blue, this.fighters.red),
+    });
+  };
+
+  recordQuestGlovePose = (
+    hand: 'L' | 'R',
+    point: readonly [number, number, number],
+    capturedNs: number,
+    roundId: number,
+    epoch: number | null
+  ) => {
+    if (
+      !this.rules.questLiveGloveContact ||
+      roundId !== this.roundId ||
+      epoch === null ||
+      !Number.isFinite(epoch) ||
+      !Number.isFinite(capturedNs) ||
+      !Number.isFinite(point[0]) ||
+      !Number.isFinite(point[1]) ||
+      !Number.isFinite(point[2])
+    ) {
+      return;
+    }
+    if (roundId !== this.blueGloveRoundId || epoch !== this.blueGloveEpoch) {
+      this.clearQuestGlovePoses();
+      this.blueGloveRoundId = roundId;
+      this.blueGloveEpoch = epoch;
+    }
+    const track = this.blueGloveTrack[hand];
+    const last = track.at(-1);
+    if (last && capturedNs < last.capturedNs) return;
+    track.push({ point: [point[0], point[1], point[2]], capturedNs });
+    if (track.length > 32) track.shift();
+  };
+
+  clearQuestGlovePoses = () => {
+    this.blueGloveTrack = { L: [], R: [] };
+    this.blueGloveRoundId = -1;
+    this.blueGloveEpoch = null;
+    this.blueGloveFloorNs = { L: 0, R: 0 };
+  };
 
   getQuestCombatTelemetry = (): QuestCombatTelemetry => {
     const blue = this.fighters.blue;
@@ -1275,18 +1385,18 @@ export class ArenaController {
       if (fighter.guardHeld && this.canRaiseGuard(fighter)) this.raiseGuard(fighter);
       if (fighter.counterpunchBuffered) {
         if (fighter.guardHeld || this.clock > fighter.counterpunchUntil + epsilon) {
-          fighter.buffered = null;
-          fighter.bufferedHand = null;
-          fighter.counterpunchBuffered = false;
+          this.dropBuffered(id, fighter.guardHeld ? 'guard-held' : 'expired');
         } else if (
           this.clock + epsilon >= fighter.punchReadyAt &&
           ['idle', 'walk'].includes(fighter.mode)
         ) {
           const nextHand = fighter.bufferedHand ?? undefined;
+          const nextOutcomeId = this.bufferedOutcomeId[id] ?? undefined;
           fighter.buffered = null;
           fighter.bufferedHand = null;
           fighter.counterpunchBuffered = false;
-          this.startAttack(id, 'punch', nextHand);
+          this.bufferedOutcomeId[id] = null;
+          this.startAttack(id, 'punch', nextHand, nextOutcomeId);
         }
       }
     }
@@ -1305,6 +1415,7 @@ export class ArenaController {
       recovery: number;
       blocked: boolean;
       point: { x: number; y: number; z: number };
+      outcomeId?: number;
     }[] = [];
     for (const id of ids) {
       const fighter = this.fighters[id];
@@ -1321,39 +1432,65 @@ export class ArenaController {
       const activeEnd =
         attack.kind === 'punch' ? this.rules.punchActiveEnd : this.rules.uppercutActiveEnd;
       const immediate = this.rules.questImmediateBlueContact && id === 'blue';
-      if (!attack.hitChecked && (immediate || attack.elapsed + epsilon >= attack.hitAt)) {
+      const allowInitialImmediate = immediate && !attack.immediateSwept;
+      const allowUppercutImmediate = immediate && attack.kind === 'uppercut';
+      const useFullImmediatePose = allowInitialImmediate || allowUppercutImmediate;
+      const allowStockWindow = useFullImmediatePose || attack.elapsed + epsilon >= attack.hitAt;
+      const allowLiveGlove =
+        id === 'blue' &&
+        this.rules.questLiveGloveContact === true &&
+        attack.elapsed + epsilon <= Math.min(activeEnd, 0.22);
+      if (!attack.hitChecked && (allowStockWindow || allowLiveGlove)) {
         const defender = id === 'blue' ? 'red' : 'blue';
-        const after = this.contactPose(id);
-        const before =
-          posesBefore[id].clip === after.clip
-            ? posesBefore[id]
-            : { ...after, elapsed: Math.max(0, attack.elapsed - dt) };
-        const sweepClip = this.collisionClipForAttack(attack);
-        // Sample the whole authored extension at the fighters' current positions.
-        const sweepAfter = immediate
-          ? { ...after, clip: sweepClip, elapsed: activeEnd, yaw: attack.yaw }
-          : { ...after, clip: sweepClip };
-        const sweepBefore = immediate
-          ? { ...sweepAfter, elapsed: attack.hitAt }
-          : { ...before, clip: sweepClip };
-        const defenderPose = this.contactPose(defender);
+        const defenderCanBeHit = canFighterBeHit(this.fighters[defender].mode);
         const contactTolerance =
           this.rules.contactTolerance +
           (attack.kind === 'uppercut' ? this.uppercutContactPadding : 0);
-        const point = canFighterBeHit(this.fighters[defender].mode)
-          ? sweptContact(
-              sweepBefore,
-              sweepAfter,
-              immediate ? defenderPose : posesBefore[defender],
-              defenderPose,
-              immediate ? attack.hitAt : Math.max(attack.hitAt, attack.elapsed - dt),
-              immediate ? activeEnd : Math.min(activeEnd, attack.elapsed),
-              attack.hand,
-              contactTolerance
-            )
-          : null;
+        const defenderPose = this.contactPose(defender);
+        let point: { x: number; y: number; z: number } | null = null;
+        if (defenderCanBeHit && allowStockWindow) {
+          const after = this.contactPose(id);
+          const before =
+            posesBefore[id].clip === after.clip
+              ? posesBefore[id]
+              : { ...after, elapsed: Math.max(0, attack.elapsed - dt) };
+          const sweepClip = this.collisionClipForAttack(attack);
+          // On immediate tick 1 (and throughout an uppercut lunge), sweep the authored
+          // extension at current fighter positions; later punch ticks never extend static misses.
+          const sweepAfter = useFullImmediatePose
+            ? { ...after, clip: sweepClip, elapsed: activeEnd, yaw: attack.yaw }
+            : { ...after, clip: sweepClip };
+          const sweepBefore = useFullImmediatePose
+            ? { ...sweepAfter, elapsed: attack.hitAt }
+            : { ...before, clip: sweepClip };
+          point = sweptContact(
+            sweepBefore,
+            sweepAfter,
+            useFullImmediatePose ? defenderPose : posesBefore[defender],
+            defenderPose,
+            useFullImmediatePose ? attack.hitAt : Math.max(attack.hitAt, attack.elapsed - dt),
+            useFullImmediatePose ? activeEnd : Math.min(activeEnd, attack.elapsed),
+            attack.hand,
+            contactTolerance
+          );
+          if (allowInitialImmediate) attack.immediateSwept = true;
+        }
+        if (!point && defenderCanBeHit && allowLiveGlove) {
+          point = this.checkBlueLiveGloveContact(
+            attack,
+            posesBefore[defender],
+            defenderPose,
+            contactTolerance
+          );
+        }
         if (point) {
           attack.hitChecked = true;
+          if (id === 'blue') {
+            this.blueGloveFloorNs[attack.hand] = Math.max(
+              this.blueGloveFloorNs[attack.hand],
+              this.latestBlueGloveNs(attack.hand)
+            );
+          }
           if (attack.kind === 'punch' && this.isEvading(defender)) {
             this.fighters[defender].evadeHits.push({
               id: ++this.evadeSequence,
@@ -1361,6 +1498,7 @@ export class ArenaController {
               kind: attack.kind,
               hand: attack.hand,
             });
+            this.resolveOutcome(attack.outcomeId, 'evaded');
             if (this.rules.combatFeelEnabled) {
               this.fighters[defender].dodgeCounterUntil =
                 this.clock + this.rules.dodgeCounterWindow;
@@ -1371,6 +1509,7 @@ export class ArenaController {
               defender,
               kind: attack.kind,
               hand: attack.hand,
+              outcomeId: attack.outcomeId,
               point,
               recovery: Math.max(0, attack.duration - attack.elapsed),
               blocked:
@@ -1385,11 +1524,15 @@ export class ArenaController {
             });
           }
         } else {
-          // An immediate uppercut can close the gap on later steps of its lunge.
-          const canRetry =
-            !immediate ||
-            (attack.kind === 'uppercut' && attack.elapsed + epsilon < this.rules.uppercutStepEnd);
-          if (!canRetry || attack.elapsed + epsilon >= activeEnd) attack.hitChecked = true;
+          const movingLiveGlove = allowLiveGlove && this.hasBlueLiveGloveMotion(attack);
+          const uppercutRetry =
+            attack.kind === 'uppercut' && attack.elapsed + epsilon < this.rules.uppercutStepEnd;
+          const canRetry = !immediate
+            ? attack.elapsed + epsilon < activeEnd
+            : uppercutRetry || (attack.kind === 'punch' && movingLiveGlove);
+          if (!canRetry || attack.elapsed + epsilon >= activeEnd) {
+            this.finalizeAttackMiss(id, attack);
+          }
         }
       }
     }
@@ -1421,6 +1564,7 @@ export class ArenaController {
           staggerDuration: broken ? fighter.guardRecoveryRemaining : 0,
           clip: fighter.clip,
         };
+        this.resolveOutcome(hit.outcomeId, broken ? 'guard-break' : 'blocked');
         this.impactPauseRemaining = Math.max(this.impactPauseRemaining, this.rules.blockHitstop);
         continue;
       }
@@ -1430,10 +1574,9 @@ export class ArenaController {
           fighter,
           hit.kind === 'punch' ? this.rules.punchDamage : this.rules.uppercutDamage
         );
+        if (fighter.attack) this.finalizeAttackMiss(hit.defender, fighter.attack);
         fighter.attack = null;
-        fighter.buffered = null;
-        fighter.bufferedHand = null;
-        fighter.counterpunchBuffered = false;
+        this.dropBuffered(hit.defender, 'interrupted');
         this.clearReward(fighter);
         fighter.impact = {
           id: ++this.impactSequence,
@@ -1442,6 +1585,7 @@ export class ArenaController {
           ...hit.point,
           outcome: 'hit',
         };
+        this.resolveOutcome(hit.outcomeId, 'hit');
         if (hit.kind === 'uppercut') fighter.guardHeld = false;
         fighter.guardState = 'off';
         fighter.guardElapsed = 0;
@@ -1526,6 +1670,7 @@ export class ArenaController {
           staggerDuration: 0,
           clip: fighter.clip,
         };
+        this.resolveOutcome(hit.outcomeId, 'hit');
         this.impactPauseRemaining = Math.max(
           this.impactPauseRemaining,
           this.rules.punchHitstop * 0.7
@@ -1561,10 +1706,9 @@ export class ArenaController {
               ? 'HitFrontFast'
               : 'HitLeft';
 
+      if (fighter.attack) this.finalizeAttackMiss(hit.defender, fighter.attack);
       fighter.attack = null;
-      fighter.buffered = null;
-      fighter.bufferedHand = null;
-      fighter.counterpunchBuffered = false;
+      this.dropBuffered(hit.defender, 'interrupted');
       this.clearReward(fighter);
       fighter.impact = {
         id: ++this.impactSequence,
@@ -1578,6 +1722,7 @@ export class ArenaController {
         staggerDuration: stunDuration,
         clip: directionalClip,
       };
+      this.resolveOutcome(hit.outcomeId, 'hit');
       fighter.lightHitReaction = !heavyStagger && !mediumHit;
       if (hit.kind === 'uppercut') fighter.guardHeld = false;
       fighter.guardState = 'off';
@@ -1651,8 +1796,7 @@ export class ArenaController {
         attacker.uppercutWindowUntil = this.clock + hit.recovery + this.rules.uppercutWindow;
         attacker.punchRestUntil = this.clock + hit.recovery + this.rules.punchRest;
         if (attacker.buffered === 'punch') {
-          attacker.buffered = null;
-          attacker.bufferedHand = null;
+          this.dropBuffered(hit.attacker, 'rest');
         }
       }
     }
@@ -1661,17 +1805,33 @@ export class ArenaController {
     } else {
       for (const id of ids) {
         const fighter = this.fighters[id];
-        if (fighter.attack && fighter.attack.elapsed + epsilon >= fighter.attack.duration) {
+        const chainAt = this.rules.questPunchComboChainAt;
+        const canChainBuffered =
+          id === 'blue' &&
+          chainAt !== undefined &&
+          fighter.attack !== null &&
+          fighter.attack.kind === 'punch' &&
+          (fighter.buffered === 'punch' || fighter.buffered === 'uppercut') &&
+          fighter.attack.elapsed + epsilon >= chainAt &&
+          (fighter.attack.hitChecked ||
+            fighter.attack.elapsed + epsilon >= Math.min(this.rules.punchActiveEnd, chainAt));
+        if (
+          fighter.attack &&
+          (fighter.attack.elapsed + epsilon >= fighter.attack.duration || canChainBuffered)
+        ) {
+          this.finalizeAttackMiss(id, fighter.attack);
           const next = fighter.buffered;
           const nextHand = fighter.bufferedHand ?? undefined;
+          const nextOutcomeId = this.bufferedOutcomeId[id] ?? undefined;
           fighter.attack = null;
           fighter.buffered = null;
           fighter.bufferedHand = null;
+          this.bufferedOutcomeId[id] = null;
           this.setAnimation(fighter, 'idle', 'IdleAggro');
           if (id === 'red') this.recoverCPU();
           // A buffered Uppercut already consumed its earned opportunity.
           if (next === 'jump-back') this.jumpBack(id);
-          else if (next) this.startAttack(id, next, nextHand);
+          else if (next) this.startAttack(id, next, nextHand, nextOutcomeId);
         } else if (fighter.mode === 'launch') {
           this.advanceLaunch(fighter, false);
         } else if (
@@ -1791,10 +1951,9 @@ export class ArenaController {
   private clearInput() {
     this.clearHeldMovement();
     this.redRecoil = null;
+    this.clearQuestGlovePoses();
     ids.forEach((id) => {
-      this.fighters[id].buffered = null;
-      this.fighters[id].bufferedHand = null;
-      this.fighters[id].counterpunchBuffered = false;
+      this.dropBuffered(id, 'interrupted');
       this.fighters[id].dash = null;
       this.fighters[id].evadingPose = false;
       this.fighters[id].evadeOutOfBounds = false;
@@ -1812,6 +1971,7 @@ export class ArenaController {
     }
     for (const id of ids) {
       const fighter = this.fighters[id];
+      if (fighter.attack) this.finalizeAttackMiss(id, fighter.attack);
       fighter.attack = null;
       fighter.staggerUntil = 0;
       fighter.punchReadyAt = 0;
@@ -1854,30 +2014,221 @@ export class ArenaController {
     );
   }
   private requestAttack(id: FighterId, kind: AttackKind, preferredHand?: 'L' | 'R') {
-    if (this.phase !== 'fighting' || !this.prerequisites()) return false;
     const safeHand = preferredHand === 'L' || preferredHand === 'R' ? preferredHand : undefined;
     const fighter = this.fighters[id];
-    if (!this.canAcceptAttack(fighter, kind)) return false;
+    if (
+      this.phase !== 'fighting' ||
+      !this.prerequisites() ||
+      !this.canAcceptAttack(fighter, kind)
+    ) {
+      this.recordDroppedAttack(id, kind, safeHand);
+      return false;
+    }
     if (kind === 'punch' && this.clock + epsilon < fighter.punchReadyAt) {
+      const entry = this.recordAttackOutcome({
+        fighter: id,
+        kind,
+        hand: safeHand ?? null,
+        roundId: this.roundId,
+        timeSeconds: this.clock,
+        distanceAtRequest: distance(this.fighters.blue, this.fighters.red),
+        queueStatus: 'buffered',
+        resolution: 'pending',
+      });
       fighter.buffered = 'punch';
       fighter.bufferedHand = safeHand ?? null;
       fighter.counterpunchBuffered = true;
       fighter.counterpunchUntil = fighter.punchReadyAt + this.rules.counterpunchBuffer;
+      this.bufferedOutcomeId[id] = entry.id;
       this.publish();
       return true;
     }
-    if (fighter.attack || fighter.mode === 'guard-exit') {
-      if (fighter.buffered && !(kind === 'uppercut' && fighter.buffered === 'punch')) return false;
+    const chainAt = this.rules.questPunchComboChainAt;
+    const canChainNow =
+      id === 'blue' &&
+      chainAt !== undefined &&
+      fighter.attack !== null &&
+      fighter.attack.kind === 'punch' &&
+      !fighter.buffered &&
+      fighter.attack.elapsed + epsilon >= chainAt &&
+      (fighter.attack.hitChecked ||
+        fighter.attack.elapsed + epsilon >= Math.min(this.rules.punchActiveEnd, chainAt));
+    if (canChainNow && fighter.attack) {
+      this.finalizeAttackMiss(id, fighter.attack);
+      fighter.attack = null;
+      this.setAnimation(fighter, 'idle', 'IdleAggro');
+    } else if (fighter.attack || fighter.mode === 'guard-exit') {
+      if (fighter.buffered && !(kind === 'uppercut' && fighter.buffered === 'punch')) {
+        this.recordDroppedAttack(id, kind, safeHand, 'buffer-full');
+        return false;
+      }
+      if (kind === 'uppercut' && fighter.buffered === 'punch') {
+        this.dropBuffered(id, 'interrupted');
+      }
+      const entry = this.recordAttackOutcome({
+        fighter: id,
+        kind,
+        hand: safeHand ?? null,
+        roundId: this.roundId,
+        timeSeconds: this.clock,
+        distanceAtRequest: distance(this.fighters.blue, this.fighters.red),
+        queueStatus: 'buffered',
+        resolution: 'pending',
+      });
       fighter.buffered = kind;
       fighter.bufferedHand = safeHand ?? null;
+      this.bufferedOutcomeId[id] = entry.id;
       if (kind === 'uppercut') this.clearReward(fighter);
       this.publish();
       return true;
     }
     if (kind === 'uppercut') this.clearReward(fighter);
-    this.startAttack(id, kind, safeHand);
+    const entry = this.recordAttackOutcome({
+      fighter: id,
+      kind,
+      hand: safeHand ?? null,
+      roundId: this.roundId,
+      timeSeconds: this.clock,
+      distanceAtRequest: distance(this.fighters.blue, this.fighters.red),
+      queueStatus: 'applied',
+      resolution: 'pending',
+    });
+    this.startAttack(id, kind, safeHand, entry.id);
     this.publish();
     return true;
+  }
+  private classifyDropReason(fighter: Fighter, kind: AttackKind): ArenaAttackDropReason {
+    if (this.phase !== 'fighting' || !this.prerequisites()) return 'inactive';
+    if (kind === 'uppercut' && !this.uppercutReady(fighter)) return 'uppercut-locked';
+    if (fighter.guardHeld) return 'guard-held';
+    const lightHitCancel = this.isLightHitReaction(fighter);
+    const bufferingCounter =
+      kind === 'punch' &&
+      lightHitCancel &&
+      this.clock + epsilon >= fighter.punchReadyAt - this.rules.counterpunchBuffer;
+    if (!canFighterAttack(fighter.mode) && !bufferingCounter) return 'staggered';
+    if (kind === 'punch') {
+      if (this.clock + epsilon < fighter.punchRestUntil) return 'rest';
+      if (this.clock + epsilon < fighter.punchReadyAt - this.rules.counterpunchBuffer) {
+        return 'recovery';
+      }
+    }
+    return 'buffer-full';
+  }
+  private recordAttackOutcome(entry: Omit<ArenaAttackOutcome, 'id'>): ArenaAttackOutcome {
+    const item: ArenaAttackOutcome = { id: ++this.attackOutcomeSequence, ...entry };
+    this.attackOutcomes.push(item);
+    if (this.attackOutcomes.length > 32) this.attackOutcomes.shift();
+    return item;
+  }
+  private resolveOutcome(
+    outcomeId: number | null | undefined,
+    resolution: ArenaAttackResolution,
+    dropReason?: ArenaAttackDropReason
+  ) {
+    if (typeof outcomeId !== 'number') return;
+    const item = this.attackOutcomes.find((entry) => entry.id === outcomeId);
+    if (!item || item.resolution !== 'pending') return;
+    item.resolution = resolution;
+    item.resolutionTimeSeconds = this.clock;
+    item.distanceAtResolution = distance(this.fighters.blue, this.fighters.red);
+    if (dropReason) {
+      item.queueStatus = 'dropped';
+      item.dropReason = dropReason;
+    }
+  }
+  private dropBuffered(id: FighterId, reason: ArenaAttackDropReason) {
+    const fighter = this.fighters[id];
+    const outcomeId = this.bufferedOutcomeId[id];
+    if (fighter.buffered === 'punch' || fighter.buffered === 'uppercut') {
+      this.resolveOutcome(outcomeId, 'missed', reason);
+    }
+    fighter.buffered = null;
+    fighter.bufferedHand = null;
+    fighter.counterpunchBuffered = false;
+    this.bufferedOutcomeId[id] = null;
+  }
+  private finalizeAttackMiss(id: FighterId, attack: Attack) {
+    if (attack.hitChecked) return;
+    attack.hitChecked = true;
+    this.resolveOutcome(attack.outcomeId, 'missed');
+    if (id === 'blue') {
+      this.blueGloveFloorNs[attack.hand] = Math.max(
+        this.blueGloveFloorNs[attack.hand],
+        this.latestBlueGloveNs(attack.hand)
+      );
+    }
+  }
+  private latestBlueGloveNs(hand: 'L' | 'R'): number {
+    return this.blueGloveTrack[hand].at(-1)?.capturedNs ?? 0;
+  }
+  private hasBlueLiveGloveMotion(attack: Attack): boolean {
+    if (this.blueGloveRoundId !== this.roundId || this.blueGloveEpoch === null) return false;
+    const track = this.blueGloveTrack[attack.hand];
+    if (track.length < 2) return false;
+    const latest = track[track.length - 1];
+    const recentFloor = Math.max(
+      this.blueGloveFloorNs[attack.hand],
+      latest.capturedNs - 60_000_000
+    );
+    let firstPoint = track[track.length - 2].point;
+    for (let i = track.length - 2; i >= 0; i--) {
+      if (track[i].capturedNs >= recentFloor) firstPoint = track[i].point;
+      else break;
+    }
+    const moveDist = Math.hypot(
+      latest.point[0] - firstPoint[0],
+      latest.point[1] - firstPoint[1],
+      latest.point[2] - firstPoint[2]
+    );
+    return moveDist > 0.0015;
+  }
+  private checkBlueLiveGloveContact(
+    attack: Attack,
+    defenderBefore: ContactPose,
+    defenderAfter: ContactPose,
+    contactTolerance: number
+  ): { x: number; y: number; z: number } | null {
+    if (this.blueGloveRoundId !== this.roundId || this.blueGloveEpoch === null) {
+      return null;
+    }
+    const track = this.blueGloveTrack[attack.hand];
+    if (track.length === 0) return null;
+    const latestNs = track[track.length - 1].capturedNs;
+    const defaultWindowFloor = latestNs - 160_000_000;
+    const startNs =
+      attack.liveGloveCheckedNs !== undefined
+        ? Math.max(this.blueGloveFloorNs[attack.hand], attack.liveGloveCheckedNs)
+        : Math.max(this.blueGloveFloorNs[attack.hand], defaultWindowFloor);
+    const points = track.filter(
+      (s) => s.capturedNs >= startNs && latestNs - s.capturedNs <= 260_000_000
+    );
+    attack.liveGloveCheckedNs = latestNs;
+    if (points.length === 0) return null;
+    const r = this.rules.questGloveContactRadius ?? 0.0125;
+    const half: [number, number, number] = [r, r, r];
+    if (points.length === 1) {
+      return sweptPointContact(
+        points[0].point,
+        points[0].point,
+        defenderBefore,
+        defenderAfter,
+        half,
+        contactTolerance
+      );
+    }
+    for (let i = 1; i < points.length; i++) {
+      const hit = sweptPointContact(
+        points[i - 1].point,
+        points[i].point,
+        defenderBefore,
+        defenderAfter,
+        half,
+        contactTolerance
+      );
+      if (hit) return hit;
+    }
+    return null;
   }
   private canAcceptAttack(f: Fighter, kind: AttackKind) {
     const lightHitCancel = this.isLightHitReaction(f);
@@ -1895,7 +2246,12 @@ export class ArenaController {
       return false;
     return !f.buffered || (kind === 'uppercut' && f.buffered === 'punch');
   }
-  private startAttack(id: FighterId, kind: AttackKind, preferredHand?: 'L' | 'R') {
+  private startAttack(
+    id: FighterId,
+    kind: AttackKind,
+    preferredHand?: 'L' | 'R',
+    outcomeId?: number
+  ) {
     const fighter = this.fighters[id];
     fighter.counterpunchBuffered = false;
     fighter.counterpunchUntil = 0;
@@ -1920,6 +2276,10 @@ export class ArenaController {
     const clip = this.questAttackClipSuffix === '_Q' ? `${stock}_Q` : stock;
     const timing = attackTimings.get(clip) ?? attackTiming(stock);
     const yaw = this.effectiveCombatYaw(id);
+    if (outcomeId !== undefined) {
+      const outcome = this.attackOutcomes.find((entry) => entry.id === outcomeId);
+      if (outcome && !outcome.hand) outcome.hand = hand;
+    }
     fighter.attack = {
       kind,
       elapsed: 0,
@@ -1930,6 +2290,7 @@ export class ArenaController {
       step: 0,
       direction: forward(yaw),
       yaw,
+      outcomeId,
     };
     this.setAnimation(fighter, 'attack', clip, true);
   }
@@ -2284,14 +2645,19 @@ export class ArenaController {
         f.guardState = 'off';
         const next = f.buffered;
         const nextHand = f.bufferedHand ?? undefined;
+        const nextOutcomeId = this.bufferedOutcomeId[id] ?? undefined;
         f.buffered = null;
         f.bufferedHand = null;
+        this.bufferedOutcomeId[id] = null;
         this.setAnimation(f, 'idle', 'IdleAggro');
         if (next === 'jump-back') this.jumpBack(id);
         else if (next === 'punch' && this.clock + epsilon < f.punchReadyAt) {
           f.buffered = 'punch';
           f.bufferedHand = nextHand ?? null;
-        } else if (next) this.startAttack(id, next, nextHand);
+          f.counterpunchBuffered = true;
+          f.counterpunchUntil = f.punchReadyAt + this.rules.counterpunchBuffer;
+          this.bufferedOutcomeId[id] = nextOutcomeId ?? null;
+        } else if (next) this.startAttack(id, next, nextHand, nextOutcomeId);
       }
     } else if (f.mode === 'guard-break' && f.guardRecoveryRemaining <= epsilon) {
       f.guardState = 'off';
@@ -2737,6 +3103,7 @@ export class ArenaController {
     this.clearInput();
     for (const id of ids) {
       const fighter = this.fighters[id];
+      if (fighter.attack) this.finalizeAttackMiss(id, fighter.attack);
       fighter.attack = null;
       this.clearReward(fighter);
       fighter.guardHeld = false;

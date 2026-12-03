@@ -11,6 +11,7 @@ import {
   type CombatCommand,
   type FighterTransform,
   type ArenaImpact,
+  type ArenaAttackOutcome,
 } from './arena-controller.ts';
 import { ArenaPresentation, type Knockout } from './arena-presentation.ts';
 import { interpolateYaw } from './arena-combat-motion.ts';
@@ -246,6 +247,22 @@ export class ArenaMatch {
   }
   takeEvadedHits() {
     return this.round.takeEvadedHits(this.localFighter);
+  }
+  getAttackOutcomes(sinceId = 0): ArenaAttackOutcome[] {
+    return this.round.getAttackOutcomes(sinceId);
+  }
+  recordQuestGlovePose(
+    hand: 'L' | 'R',
+    point: readonly [number, number, number],
+    capturedNs: number,
+    roundId = this.snapshot.roundId,
+    epoch: number | null = null
+  ) {
+    if (this.mode !== 'solo' || roundId !== this.snapshot.roundId) return;
+    this.round.recordQuestGlovePose(hand, point, capturedNs, roundId, epoch);
+  }
+  clearQuestGlovePoses() {
+    this.round.clearQuestGlovePoses();
   }
   getQuestCombatTelemetry() {
     return this.round.getQuestCombatTelemetry();
@@ -611,15 +628,45 @@ export class ArenaMatch {
     if (
       (kind === 'punch' || kind === 'uppercut') &&
       ((!(kind === 'punch' ? f.canPunch : f.canUppercut) && !lowering) || projectedHeld)
-    )
+    ) {
+      this.round.recordDroppedAttack(this.localFighter, kind, preferredHand);
       return false;
-    if (kind === 'uppercut' && (!f.uppercutReady || queued.some((c) => c.kind === 'uppercut')))
+    }
+    if (kind === 'uppercut' && (!f.uppercutReady || queued.some((c) => c.kind === 'uppercut'))) {
+      this.round.recordDroppedAttack(
+        this.localFighter,
+        kind,
+        preferredHand,
+        !f.uppercutReady ? 'uppercut-locked' : 'buffer-full'
+      );
       return false;
-    if (kind === 'punch' && f.punchRecoveryRemaining > 0 && queued.some((c) => c.kind === 'punch'))
+    }
+    const queuedAttacks = queued.filter((c) => c.kind === 'punch' || c.kind === 'uppercut');
+    if (
+      kind === 'punch' &&
+      f.punchRecoveryRemaining > 0 &&
+      queued.some((c) => c.kind === 'punch')
+    ) {
+      this.round.recordDroppedAttack(this.localFighter, kind, preferredHand, 'buffer-full');
       return false;
+    }
+    if (
+      kind === 'punch' &&
+      queuedAttacks.length >= (f.mode === 'attack' || f.mode === 'guard-exit' || lowering ? 1 : 2)
+    ) {
+      this.round.recordDroppedAttack(this.localFighter, kind, preferredHand, 'buffer-full');
+      return false;
+    }
     // Lowering projection must still respect independent recovery and string rest.
-    if (kind === 'punch' && (f.punchRestRemaining > 0 || f.punchRecoveryRemaining > 0.15))
+    if (kind === 'punch' && (f.punchRestRemaining > 0 || f.punchRecoveryRemaining > 0.15)) {
+      this.round.recordDroppedAttack(
+        this.localFighter,
+        kind,
+        preferredHand,
+        f.punchRestRemaining > 0 ? 'rest' : 'recovery'
+      );
       return false;
+    }
     if (this.pending.length >= 32 || this.localCommands.length >= 32) {
       this.interrupt();
       return false;

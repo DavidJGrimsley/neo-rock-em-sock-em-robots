@@ -19,6 +19,7 @@ export interface QuestTutorialHudState {
   prompt: string | null;
   completedSteps: number;
   sparringActive: boolean;
+  punchComboCount: number;
 }
 
 export interface QuestTutorialStepTransition {
@@ -289,6 +290,8 @@ export function createQuestTutorialController() {
   let scriptedPunchCooldown = SCRIPTED_INITIAL_DELAY_S;
   let sparringElapsed = 0;
   let floorHealth = TUTORIAL_FLOOR_HEALTH;
+  let punchComboCount = 0;
+  const countedPunchImpactIds = new Set<number>();
 
   function configureCurrentStep(match: ArenaMatch) {
     const snap = match.getSnapshot();
@@ -323,6 +326,10 @@ export function createQuestTutorialController() {
     inRangeMoveSeconds = 0;
     orientationElapsed = 0;
     scriptedPunchCooldown = SCRIPTED_INITIAL_DELAY_S;
+    if (nextStep === 'punch-combo' || completedStep === 'punch-combo') {
+      punchComboCount = 0;
+      countedPunchImpactIds.clear();
+    }
     if (nextStep === 'sparring') sparringElapsed = 0;
     configureCurrentStep(match);
     return {
@@ -367,11 +374,16 @@ export function createQuestTutorialController() {
       scriptedPunchCooldown = SCRIPTED_INITIAL_DELAY_S;
       sparringElapsed = 0;
       floorHealth = TUTORIAL_FLOOR_HEALTH;
+      punchComboCount = 0;
+      countedPunchImpactIds.clear();
       if (match) configureCurrentStep(match);
     },
 
     getHudState(punchProgress = 0): QuestTutorialHudState {
-      const clampedProgress = Math.min(3, Math.max(0, Math.floor(punchProgress)));
+      const clampedProgress =
+        step === 'punch-combo'
+          ? punchComboCount
+          : Math.min(3, Math.max(0, Math.floor(punchProgress)));
       let prompt: string | null = null;
       switch (step) {
         case 'orientation':
@@ -410,6 +422,7 @@ export function createQuestTutorialController() {
         prompt,
         completedSteps,
         sparringActive: step === 'sparring',
+        punchComboCount,
       };
     },
 
@@ -451,7 +464,7 @@ export function createQuestTutorialController() {
           return null;
         }
         case 'punch-combo': {
-          if (snap.blue.punchProgress >= 3 || snap.blue.uppercutReady === true) {
+          if (punchComboCount >= 3) {
             return transitionTo('uppercut', match, 'COMBO READY! NEXT: UPPERCUT');
           }
           return null;
@@ -486,6 +499,23 @@ export function createQuestTutorialController() {
     ): QuestTutorialStepTransition | null {
       const snap = match.getSnapshot();
       if (snap.stage !== 'fighting') return null;
+
+      if (
+        step === 'punch-combo' &&
+        evt.attacker === 'blue' &&
+        evt.defender === 'red' &&
+        evt.attackKind === 'punch' &&
+        (evt.kind === 'PLAYER_LANDED_HIT' ||
+          (evt.kind === 'HEAVY_STAGGER' && evt.defender === 'red')) &&
+        !countedPunchImpactIds.has(evt.id)
+      ) {
+        countedPunchImpactIds.add(evt.id);
+        punchComboCount = Math.min(3, punchComboCount + 1);
+        if (punchComboCount >= 3) {
+          return transitionTo('uppercut', match, 'COMBO READY! NEXT: UPPERCUT');
+        }
+        return null;
+      }
 
       if (
         step === 'uppercut' &&

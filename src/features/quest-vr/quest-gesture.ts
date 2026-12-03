@@ -541,11 +541,32 @@ export function createQuestGestureClassifier(options?: {
       };
     }
     const excursion = state.excursion;
-    const delta = followLiveHead
+    let delta = followLiveHead
       ? gazeAlignedTravel(
           questGestureBodyPoint(position, { yaw: excursion.yaw, origin: excursion.startWorld })
         )
       : sub(body, excursion.start);
+    // Pulling the fist backward before extending (cock/hitch) must re-anchor the strike
+    // start rather than stealing forward travel or stalling on turnaround.
+    if (
+      delta.forward < -0.012 &&
+      delta.up <= 0.01 &&
+      excursion.maxForward.forward < 0.02 &&
+      excursion.maxUp.up < 0.02
+    ) {
+      excursion.start = body;
+      excursion.startStance = stance;
+      excursion.startWorld = position;
+      excursion.maxForward = blankPeak();
+      excursion.maxForwardWorld = position;
+      excursion.maxUp = blankPeak();
+      excursion.maxUpWorld = position;
+      excursion.prevDeltaForward = 0;
+      excursion.prevDeltaUp = 0;
+      excursion.fastForwardStreak = 0;
+      excursion.upDominantStreak = 0;
+      delta = { forward: 0, lateral: 0, up: 0 };
+    }
     const dtSeconds = dtNs / NS_PER_S;
     const upVelocity = dtSeconds > 0 ? (delta.up - excursion.prevDeltaUp) / dtSeconds : 0;
     const forwardVelocity =
@@ -631,7 +652,7 @@ export function createQuestGestureClassifier(options?: {
       };
       const travel = bodyDistance(peakDelta, { forward: 0, lateral: 0, up: 0 });
       state.rearmDistance = travel * (1 - thresholds.rearmRetreatRatio);
-      state.rearmRetreatM = Math.max(0.06, travel * thresholds.rearmRetreatRatio);
+      state.rearmRetreatM = Math.min(0.11, Math.max(0.06, travel * thresholds.rearmRetreatRatio));
       state.completedStrike = {
         type: intent.type,
         maxFastForwardStreak: done.maxFastForwardStreak,

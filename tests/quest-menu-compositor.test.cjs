@@ -7,6 +7,7 @@ const {
   QUEST_MENU_LAYER_FIRST_SHOW_MS,
   QUEST_MENU_LAYER_MASK_FRAGMENT,
   createQuestMenuCompositor,
+  questMenuLayerMaskMaterial,
   questMenuLayerMaterials,
   questMenuLayerNotice,
   questMenuLayerVisible,
@@ -22,8 +23,12 @@ const {
   QUEST_MENU_SIZE,
   QUEST_MENU_TEXTURE,
   QUEST_TITLE_POSE,
+  QUEST_TITLE_SIZE,
   buildQuestMenu,
   buildQuestMenuTitle,
+  questMenuCardMetrics,
+  questMenuCardShiftM,
+  questMenuTitleShiftM,
 } = require('../src/features/quest-vr/quest-menu-layout.ts');
 
 const repo = path.join(__dirname, '..');
@@ -101,20 +106,53 @@ test('the layer pose is the panel node the scene builds, for any calibration', (
   assert.ok(close(ringTitle.pose.slice(3), [0, 0, 0, 1]));
 });
 
-test('only menu, pause, and settings titles rise with the alert card', () => {
+test('titles above non-ring cards rise by full upward card growth across 0..4 lines with constant clearance', () => {
   const cal = { ...DEFAULT_CALIBRATION, origin: [0.4, 1.62, -0.3], yaw: 90 };
   const frame = menuFrame(cal);
+  const materials = questMenuLayerMaterials();
   for (const page of ['menu', 'pause', 'settings', 'ring', 'result']) {
-    const compact = questMenuTitlePose(cal, page);
-    const alert = questMenuTitlePose(cal, page, true);
-    const local = rotateY(QUEST_TITLE_POSE[page].position, frame.rotationY);
-    assert.ok(close(compact.position, local.map((value, i) => value + frame.position[i])));
-    const shift = ['menu', 'pause', 'settings'].includes(page) ? QUEST_MENU_ALERT_SHIFT_M : 0;
-    const expected = [compact.position[0], compact.position[1] + shift, compact.position[2]];
-    assert.ok(close(alert.position, expected), page);
-    assert.deepEqual(alert.pose.slice(0, 3), alert.position);
-    assert.deepEqual(alert.pose.slice(3), compact.pose.slice(3));
-    assert.equal(alert.yaw, compact.yaw);
+    const compactTitle = questMenuTitlePose(cal, page);
+    const localTitle = rotateY(QUEST_TITLE_POSE[page].position, frame.rotationY);
+    assert.ok(close(compactTitle.position, localTitle.map((value, i) => value + frame.position[i])));
+    const baseCard = questMenuPanelPose(cal, page, 0);
+    const baseGap =
+      compactTitle.position[1] -
+      QUEST_TITLE_SIZE[page].heightM / 2 -
+      (baseCard.position[1] + questMenuCardMetrics(0).heightM / 2);
+
+    for (const lines of [0, 1, 2, 3, 4, true]) {
+      const card = questMenuPanelPose(cal, page, lines);
+      const alert = questMenuTitlePose(cal, page, lines);
+      const expectedCardShift = questMenuCardShiftM(lines);
+      const expectedTitleShift = questMenuTitleShiftM(page, lines);
+      assert.ok(
+        close(card.position, [
+          baseCard.position[0],
+          baseCard.position[1] + expectedCardShift,
+          baseCard.position[2],
+        ]),
+        `${page} card shift lines=${lines}`
+      );
+      assert.ok(
+        close(alert.position, [
+          compactTitle.position[0],
+          compactTitle.position[1] + expectedTitleShift,
+          compactTitle.position[2],
+        ]),
+        `${page} title shift lines=${lines}`
+      );
+      if (page !== 'ring') {
+        const cardTop = card.position[1] + questMenuCardMetrics(lines).heightM / 2;
+        const titleBottom = alert.position[1] - QUEST_TITLE_SIZE[page].heightM / 2;
+        assert.ok(titleBottom > cardTop + 0.035, `${page} title clears card at lines=${lines}`);
+        assert.ok(Math.abs(titleBottom - cardTop - baseGap) < 1e-9, `${page} constant gap`);
+      }
+      assert.deepEqual(alert.pose.slice(0, 3), alert.position);
+      assert.deepEqual(alert.pose.slice(3), compactTitle.pose.slice(3));
+      assert.equal(alert.yaw, compactTitle.yaw);
+      const maskName = questMenuLayerMaskMaterial(lines);
+      assert.ok(maskName in materials, `mask material ${maskName} registered`);
+    }
   }
 });
 

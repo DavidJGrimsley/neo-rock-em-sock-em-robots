@@ -32,10 +32,14 @@ const {
   buildQuestOptionsPanel,
   questMenuButtonFrame,
   questMenuButtons,
+  questMenuCardExtraM,
   questMenuCardMetrics,
+  questMenuCardShiftM,
+  questMenuTitleShiftM,
   questOptionsButtonFrame,
   questOptionsButtons,
   readQuestOptionFields,
+  wrapQuestMenuLines,
 } = require('../src/features/quest-vr/quest-menu-layout.ts');
 const {
   questPointerHover,
@@ -583,10 +587,14 @@ function createSceneHarness(
       QUEST_TITLE_SIZE,
       QUEST_TITLE_TEXTURE,
       questMenuButtonFrame,
+      questMenuCardExtraM,
       questMenuCardMetrics,
+      questMenuCardShiftM,
+      questMenuTitleShiftM,
       questOptionsButtonFrame,
       questOptionsButtons,
       readQuestOptionFields,
+      wrapQuestMenuLines,
       questMenuButtons: (page, arg, posture) => {
         harness.buttonLookups.push({ page, arg, posture });
         return questMenuButtons(page, arg, posture);
@@ -773,8 +781,10 @@ function panelNode(all) {
         (pose) =>
           pose.position[0] === n.props.position[0] &&
           pose.position[2] === n.props.position[2] &&
-          (pose.position[1] === n.props.position[1] ||
-            Math.abs(pose.position[1] + QUEST_MENU_ALERT_SHIFT_M - n.props.position[1]) < 1e-9)
+          [0, 1, 2, 3, 4].some(
+            (nLines) =>
+              Math.abs(pose.position[1] + questMenuCardShiftM(nLines) - n.props.position[1]) < 1e-9
+          )
       )
   );
 }
@@ -868,7 +878,7 @@ test('QuestArenaScene wires onCameraTransformUpdate, solo calibration, posture, 
 
   harness.trackerSnapshot = { ...harness.trackerSnapshot, outOfBounds: true };
   const inRing = harness.render();
-  assert.equal(withMaterial(inRing.all, 'questMenuLayerMaskAlert').length, 1);
+  assert.equal(withMaterial(inRing.all, 'questMenuLayerMaskAlert2').length, 1);
   assert.equal(withMaterial(inRing.all, 'questMenuLayerMask').length, 0);
   const oobBack = hitQuad(inRing.all, 'back');
   assert.ok(oobBack);
@@ -1299,7 +1309,7 @@ test('a failed or missing layer falls back to Viro buttons that still work', asy
   assert.equal(missing.panel.opened, 0);
   assert.equal(fallbackQuads(frame.all).length, 3);
   assert.ok(
-    frame.all.some((n) => n.type === 'ViroText' && /no headset menu layer/.test(n.props.text))
+    frame.all.some((n) => n.type === 'ViroText' && /no\s+headset\s+menu\s+layer/.test(n.props.text))
   );
   clickAction(frame.all, 'exit', 4);
   assert.equal(missing.panel.exited, 1);
@@ -1614,4 +1624,64 @@ test('missing native visual nodes switches to fresh grip refs after a bounded re
   harness.unmount();
   assert.equal(subscriptions, 0);
   assert.equal(harness.clock.pending.size, 0);
+});
+
+test('QuestArenaScene aligns compositor & Viro fallback message cards, masks, titles, and hover targets across recenter', (t) => {
+  questMenuLayer.set('compositor');
+  const harness = createSceneHarness(t);
+  const { panel } = harness;
+
+  // Trigger a 2-line out-of-bounds message on menu and verify card + title clearance in compositor mode.
+  harness.trackerSnapshot = {
+    ...harness.trackerSnapshot,
+    calibration: { ...DEFAULT_CALIBRATION, origin: [0.35, 1.55, -0.2], yaw: 135 },
+    outOfBounds: true,
+  };
+  const compositorView = harness.render();
+  const cardPose = panel.latest().pose;
+  const titlePose = panel.latestTitle().pose;
+  const maskQuad = compositorView.all.find(
+    (n) => n.type === 'ViroQuad' && n.props.materials?.[0] === 'questMenuLayerMaskAlert2'
+  );
+  assert.ok(maskQuad, '2-line menu message uses matching 2-line SDF mask');
+  assert.equal(maskQuad.props.height, 0.45);
+  assert.equal(panel.latest().heightPx, 576);
+  const cardTop = cardPose[1] + maskQuad.props.height / 2;
+  const titleBottom = titlePose[1] - QUEST_TITLE_SIZE.menu.heightM / 2;
+  assert.ok(titleBottom > cardTop + 0.035, 'compositor title clears 2-line card top');
+
+  // Switch to Viro fallback on next mount: verify fallback panel, text placement inside message band, and shifted title!
+  questMenuLayer.set('viro');
+  const viroHarness = createSceneHarness(t);
+  viroHarness.trackerSnapshot = {
+    ...viroHarness.trackerSnapshot,
+    calibration: { ...DEFAULT_CALIBRATION, origin: [0.35, 1.55, -0.2], yaw: 135 },
+    outOfBounds: true,
+  };
+  const fallbackView = viroHarness.render();
+  const backing = fallbackView.all.find(
+    (n) => n.type === 'ViroQuad' && n.props.materials?.[0] === 'questMenuBacking'
+  );
+  assert.ok(backing);
+  // Viro fallback prepends the 2-line launcher notice ahead of the 2-line OOB warning (4 lines -> 0.525 m).
+  assert.equal(backing.props.height, 0.525);
+  const msgText = fallbackView.all.find(
+    (n) => n.type === 'ViroText' && typeof n.props.text === 'string' && /Outside bounds/.test(n.props.text)
+  );
+  assert.ok(msgText, 'Viro fallback renders message text');
+  const topButtonFrame = questMenuButtonFrame(
+    questMenuButtons('menu', { hasMessages: 4 })[0],
+    4
+  );
+  const topButtonTop = topButtonFrame.position[1] + topButtonFrame.height / 2;
+  const textBottom = msgText.props.position[1] - (msgText.props.height * 0.02) / 2;
+  assert.ok(textBottom > topButtonTop, 'fallback message stays above top button row');
+  const fallbackTitleNode = fallbackView.all.find(
+    (n) =>
+      n.type === 'ViroNode' &&
+      Array.isArray(n.props.position) &&
+      Math.abs(n.props.position[1] - (QUEST_TITLE_POSE.menu.position[1] + questMenuTitleShiftM('menu', 4))) < 1e-9
+  );
+  assert.ok(fallbackTitleNode, 'Viro fallback raises menu title above expanded card');
+  questMenuLayer.set('compositor');
 });

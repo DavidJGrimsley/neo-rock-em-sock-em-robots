@@ -97,7 +97,7 @@ test('menu pixels and controller frames describe the same buttons', () => {
     rotation: [0, 0, 0],
   });
   assert.deepEqual(QUEST_MENU_SIZE, { widthM: 0.95, heightM: 0.3375 });
-  assert.deepEqual(QUEST_MENU_ALERT_SIZE, { widthM: 0.95, heightM: 0.5625 });
+  assert.deepEqual(QUEST_MENU_ALERT_SIZE, { widthM: 0.95, heightM: 0.525 });
   assert.deepEqual(QUEST_TITLE_POSE.menu, {
     position: [0, 0.22, -1.5],
     rotation: [0, 0, 0],
@@ -286,15 +286,38 @@ test('menu pixels and controller frames describe the same buttons', () => {
   assert.match(menu.specKey, /#60a5fa/);
   assert.match(menu.specKey, /#d99a9a/);
   assert.match(menu.specKey, /#0f172a/);
+  const singleMetrics = layout.questMenuCardMetrics(1);
+  assert.equal(menu.lineCount, 1);
   assert.deepEqual(menu.ops[0], {
     op: 'roundRect',
     x: 0,
     y: 0,
-    width: QUEST_MENU_ALERT_TEXTURE.widthPx,
-    height: QUEST_MENU_ALERT_TEXTURE.heightPx,
+    width: singleMetrics.widthPx,
+    height: singleMetrics.heightPx,
     radius: layout.QUEST_MENU_CARD_RADIUS_PX,
     color: '#0f172a',
   });
+  const oobMenu = buildQuestMenu('menu', ['Outside bounds: return toward the stance ring center.']);
+  assert.equal(oobMenu.lineCount, 2);
+  assert.equal(oobMenu.heightPx, 576);
+  assert.equal(oobMenu.heightM, 0.45);
+  for (let expectedLines = 0; expectedLines <= layout.QUEST_MENU_TEXT_LINES_MAX; expectedLines++) {
+    const sampleLines =
+      expectedLines === 0
+        ? []
+        : Array.from({ length: expectedLines }, (_, idx) => `Line ${idx + 1}`);
+    const built = buildQuestMenu('menu', sampleLines);
+    assert.equal(built.lineCount, expectedLines);
+    if (expectedLines > 0) {
+      const texts = built.ops.filter((op) => op.op === 'text' && op.align === 'center' && op.size === 36);
+      const divider = built.ops.find((op) => op.op === 'roundRect' && op.color === '#334155');
+      assert.equal(texts.length, expectedLines);
+      assert.ok(divider);
+      const lastBottom = texts.at(-1).y + 40;
+      assert.equal(divider.y - lastBottom, 28, `${expectedLines}-line divider clears last line by 28px`);
+      assert.equal(built.buttons[0].y - (divider.y + divider.height), 24);
+    }
+  }
   assert.equal(
     menu.ops.some((op) => op.op === 'roundRect' && op.color === '#09090b'),
     false
@@ -315,9 +338,9 @@ test('menu pixels and controller frames describe the same buttons', () => {
   assert.equal(
     questMenuHit(
       'ring',
-      questMenuButtonFrame(set.buttons[0], true).position[0],
-      questMenuButtonFrame(set.buttons[0], true).position[1],
-      { acknowledged: true, hasMessages: true }
+      questMenuButtonFrame(set.buttons[0], set.lineCount).position[0],
+      questMenuButtonFrame(set.buttons[0], set.lineCount).position[1],
+      { acknowledged: true, hasMessages: set.lineCount }
     ),
     'ready'
   );

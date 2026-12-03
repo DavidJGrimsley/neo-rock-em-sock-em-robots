@@ -496,17 +496,17 @@ test('damage vignette is one smooth quad and every menu page follows menuAnchor'
   for (const page of PAGES) {
     view = baseView({ page, menuAnchor, pauseCalibration, paused: page === 'pause' });
     nodes = harness.render();
-    const hasMessages = page === 'settings';
+    const messageLines = page === 'settings' ? latest('menu').lineCount ?? 1 : 0;
     assert.deepEqual(
       [...latest('menu').pose],
-      [...questMenuPanelPose(menuAnchor, page, hasMessages).pose]
+      [...questMenuPanelPose(menuAnchor, page, messageLines).pose]
     );
     if (page === 'pause') {
       assert.equal(latest('title'), null);
     } else {
       assert.deepEqual(
         [...latest('title').pose],
-        [...questMenuTitlePose(menuAnchor, page, hasMessages).pose]
+        [...questMenuTitlePose(menuAnchor, page, messageLines).pose]
       );
     }
     const frame = menuFrame(menuAnchor);

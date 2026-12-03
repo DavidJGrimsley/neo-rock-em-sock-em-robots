@@ -144,6 +144,29 @@ export function eyeRingLocal(anchor: RigAnchor): Vec3 {
   ];
 }
 
+/**
+ * Exact inverse of questRigTransform into ArenaController collision-box space
+ * (Y=0 at fighter feet, excluding floorHeight+footOffset).
+ */
+export function questOpenXrPointToArenaContact(
+  worldPoint: Vec3,
+  cal: Calibration,
+  anchor: RigAnchor,
+  scale = QUEST_WORLD_SCALE
+): Vec3 {
+  const dx = worldPoint[0] - cal.origin[0];
+  const dy = worldPoint[1] - cal.origin[1];
+  const dz = worldPoint[2] - cal.origin[2];
+  const invYawRad = (-wrap180(cal.yaw - anchor.yaw) * Math.PI) / 180;
+  const cos = Math.cos(invYawRad);
+  const sin = Math.sin(invYawRad);
+  const lx = (dx * cos + dz * sin) / scale;
+  const lz = (-dx * sin + dz * cos) / scale;
+  const eye = eyeRingLocal(anchor);
+  const baseY = ARENA_LAYOUT.floorHeight + ARENA_LAYOUT.footOffset;
+  return [eye[0] + lx, eye[1] - baseY + dy / scale, eye[2] + lz];
+}
+
 /** Ring-local body transform that keeps the wearer's eyes fixed as the body follows head yaw. */
 export function questFirstPersonBodyTransform(
   anchor: RigAnchor,

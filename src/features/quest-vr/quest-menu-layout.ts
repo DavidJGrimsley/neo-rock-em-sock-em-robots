@@ -9,13 +9,52 @@ import { DEFAULT_QUEST_SETTINGS, type QuestUserSettings } from './quest-tuning.t
 
 export const QUEST_MENU_TEXTURE = { widthPx: 1216, heightPx: 432 } as const;
 export const QUEST_MENU_SIZE = { widthM: 0.95, heightM: 0.3375 } as const;
-export const QUEST_MENU_ALERT_TEXTURE = { widthPx: 1216, heightPx: 720 } as const;
-export const QUEST_MENU_ALERT_SIZE = { widthM: 0.95, heightM: 0.5625 } as const;
+export const QUEST_MENU_TEXT_LINES_MAX = 4;
+export const QUEST_MENU_TEXT_LINE_STEP_PX = 48;
+export const QUEST_MENU_MESSAGE_BASE_EXTRA_PX = 48;
+export const QUEST_MENU_ALERT_TEXTURE = { widthPx: 1216, heightPx: 672 } as const;
+export const QUEST_MENU_ALERT_SIZE = { widthM: 0.95, heightM: 0.525 } as const;
 export const QUEST_MENU_ALERT_EXTRA_PX =
   QUEST_MENU_ALERT_TEXTURE.heightPx - QUEST_MENU_TEXTURE.heightPx;
 export const QUEST_MENU_ALERT_SHIFT_M =
   (QUEST_MENU_ALERT_SIZE.heightM - QUEST_MENU_SIZE.heightM) / 2;
 export const QUEST_MENU_CARD_RADIUS_PX = 44;
+
+export type QuestMenuMessages = boolean | number;
+
+/** Normalizes a boolean flag or wrapped line count to [0, QUEST_MENU_TEXT_LINES_MAX]. */
+export function resolveQuestMenuLineCount(messages: QuestMenuMessages = false): number {
+  if (typeof messages === 'boolean') return messages ? QUEST_MENU_TEXT_LINES_MAX : 0;
+  if (!Number.isFinite(messages) || messages <= 0) return 0;
+  return Math.min(QUEST_MENU_TEXT_LINES_MAX, Math.floor(messages));
+}
+
+export function questMenuCardExtraPx(messages: QuestMenuMessages = false): number {
+  const lineCount = resolveQuestMenuLineCount(messages);
+  return lineCount > 0
+    ? lineCount * QUEST_MENU_TEXT_LINE_STEP_PX + QUEST_MENU_MESSAGE_BASE_EXTRA_PX
+    : 0;
+}
+
+export function questMenuCardExtraM(messages: QuestMenuMessages = false): number {
+  return (questMenuCardExtraPx(messages) / QUEST_MENU_TEXTURE.widthPx) * QUEST_MENU_SIZE.widthM;
+}
+
+export function questMenuCardShiftM(messages: QuestMenuMessages = false): number {
+  return questMenuCardExtraM(messages) / 2;
+}
+
+/**
+ * Computes the vertical offset (m) for the floating title overlay above cards that share the main anchor.
+ * Raising by the full card growth keeps the title clear of the card's rising top edge.
+ */
+export function questMenuTitleShiftM(
+  page: QuestMenuPage,
+  messages: QuestMenuMessages = false
+): number {
+  if (page === 'ring') return 0;
+  return questMenuCardExtraM(messages);
+}
 
 export const QUEST_TITLE_TEXTURE = { widthPx: 1024, heightPx: 400 } as const;
 export const QUEST_TITLE_SIZE = {
@@ -119,8 +158,6 @@ export type QuestMenuAction = (typeof QUEST_MENU_ACTIONS)[number];
 export type QuestMenuPage = 'menu' | 'ring' | 'pause' | 'settings' | 'result';
 export type QuestMenuPosture = 'standing' | 'seated';
 
-export const QUEST_MENU_TEXT_LINES_MAX = 4;
-
 const INK = '#09090b';
 const PAPER = '#f8fafc';
 const MUTED_PAPER = '#e2e8f0';
@@ -169,6 +206,7 @@ export interface QuestMenuDrawOp {
 export interface QuestMenuModel {
   page: QuestMenuPage;
   hasMessages: boolean;
+  lineCount: number;
   widthPx: number;
   heightPx: number;
   widthM: number;
@@ -232,8 +270,8 @@ const buttonHeight = 156;
 const buttonGap = 80;
 const rowGap = 24;
 
-function buttonRowsY(hasMessages: boolean) {
-  const offset = hasMessages ? QUEST_MENU_ALERT_EXTRA_PX : 0;
+function buttonRowsY(messages: QuestMenuMessages = false) {
+  const offset = questMenuCardExtraPx(messages);
   const topRowY = cardPaddingY + offset;
   const bottomRowY = topRowY + buttonHeight + rowGap;
   return { topRowY, bottomRowY };
@@ -274,7 +312,7 @@ function resolveButtonArgs(
     | {
         acknowledged?: boolean;
         posture?: QuestMenuPosture;
-        hasMessages?: boolean;
+        hasMessages?: QuestMenuMessages;
         settings?: QuestUserSettings;
         canRematch?: boolean;
       } = false,
@@ -282,7 +320,7 @@ function resolveButtonArgs(
 ): {
   acknowledged: boolean;
   posture: QuestMenuPosture;
-  hasMessages: boolean;
+  hasMessages: number;
   settings?: QuestUserSettings;
   canRematch?: boolean;
 } {
@@ -290,25 +328,31 @@ function resolveButtonArgs(
     return {
       acknowledged: arg,
       posture: postureArg ?? 'standing',
-      hasMessages: false,
+      hasMessages: 0,
     };
   }
   if (arg === 'standing' || arg === 'seated') {
-    return { acknowledged: false, posture: arg, hasMessages: false };
+    return { acknowledged: false, posture: arg, hasMessages: 0 };
   }
   return {
     acknowledged: arg.acknowledged === true,
     posture: arg.posture ?? postureArg ?? 'standing',
-    hasMessages: arg.hasMessages === true,
+    hasMessages: resolveQuestMenuLineCount(arg.hasMessages ?? false),
     settings: arg.settings,
     canRematch: arg.canRematch,
   };
 }
 
-export function questMenuCardMetrics(hasMessages: boolean) {
-  const texture = hasMessages ? QUEST_MENU_ALERT_TEXTURE : QUEST_MENU_TEXTURE;
-  const size = hasMessages ? QUEST_MENU_ALERT_SIZE : QUEST_MENU_SIZE;
-  return { ...texture, ...size };
+export function questMenuCardMetrics(messages: QuestMenuMessages = false) {
+  const lineCount = resolveQuestMenuLineCount(messages);
+  const extraPx = questMenuCardExtraPx(lineCount);
+  const extraM = questMenuCardExtraM(lineCount);
+  return {
+    widthPx: QUEST_MENU_TEXTURE.widthPx,
+    heightPx: QUEST_MENU_TEXTURE.heightPx + extraPx,
+    widthM: QUEST_MENU_SIZE.widthM,
+    heightM: QUEST_MENU_SIZE.heightM + extraM,
+  };
 }
 
 export function questMenuButtons(
@@ -319,7 +363,7 @@ export function questMenuButtons(
     | {
         acknowledged?: boolean;
         posture?: QuestMenuPosture;
-        hasMessages?: boolean;
+        hasMessages?: QuestMenuMessages;
         settings?: QuestUserSettings;
         canRematch?: boolean;
       } = false,
@@ -386,7 +430,10 @@ export function questMenuButtons(
   ];
 }
 
-export function questMenuButtonFrame(button: QuestMenuButton, hasMessages = false) {
+export function questMenuButtonFrame(
+  button: QuestMenuButton,
+  hasMessages: QuestMenuMessages = false
+) {
   const { widthPx, heightPx, widthM, heightM } = questMenuCardMetrics(hasMessages);
   return {
     position: [
@@ -409,7 +456,7 @@ export function questMenuHit(
     | {
         acknowledged?: boolean;
         posture?: QuestMenuPosture;
-        hasMessages?: boolean;
+        hasMessages?: QuestMenuMessages;
       } = false,
   postureArg?: QuestMenuPosture
 ): QuestMenuAction | null {
@@ -795,6 +842,15 @@ export function buildQuestMenuTitle(
   };
 }
 
+export function wrapQuestMenuLines(lines: readonly string[]): string[] {
+  return lines
+    .flatMap((line) => line.split(/\r?\n/))
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .flatMap((line) => wrapMenuLine(line))
+    .slice(0, QUEST_MENU_TEXT_LINES_MAX);
+}
+
 export function buildQuestMenu(
   page: QuestMenuPage,
   lines: string[],
@@ -806,21 +862,18 @@ export function buildQuestMenu(
   const posture = options.posture ?? 'standing';
   const bodyFont = options.fonts?.body ?? undefined;
   const buttonFont = options.fonts?.button ?? bodyFont;
-  const wrappedLines = lines
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .flatMap((line) => wrapMenuLine(line))
-    .slice(0, QUEST_MENU_TEXT_LINES_MAX);
-  const hasMessages = wrappedLines.length > 0;
-  const { widthPx, heightPx, widthM, heightM } = questMenuCardMetrics(hasMessages);
+  const wrappedLines = wrapQuestMenuLines(lines);
+  const lineCount = wrappedLines.length;
+  const hasMessages = lineCount > 0;
+  const { widthPx, heightPx, widthM, heightM } = questMenuCardMetrics(lineCount);
   const buttons = questMenuButtons(page, {
     acknowledged,
     posture,
-    hasMessages,
+    hasMessages: lineCount,
     settings: options.settings,
     canRematch: options.canRematch,
   });
-  const { topRowY } = buttonRowsY(hasMessages);
+  const { topRowY } = buttonRowsY(lineCount);
 
   const ops: QuestMenuDrawOp[] = [
     {
@@ -850,7 +903,7 @@ export function buildQuestMenu(
         ...(bodyFont ? { font: bodyFont } : {}),
         maxWidth: widthPx - cardPaddingX * 2,
       });
-      textY += 48;
+      textY += QUEST_MENU_TEXT_LINE_STEP_PX;
     }
     ops.push({
       op: 'roundRect',
@@ -869,6 +922,7 @@ export function buildQuestMenu(
   return {
     page,
     hasMessages,
+    lineCount,
     widthPx,
     heightPx,
     widthM,

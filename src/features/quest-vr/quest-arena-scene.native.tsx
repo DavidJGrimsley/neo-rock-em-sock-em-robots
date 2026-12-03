@@ -68,6 +68,7 @@ import { useQuestArenaAudio } from './quest-arena-audio.native.ts';
 import { QUEST_TUNING, type QuestMovementMode, type QuestUserSettings } from './quest-tuning.ts';
 import {
   createQuestMenuCompositor,
+  questMenuLayerMaskMaterial,
   questMenuLayerMaterials,
   questMenuLayerNotice,
   questMenuLayerVisible,
@@ -95,12 +96,16 @@ import {
   questMenuButtonFrame,
   questMenuButtons,
   questMenuCardMetrics,
+  questMenuCardShiftM,
+  questMenuTitleShiftM,
   questOptionsButtonFrame,
   questOptionsButtons,
   readQuestOptionFields,
+  wrapQuestMenuLines,
   type QuestMenuAction,
   type QuestMenuButton,
   type QuestMenuFonts,
+  type QuestMenuMessages,
   type QuestMenuPage,
   type QuestMenuPosture,
   type QuestMenuTitles,
@@ -1466,7 +1471,7 @@ function QuestMenuFallbackButtons({
   frameFor,
 }: {
   buttons: QuestMenuButton[];
-  hasMessages: boolean;
+  hasMessages: QuestMenuMessages;
   frameFor?: (button: QuestMenuButton) => {
     position: [number, number, number];
     width: number;
@@ -1533,7 +1538,7 @@ function QuestMenuFocus({
   frameFor,
 }: {
   button: QuestMenuButton;
-  hasMessages: boolean;
+  hasMessages: QuestMenuMessages;
   frameFor?: (button: QuestMenuButton) => {
     position: [number, number, number];
     width: number;
@@ -1608,23 +1613,42 @@ function QuestMenu({
   const layerOn = questMenuLayerVisible(layer.mode);
   const titleOn = questMenuLayerVisible(titleLayer.mode);
   const fallbackNotice = layerOn ? '' : questMenuLayerNotice(layer);
-  const fallbackText = [fallbackNotice, ...lines].filter(Boolean).join('\n');
-  const hasMessages = layerOn ? lines.length > 0 : fallbackText.length > 0;
-  const cardPose = hasMessages
-    ? {
-        position: [
-          basePose.position[0],
-          basePose.position[1] + QUEST_MENU_ALERT_SHIFT_M,
-          basePose.position[2],
-        ] as [number, number, number],
-        rotation: basePose.rotation,
-      }
-    : basePose;
-  const card = questMenuCardMetrics(hasMessages);
+  const compositorLines =
+    typeof wrapQuestMenuLines === 'function'
+      ? wrapQuestMenuLines(lines)
+      : lines.map((line) => line.trim()).filter(Boolean);
+  const rawFallbackLines = layerOn ? [] : [fallbackNotice, ...lines].filter(Boolean);
+  const fallbackLines =
+    typeof wrapQuestMenuLines === 'function'
+      ? wrapQuestMenuLines(rawFallbackLines)
+      : rawFallbackLines;
+  const fallbackText = fallbackLines.join('\n');
+  const hasAnyMessages = layerOn ? compositorLines.length > 0 : fallbackLines.length > 0;
+  const messageLines = layerOn ? compositorLines.length : fallbackLines.length;
+  const cardShiftM =
+    typeof questMenuCardShiftM === 'function'
+      ? questMenuCardShiftM(messageLines)
+      : hasAnyMessages
+        ? QUEST_MENU_ALERT_SHIFT_M
+        : 0;
+  const cardPose =
+    cardShiftM > 0
+      ? {
+          position: [
+            basePose.position[0],
+            basePose.position[1] + cardShiftM,
+            basePose.position[2],
+          ] as [number, number, number],
+          rotation: basePose.rotation,
+        }
+      : basePose;
+  const cardArg: QuestMenuMessages =
+    typeof questMenuCardShiftM === 'function' ? messageLines : hasAnyMessages;
+  const card = questMenuCardMetrics(cardArg);
   const buttons = questMenuButtons(page, {
     acknowledged,
     posture,
-    hasMessages,
+    hasMessages: cardArg,
     settings,
     canRematch,
   });
@@ -1637,8 +1661,33 @@ function QuestMenu({
   const optionsLayerOn = Boolean(optionsLayer && questMenuLayerVisible(optionsLayer.mode));
   const optionsHovered = optionsButtons.find((button) => button.action === hover) ?? null;
   const textWidth = card.widthM * 0.9;
-  const textHeight = 0.2;
-  const titlePose = QUEST_TITLE_POSE[page];
+  const clampedLines = Math.min(4, Math.max(0, messageLines));
+  const textHeight = Math.max(0.056, clampedLines * 0.0375 + 0.02);
+  const textCenterY = card.heightM / 2 - (0.0375 + clampedLines * 0.01875);
+  const baseTitlePose = QUEST_TITLE_POSE[page];
+  const titleShiftM =
+    typeof questMenuTitleShiftM === 'function'
+      ? questMenuTitleShiftM(page, messageLines)
+      : page !== 'ring' && hasAnyMessages
+        ? QUEST_MENU_ALERT_SHIFT_M * 2
+        : 0;
+  const maskMaterialName =
+    typeof questMenuLayerMaskMaterial === 'function'
+      ? questMenuLayerMaskMaterial(messageLines)
+      : hasAnyMessages
+        ? 'questMenuLayerMaskAlert'
+        : 'questMenuLayerMask';
+  const titlePose =
+    titleShiftM > 0
+      ? {
+          position: [
+            baseTitlePose.position[0],
+            baseTitlePose.position[1] + titleShiftM,
+            baseTitlePose.position[2],
+          ] as [number, number, number],
+          rotation: baseTitlePose.rotation,
+        }
+      : baseTitlePose;
   const titleSize = QUEST_TITLE_SIZE[page];
   const showFallbackCombatHud = !menuVisible && !titleOn && Boolean(combatHud);
   const fallbackHudTexts = combatHud ? (
@@ -1738,7 +1787,7 @@ function QuestMenu({
             <ViroQuad
               width={card.widthM}
               height={card.heightM}
-              materials={[hasMessages ? 'questMenuLayerMaskAlert' : 'questMenuLayerMask']}
+              materials={[maskMaterialName]}
               renderingOrder={-100}
               ignoreEventHandling
             />
@@ -1755,15 +1804,15 @@ function QuestMenu({
                   text={fallbackText}
                   width={textWidth}
                   height={textHeight}
-                  y={card.heightM / 2 - 0.12}
+                  y={textCenterY}
                 />
               ) : null}
-              <QuestMenuFallbackButtons buttons={buttons} hasMessages={hasMessages} />
+              <QuestMenuFallbackButtons buttons={buttons} hasMessages={cardArg} />
             </>
           )}
-          {hovered ? <QuestMenuFocus button={hovered} hasMessages={hasMessages} /> : null}
+          {hovered ? <QuestMenuFocus button={hovered} hasMessages={cardArg} /> : null}
           {buttons.map((button) => {
-            const buttonFrame = questMenuButtonFrame(button, hasMessages);
+            const buttonFrame = questMenuButtonFrame(button, cardArg);
             return (
               <ViroQuad
                 key={`hit-${button.action}`}
@@ -2806,12 +2855,13 @@ export default function QuestArenaScene() {
     }
     compositor.present({
       label: panelLabel,
-      pose: questMenuPanelPose(menuCalibration, view.page, menu.hasMessages).pose,
+      pose: questMenuPanelPose(menuCalibration, view.page, menu.lineCount).pose,
       ops: menu.ops,
       widthPx: menu.widthPx,
       heightPx: menu.heightPx,
       widthM: menu.widthM,
       heightM: menu.heightM,
+      lineCount: menu.lineCount,
     });
   }, [
     compositor,
@@ -2904,7 +2954,7 @@ export default function QuestArenaScene() {
     const titleSize = QUEST_TITLE_SIZE[view.page];
     titleCompositor.present({
       label: `title ${view.page}`,
-      pose: questMenuTitlePose(menuCalibration, view.page, menu.hasMessages).pose,
+      pose: questMenuTitlePose(menuCalibration, view.page, menu.lineCount).pose,
       viewLocked: false,
       ops: titleModel.ops,
       widthPx: QUEST_TITLE_TEXTURE.widthPx,
@@ -2914,7 +2964,7 @@ export default function QuestArenaScene() {
     });
   }, [
     combatHudModel,
-    menu.hasMessages,
+    menu.lineCount,
     menuCalibration,
     titleCompositor,
     titleModel,

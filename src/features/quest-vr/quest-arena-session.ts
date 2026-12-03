@@ -4,6 +4,7 @@ import {
   ARENA_RULES,
   type AnalogMovement,
   type ArenaAsset,
+  type ArenaAttackOutcome,
   type FighterId,
   type FighterTransform,
 } from '../arena-fighter/arena-controller.ts';
@@ -27,6 +28,7 @@ import {
   DEFAULT_CALIBRATION,
   wrap180,
   gameplayHeadPose,
+  questOpenXrPointToArenaContact,
   yawFromForward,
   type Calibration,
   type RigAnchor,
@@ -196,6 +198,9 @@ export const QUEST_ARENA_RULES = {
   cpuGuardReaction: QUEST_TUNING.cpu.guardReaction,
   cpuRewardReaction: QUEST_TUNING.cpu.rewardReaction,
   questImmediateBlueContact: true,
+  questPunchComboChainAt: 0.26,
+  questLiveGloveContact: true,
+  questGloveContactRadius: 0.0125,
   cpuGuardHoldSeconds: QUEST_TUNING.cpu.guardHoldSeconds ?? 0.8,
 } as const;
 const sessionLease = 1;
@@ -568,6 +573,8 @@ export function createQuestArenaSession(
   let activeHudEvent: QuestCombatHudEvent | null = null;
   let hudEventExpiresAt = 0;
   let lastEvadeKind: 'duck' | 'weave' | null = null;
+  let seenOutcomeId = 0;
+  const reportedOutcomeResolutions = new Set<number>();
 
   function emitHudEvent(
     kind: QuestCombatHudEventKind,
@@ -649,6 +656,10 @@ export function createQuestArenaSession(
     );
     const tutorialHud =
       isTutorial && tutorialController ? tutorialController.getHudState(blue.punchProgress) : null;
+    const effectivePunchProgress =
+      isTutorial && tutorialHud?.step === 'punch-combo'
+        ? tutorialHud.punchComboCount
+        : blue.punchProgress;
 
     const hudState: QuestExtendedCombatHudState = {
       stage: snapshot.stage,
@@ -661,7 +672,7 @@ export function createQuestArenaSession(
       playerGuardState: blue.guardState,
       playerGuardHeld: blue.guardHeld,
       playerStaminaExhausted,
-      playerPunchProgress: blue.punchProgress,
+      playerPunchProgress: effectivePunchProgress,
       playerUppercutReady: blue.uppercutReady,
       playerUppercutWindowRemaining: Math.ceil(Math.max(0, blue.uppercutWindowRemaining) * 4) / 4,
       opponentHealth: red.health,
@@ -1059,6 +1070,7 @@ export function createQuestArenaSession(
     }
     if (!combatOpen || !sample) {
       lastProcessedLiveKey = null;
+      match?.clearQuestGlovePoses();
     } else {
       lastProcessedLiveKey = {
         generation: sample.generation,
@@ -1066,6 +1078,48 @@ export function createQuestArenaSession(
         seq: sample.seq,
         capturedNs: sample.capturedNs,
       };
+      const cal = fullCalibrationFromHeadState(head);
+      if (
+        cal &&
+        match &&
+        snap &&
+        typeof sample.refEpoch === 'number' &&
+        typeof head.refEpoch === 'number' &&
+        sample.refEpoch === head.refEpoch &&
+        head.recentering !== true &&
+        !recenterNeutral
+      ) {
+        const blueAnchor = match.getTransform('blue');
+        for (const [sampleKey, handCode] of [
+          ['left', 'L'],
+          ['right', 'R'],
+        ] as const) {
+          const grip = sample[sampleKey]?.grip;
+          if (
+            grip &&
+            grip.tracking === 'tracked' &&
+            grip.positionTracked !== false &&
+            grip.positionValid !== false &&
+            grip.position &&
+            grip.position.length >= 3
+          ) {
+            const pt = questOpenXrPointToArenaContact(
+              [grip.position[0], grip.position[1], grip.position[2]],
+              cal,
+              blueAnchor
+            );
+            match.recordQuestGlovePose(
+              handCode,
+              pt,
+              sample.capturedNs,
+              snap.roundId,
+              sample.refEpoch
+            );
+          }
+        }
+      } else {
+        match?.clearQuestGlovePoses();
+      }
     }
     const freshHead = head.sample && isHeadSampleFresh(head) ? head.sample : null;
     const intents = gestureClassifier.push({
@@ -1095,36 +1149,8 @@ export function createQuestArenaSession(
       } else if (intent.type === 'punch' || intent.type === 'uppercut') {
         const hand: 'L' | 'R' = intent.hand === 'left' ? 'L' : 'R';
         const latest = match.getSnapshot();
-        const telemetry = match.getQuestCombatTelemetry();
-        const accepted = match.attack(intent.type, latest.roundId, hand);
-        if (accepted) {
-          const reqReach = intent.type === 'uppercut' ? telemetry.uppercutReach : telemetry.reach;
-          if (telemetry.distance > reqReach + 0.004) {
-            emitHudEvent('out-of-range', 'OUT OF RANGE — STEP CLOSER', 'warning', 0.9);
-          }
-        } else if (intent.type === 'uppercut' && !latest.blue.uppercutReady) {
-          emitHudEvent(
-            'uppercut-not-ready',
-            `UPPERCUT LOCKED (${latest.blue.punchProgress}/3 HITS)`,
-            'warning',
-            0.9
-          );
-        } else if (
-          desiredGuardHeld ||
-          ((latest.blue.guardHeld ||
-            latest.blue.guardState === 'holding' ||
-            latest.blue.guardState === 'raising') &&
-            dispatchedGuardHeld)
-        ) {
-          emitHudEvent('drop-guard', 'LOWER HANDS TO PUNCH', 'warning', 0.85);
-        } else if (
-          latest.blue.defenseLockRemaining > 0 ||
-          latest.blue.guardRecoveryRemaining > 0 ||
-          latest.blue.punchRecoveryRemaining > 0 ||
-          latest.blue.punchRestRemaining > 0
-        ) {
-          emitHudEvent('recovering', 'STAGGERED / RECOVERING', 'warning', 0.75);
-        }
+        match.attack(intent.type, latest.roundId, hand);
+        syncAttackOutcomeHud(match);
         publish();
       }
     }
@@ -1324,6 +1350,8 @@ export function createQuestArenaSession(
     lastEvadeKind = null;
     clearDamageVignette();
     feedbackStream.reset();
+    seenOutcomeId = match?.getAttackOutcomes().at(-1)?.id ?? 0;
+    reportedOutcomeResolutions.clear();
     neutralizeCombatGestures();
     const roundId = match?.getSnapshot().roundId;
     if (roundId !== undefined) {
@@ -1540,6 +1568,61 @@ export function createQuestArenaSession(
   function notifyFrame(dtSeconds = 0) {
     advanceIntro(dtSeconds);
     frameListeners.forEach((listener) => listener(dtSeconds));
+  }
+
+  function syncAttackOutcomeHud(activeMatch: ArenaMatch) {
+    const outcomes = activeMatch.getAttackOutcomes(0);
+    const snap = activeMatch.getSnapshot();
+    const telemetry = activeMatch.getQuestCombatTelemetry();
+    const tutorialHud =
+      isTutorial && tutorialController
+        ? tutorialController.getHudState(snap.blue.punchProgress)
+        : null;
+    const progress =
+      isTutorial && tutorialHud?.step === 'punch-combo'
+        ? tutorialHud.punchComboCount
+        : snap.blue.punchProgress;
+    for (const outcome of outcomes) {
+      if (outcome.fighter !== 'blue') continue;
+      if (outcome.id > seenOutcomeId && outcome.queueStatus === 'dropped') {
+        seenOutcomeId = outcome.id;
+        reportedOutcomeResolutions.add(outcome.id);
+        if (outcome.dropReason === 'uppercut-locked') {
+          emitHudEvent(
+            'uppercut-not-ready',
+            `UPPERCUT LOCKED (${progress}/3 HITS)`,
+            'warning',
+            0.9
+          );
+        } else if (outcome.dropReason === 'guard-held') {
+          emitHudEvent('drop-guard', 'LOWER HANDS TO PUNCH', 'warning', 0.85);
+        } else if (
+          outcome.dropReason === 'staggered' ||
+          outcome.dropReason === 'recovery' ||
+          outcome.dropReason === 'rest'
+        ) {
+          emitHudEvent('recovering', 'STAGGERED / RECOVERING', 'warning', 0.75);
+        }
+        continue;
+      }
+      if (outcome.id > seenOutcomeId) {
+        seenOutcomeId = outcome.id;
+      }
+      if (outcome.resolution === 'missed' && !reportedOutcomeResolutions.has(outcome.id)) {
+        reportedOutcomeResolutions.add(outcome.id);
+        const reqReach = outcome.kind === 'uppercut' ? telemetry.uppercutReach : telemetry.reach;
+        const missDistance = outcome.distanceAtResolution ?? telemetry.distance;
+        if (missDistance > reqReach + 0.004) {
+          emitHudEvent('out-of-range', 'OUT OF RANGE — STEP CLOSER', 'warning', 0.9);
+        }
+      }
+    }
+    if (reportedOutcomeResolutions.size > 64) {
+      reportedOutcomeResolutions.clear();
+      for (const entry of outcomes) {
+        if (entry.resolution !== 'pending') reportedOutcomeResolutions.add(entry.id);
+      }
+    }
   }
 
   function applyTutorialTransition(transition: QuestTutorialStepTransition | null) {
@@ -1778,6 +1861,7 @@ export function createQuestArenaSession(
         if (events.length > 0) {
           dispatchCombatFeedback(events);
         }
+        syncAttackOutcomeHud(match);
         if (
           isTutorial &&
           tutorialController &&
@@ -1913,6 +1997,8 @@ export function createQuestArenaSession(
     locomotionNeedsNeutral = false;
     clearDamageVignette();
     feedbackStream.reset();
+    seenOutcomeId = 0;
+    reportedOutcomeResolutions.clear();
     desiredGuardHeld = false;
     guardNeedsPhysicalRelease = false;
     prevBlueExhausted = false;
@@ -2421,6 +2507,9 @@ export function createQuestArenaSession(
     },
     getBodyClip() {
       return bodyTracker.clip;
+    },
+    getAttackOutcomes(sinceId = 0): ArenaAttackOutcome[] {
+      return match ? match.getAttackOutcomes(sinceId) : [];
     },
     animationApplied(id: FighterId, animationId: number) {
       match?.animationApplied(id, animationId);
