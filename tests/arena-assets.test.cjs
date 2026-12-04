@@ -247,6 +247,8 @@ for (const { file } of combatManifest.files) {
       ['Combo_PunchR', 0.3],
       ['Combo_UppercutL', 0.48],
       ['Combo_UppercutR', 0.48],
+      ['HitFrontDazed', 0.75],
+      ['HitFrontDazed', 1.5],
     ]) {
       const sampleTime = Math.round(time * 60) / 60;
       const trs = json.nodes.map((n) => ({
@@ -340,7 +342,7 @@ for (const file of ['Mike_Player1_Blue_Combat_AR.glb', 'Mike_Player2_RedOrange_C
     const original = file.replace('_Combat_AR.glb', '_AR.glb'),
       before = readGLB(original),
       after = readGLB(file);
-    assert.equal(after.json.animations.length, 37);
+    assert.equal(after.json.animations.length, 38);
     assert.deepEqual(
       after.json.animations.map(({ name }) => name),
       [...before.json.animations, ...combatManifest.clips].map(({ name }) => name)

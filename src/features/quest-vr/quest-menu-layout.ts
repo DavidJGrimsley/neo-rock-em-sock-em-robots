@@ -1,4 +1,9 @@
-import { DEFAULT_QUEST_SETTINGS, type QuestUserSettings } from './quest-tuning.ts';
+import {
+  DEFAULT_QUEST_SETTINGS,
+  normalizeQuestCpuDifficulty,
+  type QuestCpuDifficulty,
+  type QuestUserSettings,
+} from './quest-tuning.ts';
 
 // Pixel rectangles and metre frames are the same buttons. The headset menu
 // card layer (quest-menu-compositor.ts) draws a compact padded button card
@@ -152,6 +157,9 @@ export const QUEST_MENU_ACTIONS = [
   'rounds-1',
   'rounds-3',
   'rounds-5',
+  'cpu-easy',
+  'cpu-normal',
+  'cpu-hard',
   'fight-indicators',
 ] as const;
 export type QuestMenuAction = (typeof QUEST_MENU_ACTIONS)[number];
@@ -189,7 +197,14 @@ export interface QuestMenuButton {
 export interface QuestMenuDrawOp {
   op: 'roundRect' | 'text' | 'image';
   x: number;
+  /** Top of the text em box; QuestPanel adds the font ascent to reach the baseline. */
   y: number;
+  /**
+   * Optional vertical centre for button labels. QuestPanel places the baseline so the
+   * cap height straddles this line, which visually centres the glyphs in the button.
+   * `y` stays as the em-box fallback for renderers that predate this field.
+   */
+  centerY?: number;
   width?: number;
   height?: number;
   radius?: number;
@@ -254,13 +269,25 @@ export interface QuestOptionsModel {
   specKey: string;
 }
 
-type QuestOptionFields = { rounds: 1 | 3 | 5; fightIndicatorsEnabled: boolean };
+type QuestOptionFields = {
+  rounds: 1 | 3 | 5;
+  fightIndicatorsEnabled: boolean;
+  cpuDifficulty: QuestCpuDifficulty;
+};
 
 /** Lane 1 may not have landed rounds / fightIndicatorsEnabled yet. */
 export function readQuestOptionFields(settings?: QuestUserSettings | null): QuestOptionFields {
-  const extra = (settings ?? {}) as { rounds?: 1 | 3 | 5; fightIndicatorsEnabled?: boolean };
+  const extra = (settings ?? {}) as {
+    rounds?: 1 | 3 | 5;
+    fightIndicatorsEnabled?: boolean;
+    cpuDifficulty?: unknown;
+  };
   const rounds: 1 | 3 | 5 = extra.rounds === 1 || extra.rounds === 5 ? extra.rounds : 3;
-  return { rounds, fightIndicatorsEnabled: extra.fightIndicatorsEnabled === true };
+  return {
+    rounds,
+    fightIndicatorsEnabled: extra.fightIndicatorsEnabled === true,
+    cpuDifficulty: normalizeQuestCpuDifficulty(extra.cpuDifficulty),
+  };
 }
 
 const cardPaddingX = 48;
@@ -477,31 +504,39 @@ export function questMenuHit(
 }
 
 const OPTIONS_PAD_X = 40;
-const OPTIONS_ROW_H = 144;
-const OPTIONS_ROW_Y = [128, 292, 456] as const;
+const OPTIONS_ROW_H = 108;
+const OPTIONS_ROW_Y = [96, 216, 336, 456] as const;
 const OPTIONS_FULL_W = QUEST_OPTIONS_TEXTURE.widthPx - OPTIONS_PAD_X * 2;
+const OPTIONS_LABEL_W = 176;
+const OPTIONS_CHIP_GAP = 16;
+
+function optionChips(
+  choices: { action: QuestMenuAction; label: string }[],
+  row: number
+): QuestMenuButton[] {
+  const chipW = Math.floor(
+    (OPTIONS_FULL_W - OPTIONS_LABEL_W - OPTIONS_CHIP_GAP * choices.length) / choices.length
+  );
+  let x = OPTIONS_PAD_X + OPTIONS_LABEL_W + OPTIONS_CHIP_GAP;
+  return choices.map((choice) => {
+    const button: QuestMenuButton = {
+      action: choice.action,
+      label: choice.label,
+      x,
+      y: OPTIONS_ROW_Y[row],
+      width: chipW,
+      height: OPTIONS_ROW_H,
+    };
+    x += chipW + OPTIONS_CHIP_GAP;
+    return button;
+  });
+}
 
 export function questOptionsButtons(
   options: { posture?: QuestMenuPosture; settings?: QuestUserSettings } = {}
 ): QuestMenuButton[] {
   const posture = options.posture ?? 'standing';
   const { fightIndicatorsEnabled } = readQuestOptionFields(options.settings);
-  const labelW = 176;
-  const gap = 16;
-  const roundW = Math.floor((OPTIONS_FULL_W - labelW - gap * 3) / 3);
-  let roundX = OPTIONS_PAD_X + labelW + gap;
-  const roundsButtons = ([1, 3, 5] as const).map((value) => {
-    const button: QuestMenuButton = {
-      action: value === 1 ? 'rounds-1' : value === 5 ? 'rounds-5' : 'rounds-3',
-      label: String(value),
-      x: roundX,
-      y: OPTIONS_ROW_Y[1],
-      width: roundW,
-      height: OPTIONS_ROW_H,
-    };
-    roundX += roundW + gap;
-    return button;
-  });
   return [
     {
       action: 'posture',
@@ -511,12 +546,27 @@ export function questOptionsButtons(
       width: OPTIONS_FULL_W,
       height: OPTIONS_ROW_H,
     },
-    ...roundsButtons,
+    ...optionChips(
+      [
+        { action: 'rounds-1', label: '1' },
+        { action: 'rounds-3', label: '3' },
+        { action: 'rounds-5', label: '5' },
+      ],
+      1
+    ),
+    ...optionChips(
+      [
+        { action: 'cpu-easy', label: 'Easy' },
+        { action: 'cpu-normal', label: 'Normal' },
+        { action: 'cpu-hard', label: 'Hard' },
+      ],
+      2
+    ),
     {
       action: 'fight-indicators',
       label: fightIndicatorsEnabled ? 'Indicators: On' : 'Indicators: Off',
       x: OPTIONS_PAD_X,
-      y: OPTIONS_ROW_Y[2],
+      y: OPTIONS_ROW_Y[3],
       width: OPTIONS_FULL_W,
       height: OPTIONS_ROW_H,
     },
@@ -562,11 +612,13 @@ function optionsButtonColors(
   button: QuestMenuButton,
   hovered: boolean,
   rounds: 1 | 3 | 5,
-  fightIndicatorsEnabled: boolean
+  fightIndicatorsEnabled: boolean,
+  cpuDifficulty: QuestCpuDifficulty
 ) {
   const selectedRound = button.action === `rounds-${rounds}`;
   const selectedIndicators = button.action === 'fight-indicators' && fightIndicatorsEnabled;
-  if (selectedRound || selectedIndicators) {
+  const selectedCpu = button.action === `cpu-${cpuDifficulty}`;
+  if (selectedRound || selectedIndicators || selectedCpu) {
     return { fill: hovered ? '#0369a1' : SELECTED, text: PAPER };
   }
   if (button.action === 'posture' || button.action === 'fight-indicators') {
@@ -614,7 +666,7 @@ export function buildQuestOptionsPanel(
     {
       op: 'roundRect',
       x: OPTIONS_PAD_X,
-      y: 96,
+      y: 80,
       width: OPTIONS_FULL_W,
       height: 4,
       radius: 2,
@@ -625,6 +677,20 @@ export function buildQuestOptionsPanel(
       text: 'Rounds',
       x: OPTIONS_PAD_X,
       y: OPTIONS_ROW_Y[1] + (OPTIONS_ROW_H - 40) / 2,
+      centerY: OPTIONS_ROW_Y[1] + OPTIONS_ROW_H / 2,
+      size: 40,
+      color: PAPER,
+      align: 'left',
+      bold: true,
+      ...(font ? { font } : {}),
+      maxWidth: 168,
+    },
+    {
+      op: 'text',
+      text: 'CPU',
+      x: OPTIONS_PAD_X,
+      y: OPTIONS_ROW_Y[2] + (OPTIONS_ROW_H - 40) / 2,
+      centerY: OPTIONS_ROW_Y[2] + OPTIONS_ROW_H / 2,
       size: 40,
       color: PAPER,
       align: 'left',
@@ -638,7 +704,8 @@ export function buildQuestOptionsPanel(
       button,
       options.hover === button.action,
       fields.rounds,
-      fields.fightIndicatorsEnabled
+      fields.fightIndicatorsEnabled,
+      fields.cpuDifficulty
     );
     const size = button.action.startsWith('rounds-') ? 48 : 40;
     ops.push({
@@ -655,6 +722,7 @@ export function buildQuestOptionsPanel(
       text: button.label,
       x: button.x + button.width / 2,
       y: button.y + (button.height - size) / 2,
+      centerY: button.y + button.height / 2,
       size,
       color: colors.text,
       align: 'center',
@@ -757,6 +825,7 @@ function pushButton(
     text: button.label,
     x: button.x + button.width / 2,
     y: button.y + (button.height - size) / 2,
+    centerY: button.y + button.height / 2,
     size,
     color: colors.text,
     align: 'center',

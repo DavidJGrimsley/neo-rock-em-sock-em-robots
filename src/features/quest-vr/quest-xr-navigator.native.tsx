@@ -55,6 +55,11 @@ export function questExitApp(): boolean {
   return false;
 }
 
+/** Back (Quest B) is consumed without exiting; the explicit Exit button calls questExitApp. */
+export function questConsumeBack(): boolean {
+  return true;
+}
+
 /**
  * Truthful in-headset failure scene shown if an unrecoverable JS/React error prevents
  * QuestArenaScene from rendering, rather than hanging on an infinite black screen or looping.
@@ -69,7 +74,7 @@ export function QuestFailureScene({
       <ViroSkyBox color="#000000" />
       <ViroAmbientLight color="#ffffff" intensity={800} />
       <ViroText
-        text={`Unable to start VR\n${errorMessage}\nSelect Exit or press Back to close.`}
+        text={`Unable to start VR\n${errorMessage}\nSelect Exit to close.`}
         position={[0, 0.25, -1.6]}
         scale={[0.05, 0.05, 0.05]}
         width={28}
@@ -196,8 +201,8 @@ let mountedVRRoots = 0;
 /**
  * Custom VRQuestScene root component for VRActivity.
  * Replaces ViroQuestEntryPoint's BackHandler (which called Viro's launchPanelThroughHome)
- * with clean app termination, attaches runtime lifecycle listeners, and wraps the scene
- * in a truthful 3D failure boundary.
+ * with a handler that consumes Back, attaches runtime lifecycle listeners, and wraps the
+ * scene in a truthful 3D failure boundary.
  */
 export function QuestVRSceneRoot() {
   registerQuestVRScene();
@@ -217,12 +222,12 @@ export function QuestVRSceneRoot() {
     };
   }, []);
 
+  // Viro routes the right controller B button to Activity.onBackPressed(). B must never
+  // close the app: VRActivity consumes Back natively, and this handler also consumes it
+  // (returning true stops BackHandler's exitApp default) so a missing native guard
+  // cannot exit either. Only the menu Exit button leaves VR.
   useEffect(() => {
-    const sub = BackHandler?.addEventListener?.('hardwareBackPress', () => {
-      questRuntime.exitRequested('hardware-back');
-      questExitApp();
-      return true;
-    });
+    const sub = BackHandler?.addEventListener?.('hardwareBackPress', questConsumeBack);
     return () => sub?.remove?.();
   }, []);
 

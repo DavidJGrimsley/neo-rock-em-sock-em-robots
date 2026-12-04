@@ -814,7 +814,7 @@ test('Quest bootstrap registers VRQuestScene and seeds default intent on Quest o
   assert.equal(registered, 1, 'Quest registers VRQuestScene once');
 });
 
-test('registerQuestVRScene registers custom VRQuestScene root, wires BackHandler exitApp, attaches lifecycle, and exposes QuestFailureScene', () => {
+test('registerQuestVRScene registers custom VRQuestScene root, consumes BackHandler without exit, attaches lifecycle, and exposes QuestFailureScene', () => {
   let intent = null;
   let errorCb = null;
   let registeredName = null;
@@ -913,7 +913,7 @@ test('registerQuestVRScene registers custom VRQuestScene root, wires BackHandler
   assert.ok(typeof errorCb === 'function');
 
   // Rendering QuestVRSceneRoot mounts ViroVRSceneNavigator directly, connects lifecycle listeners,
-  // and intercepts hardware Back to close the app cleanly without Viro launchPanelThroughHome.
+  // and consumes hardware Back (Quest B) without exiting or Viro launchPanelThroughHome.
   const rootTree = mod.QuestVRSceneRoot();
   const nav = nodes(rootTree).find((n) => n.type === 'ViroVRSceneNavigator');
   assert.ok(nav);
@@ -922,15 +922,21 @@ test('registerQuestVRScene registers custom VRQuestScene root, wires BackHandler
   assert.equal(runtime.getSnapshot().vrActivityState, 'paused');
   for (const listener of appStateListeners) listener('background');
   assert.equal(runtime.getSnapshot().appActive, false);
-  assert.equal(backHandlers.at(-1)(), true);
-  assert.equal(exitAppCalls, 1);
-  assert.equal(runtime.getSnapshot().exitRequest, 'hardware-back');
+  // B / Back is consumed (true stops BackHandler's exitApp default) and never exits.
+  assert.equal(backHandlers.at(-1), mod.questConsumeBack);
+  for (let press = 0; press < 3; press++) assert.equal(backHandlers.at(-1)(), true);
+  assert.equal(exitAppCalls, 0);
+  assert.equal(runtime.getSnapshot().exitRequest, null);
 
   // Truthful failure scene exposes Exit box calling exitApp without relaunching.
   const failTree = mod.QuestFailureScene({ errorMessage: 'Renderer failed' });
   const failBox = nodes(failTree).find((n) => n.type === 'ViroBox');
   failBox.props.onClickState(1);
-  assert.equal(exitAppCalls, 2);
+  assert.equal(exitAppCalls, 1);
+  assert.equal(runtime.getSnapshot().exitRequest, 'failure-exit');
+  assert.ok(
+    nodes(failTree).every((n) => n.type !== 'ViroText' || !/press Back/.test(n.props.text))
+  );
   assert.ok(
     nodes(failTree).some((n) => n.type === 'ViroText' && /Renderer failed/.test(n.props.text))
   );
@@ -1238,6 +1244,16 @@ test('Quest VRActivity prebuild plugin configures VR launcher manifest, system s
       patched,
       /override fun onActivityResumed\(other: Activity\)[\s\S]*?\bfinish\(\)/
     );
+    // Viro maps the right controller B button to Activity.onBackPressed(); VRActivity consumes it
+    // without forwarding to JS BackHandler or finishing, so B can never close the app.
+    assert.match(patched, /questBackButtonNoExit/);
+    const backOverride = patched.match(/override fun onBackPressed\(\) \{[\s\S]*?\n    \}/);
+    assert.ok(backOverride, 'VRActivity overrides onBackPressed');
+    assert.doesNotMatch(
+      backOverride[0],
+      /super\.onBackPressed|finish|exitApp|reactActivityDelegate/
+    );
+    assert.equal(patched.match(/override fun onBackPressed\(\)/g).length, 1);
 
     // Re-running patchVRActivitySource, patchMainActivitySource, and the finalized mod is idempotent.
     assert.equal(withQuestVRActivity.patchVRActivitySource(patched), patched);
@@ -1248,6 +1264,13 @@ test('Quest VRActivity prebuild plugin configures VR launcher manifest, system s
         ''
       );
     assert.equal(withQuestVRActivity.patchVRActivitySource(previouslyPatched), patched);
+    // An existing prebuild from before the Back guard gains it on the next patch.
+    const beforeBackGuard = patched.replace(
+      /    \/\/ questBackButtonNoExit[\s\S]*?override fun onBackPressed\(\) \{[\s\S]*?\n    \}\n\n/,
+      ''
+    );
+    assert.doesNotMatch(beforeBackGuard, /onBackPressed/);
+    assert.equal(withQuestVRActivity.patchVRActivitySource(beforeBackGuard), patched);
     const mainActivityPath = path.join(pkgDir, 'MainActivity.kt');
     const patchedMain = fs.readFileSync(mainActivityPath, 'utf8');
     assert.match(patchedMain, /override fun onNewIntent\(intent: Intent\)/);

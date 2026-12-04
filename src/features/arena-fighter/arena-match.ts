@@ -47,6 +47,7 @@ import {
 type RoundCue = Extract<AnnouncementKey, `round${number}`>;
 
 export interface MatchSnapshot extends ArenaSnapshot {
+  finisherRemaining: number;
   mainAudioSource: MainAudioSource;
   announcement: ArenaAnnouncement | null;
   audioAvailable: boolean;
@@ -58,6 +59,8 @@ export interface MatchSnapshot extends ArenaSnapshot {
   stage: MatchPhase;
   rounds: MatchLength;
   wins: Record<FighterId, number>;
+  /** Round index inside the current match. Rematch resets it. `roundId` stays the lifetime id. */
+  matchRound: number;
   countdown: number;
   localReady: boolean;
   peerReady: boolean;
@@ -97,7 +100,15 @@ export class ArenaMatch {
   private matchId = 1;
   private epoch = 0;
   private wins = { blue: 0, red: 0 };
+  private matchRound = 1;
   private countdown = 0;
+  private readonly combatRules: typeof ARENA_RULES & {
+    victoryFinisher?: boolean;
+    hiddenVictor?: FighterId;
+    koHoldSeconds?: number;
+    resultUnlockSeconds?: number;
+    victoryRevealSeconds?: number;
+  };
   private mainAudioSource: MainAudioSource;
   private announcement: ArenaAnnouncement | null = null;
   private pendingRoundCue: RoundCue | null = null;
@@ -109,6 +120,8 @@ export class ArenaMatch {
   private cueSequence = 0;
   private battleMusicStarted = false;
   private knockout: Knockout | null = null;
+  private finisherUsed = false;
+  private readonly questVictoryFinisher: boolean;
   private presentation: ArenaPresentation | null = null;
   private localReady = false;
   private peer: PeerInput | null = null;
@@ -150,11 +163,20 @@ export class ArenaMatch {
     now = () => Date.now(),
     rules: ConstructorParameters<typeof ArenaController>[0] = {},
     mainAudioSource: MainAudioSource = 'host',
-    space: ArenaSpace = 'same-space'
+    space: ArenaSpace = 'same-space',
+    questVictoryFinisher = false
   ) {
+    this.questVictoryFinisher = questVictoryFinisher;
     this.mode = mode;
     this.space = space;
-    this.prediction = new ArenaPrediction({ ...ARENA_RULES, ...rules });
+    this.combatRules = { ...ARENA_RULES, ...rules } as typeof ARENA_RULES & {
+      victoryFinisher?: boolean;
+      hiddenVictor?: FighterId;
+      koHoldSeconds?: number;
+      resultUnlockSeconds?: number;
+      victoryRevealSeconds?: number;
+    };
+    this.prediction = new ArenaPrediction(this.combatRules);
     this.localFighter = mode === 'guest' ? 'red' : 'blue';
     this.rounds = rounds;
     this.mainAudioSource = space === 'remote' ? 'both' : mainAudioSource;
@@ -595,6 +617,7 @@ export class ArenaMatch {
     this.round.setHeadEvasion(input, roundId, this.localFighter);
   };
   private command(kind: CombatCommand, roundId: number, preferredHand?: 'L' | 'R') {
+    if (this.round.getFinisherRemaining() > 0 && kind !== 'uppercut') return false;
     if (
       roundId !== this.snapshot.roundId ||
       this.snapshot.phase !== 'fighting' ||
@@ -752,10 +775,12 @@ export class ArenaMatch {
     this.publish();
   }
   private startCountdown(holdRoundCue: boolean) {
+    this.finisherUsed = false;
     this.localReady = false;
     this.clearInput();
     this.epoch++;
-    const cue = `round${Math.min(5, this.wins.blue + this.wins.red + 1)}` as RoundCue;
+    this.matchRound = Math.min(5, this.wins.blue + this.wins.red + 1);
+    const cue = `round${this.matchRound}` as RoundCue;
     this.countdown = voiceDuration(cue) + voiceDuration('ready') + AUDIO_BUFFER * 2;
     this.stage = 'countdown';
     this.battleMusicStarted = true;
@@ -821,9 +846,13 @@ export class ArenaMatch {
       this.round.clearHeldMovement();
     }
     if (this.mode !== 'guest' && simulate) this.advanceMatch(dt, options?.holdRoundCue ?? false);
+    // A capped celebration keeps playing behind the result card until its clip ends.
+    const settlingCelebration =
+      this.combatRules.victoryRevealSeconds !== undefined &&
+      (this.stage === 'intermission' || this.stage === 'finished');
     if (
       this.presentation &&
-      this.stage === 'presenting' &&
+      (this.stage === 'presenting' || settlingCelebration) &&
       simulate &&
       this.round.getSnapshot().impactPauseRemaining === 0
     )
@@ -872,6 +901,18 @@ export class ArenaMatch {
         }
       }
     } else if (this.stage === 'fighting' && round.outcome) {
+      if (
+        this.questVictoryFinisher &&
+        this.mode === 'solo' &&
+        !this.finisherUsed &&
+        round.outcome === 'blue' &&
+        this.wins.blue + 1 >= Math.ceil(this.rounds / 2) &&
+        this.round.getKnockoutAttackKind() !== 'uppercut'
+      ) {
+        this.finisherUsed = true;
+        this.clearInput();
+        if (this.round.startVictoryFinisher()) return;
+      }
       this.knockout = {
         id: this.matchId + ':' + round.roundId,
         outcome: round.outcome,
@@ -896,7 +937,7 @@ export class ArenaMatch {
         ) as NonNullable<Knockout['motion']>,
       };
       this.round.setVictoryCelebration(this.knockout.matchVictory);
-      this.presentation = new ArenaPresentation(this.knockout, round);
+      this.presentation = new ArenaPresentation(this.knockout, round, this.combatRules);
       for (const id of ['blue', 'red'] as const)
         if (this.appliedAnimations[id] !== undefined)
           this.presentation.applied(id, this.appliedAnimations[id]!);
@@ -913,7 +954,7 @@ export class ArenaMatch {
         Math.max(this.wins.blue, this.wins.red) >= Math.ceil(this.rounds / 2)
           ? 'finished'
           : 'intermission';
-      this.countdown = 2;
+      this.countdown = this.combatRules.resultUnlockSeconds ?? 2;
       this.localReady = false;
       this.epoch++;
       this.announcement = null;
@@ -1219,6 +1260,7 @@ export class ArenaMatch {
                 ? 'Match complete'
                 : '';
     const next: MatchSnapshot = {
+      finisherRemaining: this.round.getFinisherRemaining(),
       mainAudioSource: this.mainAudioSource,
       announcement: this.announcement ? { ...this.announcement } : null,
       audioAvailable: this.audioAvailable,
@@ -1290,6 +1332,10 @@ export class ArenaMatch {
       stage: this.stage,
       rounds: this.rounds,
       wins: { ...this.wins },
+      matchRound:
+        this.mode === 'guest'
+          ? Math.min(5, Math.max(1, this.wins.blue + this.wins.red + 1))
+          : this.matchRound,
       countdown: Math.ceil(this.countdown),
       localReady: this.localReady,
       peerReady:

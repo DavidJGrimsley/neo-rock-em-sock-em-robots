@@ -105,6 +105,14 @@
       "sourceSampleSha256": "ba3acbfdf5887488253e6cd5878797a1f9e5990abf60ecf980f3ca5a0a2c1360"
     },
     {
+      "name": "HitFrontDazed",
+      "durationSeconds": 3.0,
+      "loopRecommended": true,
+      "derivation": "Idle loop with a 0.6-weight HitFront reel layered as a local offset from its first frame; the reel eases to 0.22s and back once per 3s loop",
+      "file": null,
+      "sourceSampleSha256": "74ad8e4e5947bb7c3e1e799beddf4ab36673796a47acacf647949020b6e30b30"
+    },
+    {
       "name": "Combo_PunchL_Q",
       "durationSeconds": 0.65,
       "loopRecommended": false,
@@ -140,13 +148,13 @@
   "files": [
     {
       "file": "Mike_Player1_Blue_Combat_AR.glb",
-      "bytes": 20278960,
-      "sha256": "8a0a20c7104819dc3110798eb7dce95f42e4ca48eff8a5cf5b953e29c911784c"
+      "bytes": 20651244,
+      "sha256": "56c7babc6427316d9265318be53aa7b5c071f81b90f54f0b16202d696dbeefcf"
     },
     {
       "file": "Mike_Player2_RedOrange_Combat_AR.glb",
-      "bytes": 19388208,
-      "sha256": "51c8a18d57bb8a4a7f8302339f3036a39053397f6654c93084f218eafde13a42"
+      "bytes": 19760496,
+      "sha256": "03fbadb625a33be02ce42def2f680e3fd85684dd485b59dca6cf0406c69464cc"
     }
   ],
   "preservesOriginalGeometrySkinningTexturesAndAnimationSamples": true,
@@ -164,7 +172,7 @@
     "Fight_Arena.glb": "a02bdcce1731f00381511dbf9e9d796d6707a536b771480eef8ce43f7b895735",
     "Mike_Player1_Blue_AR.glb": "906e8fa6902683cebc3850806353be117e92db8ab4b8118f5e638ee112b4696d",
     "Mike_Player2_RedOrange_AR.glb": "3dcbd37716c377d2314ab40c8f4542fc0d48905189f288ae5e7e455757e47948",
-    "fighter-animation-manifest.json": "23dee83a96444473b83e30e569666ae8f3f06cfa04db84ad9381e90101a75eef"
+    "fighter-animation-manifest.json": "6a2e8738195ce71acbfb6c48858eae85d9feeb7e9d66136183ddd512e8e6daa6"
   },
   "previewInspection": {
     "packSha256": "1370c228d11a35d5ff02d2387823bbe4e9bf671a572208a1bac2923205682070",
@@ -187,10 +195,10 @@
     }
   },
   "previousPackHashes": {
-    "Mike_Player1_Blue_Combat_AR.glb": "ac3afd1fa615a2ea5b34de72f22a5780a158369e7b425d619dfcc5cd3b69833f",
-    "Mike_Player2_RedOrange_Combat_AR.glb": "a8436e15934cfc82c0f1bbc8c10b63d07289b9787656d5ffcfcf49a362bd7ba5"
+    "Mike_Player1_Blue_Combat_AR.glb": "8a0a20c7104819dc3110798eb7dce95f42e4ca48eff8a5cf5b953e29c911784c",
+    "Mike_Player2_RedOrange_Combat_AR.glb": "51c8a18d57bb8a4a7f8302339f3036a39053397f6654c93084f218eafde13a42"
   },
-  "collisionDataSha256": "4085c5a774fc951f80cf26000702e5e25d62c750e585a66ad649b6f43baf6556",
+  "collisionDataSha256": "9ca5b1cc9f4233a7ee11eac321b83c5e57bb5454a1bc06650874e162592f5421",
   "previousContactPreviewInspection": {
     "packHashes": {
       "Mike_Player1_Blue_Combat_AR.glb": "ac3afd1fa615a2ea5b34de72f22a5780a158369e7b425d619dfcc5cd3b69833f",

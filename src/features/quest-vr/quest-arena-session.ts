@@ -69,8 +69,10 @@ import {
 
 const {
   DEFAULT_QUEST_SETTINGS,
+  normalizeQuestCpuDifficulty,
   normalizeQuestMovementMode,
   QUEST_TUNING,
+  questCpuRuleOverlay,
   questHapticPatternForFeedback,
 } = questTuning;
 
@@ -202,6 +204,15 @@ export const QUEST_ARENA_RULES = {
   questLiveGloveContact: true,
   questGloveContactRadius: 0.0125,
   cpuGuardHoldSeconds: QUEST_TUNING.cpu.guardHoldSeconds ?? 0.8,
+  // First-person Blue cannot see its own victory dance. Hold on the fallen fighter, then results.
+  hiddenVictor: 'blue',
+  koHoldSeconds: 0.35,
+  resultUnlockSeconds: 0.75,
+  // A visible Red win plays one Victory, no finisher, and results after 1.2 s of it. The clip
+  // finishes behind the result card. Phone AR keeps two plays, the finisher, and a 2 s unlock.
+  victoryRepeats: 1,
+  victoryFinisher: false,
+  victoryRevealSeconds: 1.2,
 } as const;
 const sessionLease = 1;
 const MAX_STEP_DT_S = 0.05;
@@ -439,6 +450,7 @@ export function createQuestArenaSession(
     fightIndicatorsEnabled: normalizeQuestFightIndicatorsSafe(
       defaultSettings.fightIndicatorsEnabled
     ),
+    cpuDifficulty: normalizeQuestCpuDifficulty(defaultSettings.cpuDifficulty),
   };
   try {
     settings.movementMode = normalizeQuestMovementMode(movementPreference?.read());
@@ -460,6 +472,13 @@ export function createQuestArenaSession(
     }
   } catch {
     // Missing or corrupt native preferences must never prevent entering the arena.
+  }
+  try {
+    if (typeof movementPreference?.readCpuDifficulty === 'function') {
+      settings.cpuDifficulty = normalizeQuestCpuDifficulty(movementPreference.readCpuDifficulty());
+    }
+  } catch {
+    settings.cpuDifficulty = 'easy';
   }
   let tutorialSeen = true;
   try {
@@ -575,6 +594,91 @@ export function createQuestArenaSession(
   let lastEvadeKind: 'duck' | 'weave' | null = null;
   let seenOutcomeId = 0;
   const reportedOutcomeResolutions = new Set<number>();
+  let finisherDiagnostics: {
+    roundId: number;
+    lastReportSecond: number;
+    firstOutcomeId: number;
+    reportedOutcomes: Set<number>;
+    samples: number;
+    openSamples: number;
+    lastInput: Record<string, unknown> | null;
+    leftMinY: number;
+    leftMaxY: number;
+    rightMinY: number;
+    rightMaxY: number;
+  } | null = null;
+
+  function logFinisherState(activeMatch: ArenaMatch) {
+    const snap = activeMatch.getSnapshot();
+    if (snap.finisherRemaining <= 0 && !finisherDiagnostics) return;
+    const telemetry = activeMatch.getQuestCombatTelemetry();
+    if (snap.finisherRemaining > 0 && !finisherDiagnostics) {
+      const outcomes = activeMatch.getAttackOutcomes(0);
+      finisherDiagnostics = {
+        roundId: snap.roundId,
+        lastReportSecond: -1,
+        firstOutcomeId: Math.max(0, ...outcomes.map((outcome) => outcome.id)),
+        reportedOutcomes: new Set(),
+        samples: 0,
+        openSamples: 0,
+        lastInput: null,
+        leftMinY: Infinity,
+        leftMaxY: -Infinity,
+        rightMinY: Infinity,
+        rightMaxY: -Infinity,
+      };
+      console.warn(
+        '[QuestFinisher] started',
+        JSON.stringify({
+          roundId: snap.roundId,
+          distance: telemetry.distance,
+          uppercutReach: telemetry.uppercutReach,
+        })
+      );
+    }
+    const diagnostic = finisherDiagnostics;
+    if (!diagnostic) return;
+    for (const outcome of activeMatch.getAttackOutcomes(diagnostic.firstOutcomeId)) {
+      if (outcome.fighter !== 'blue' || diagnostic.reportedOutcomes.has(outcome.id)) continue;
+      if (outcome.resolution === 'pending') continue;
+      diagnostic.reportedOutcomes.add(outcome.id);
+      console.warn('[QuestFinisher] outcome', JSON.stringify(outcome));
+    }
+    if (snap.finisherRemaining <= 0 || snap.roundId !== diagnostic.roundId) {
+      console.warn(
+        '[QuestFinisher] ended',
+        JSON.stringify({
+          stage: snap.stage,
+          opponentMode: snap.red.mode,
+          samples: diagnostic.samples,
+          openSamples: diagnostic.openSamples,
+        })
+      );
+      finisherDiagnostics = null;
+      return;
+    }
+    const second = Math.floor(5 - snap.finisherRemaining);
+    if (second === diagnostic.lastReportSecond) return;
+    diagnostic.lastReportSecond = second;
+    const travel = (min: number, max: number) =>
+      Number.isFinite(min) && Number.isFinite(max) ? Math.round((max - min) * 1000) / 1000 : null;
+    console.warn(
+      '[QuestFinisher] status',
+      JSON.stringify({
+        remaining: Math.round(snap.finisherRemaining * 100) / 100,
+        distance: telemetry.distance,
+        uppercutReach: telemetry.uppercutReach,
+        playerMode: snap.blue.mode,
+        uppercutReady: snap.blue.uppercutReady,
+        canUppercut: snap.blue.canUppercut,
+        samples: diagnostic.samples,
+        openSamples: diagnostic.openSamples,
+        lastInput: diagnostic.lastInput,
+        leftVerticalTravelM: travel(diagnostic.leftMinY, diagnostic.leftMaxY),
+        rightVerticalTravelM: travel(diagnostic.rightMinY, diagnostic.rightMaxY),
+      })
+    );
+  }
 
   function emitHudEvent(
     kind: QuestCombatHudEventKind,
@@ -673,9 +777,9 @@ export function createQuestArenaSession(
       playerGuardHeld: blue.guardHeld,
       playerStaminaExhausted,
       playerPunchProgress: effectivePunchProgress,
-      playerUppercutReady: blue.uppercutReady,
+      playerUppercutReady: snapshot.finisherRemaining > 0 || blue.uppercutReady,
       playerUppercutWindowRemaining: Math.ceil(Math.max(0, blue.uppercutWindowRemaining) * 4) / 4,
-      opponentHealth: red.health,
+      opponentHealth: snapshot.finisherRemaining > 0 ? 0 : red.health,
       opponentMaxHealth: telemetry.maxHealth,
       opponentGuardState: red.guardState,
       opponentGuardStamina: quantizedOpponentStamina,
@@ -699,13 +803,14 @@ export function createQuestArenaSession(
           }
         : null,
       event: activeHudEvent,
+      finisherRemaining: Math.ceil(snapshot.finisherRemaining * 4) / 4,
       announcement: snapshot.announcement
         ? { id: snapshot.announcement.id, key: snapshot.announcement.key }
         : null,
       countdown: snapshot.countdown,
       roundNumber: snapshot.announcement?.key.startsWith('round')
         ? Number(snapshot.announcement.key.slice(5))
-        : Math.max(1, snapshot.roundId || snapshot.wins.blue + snapshot.wins.red + 1),
+        : snapshot.matchRound,
       wins: { blue: snapshot.wins.blue, red: snapshot.wins.red },
       totalRounds: snapshot.rounds,
       fightIndicatorsEnabled: settings.fightIndicatorsEnabled,
@@ -1054,6 +1159,34 @@ export function createQuestArenaSession(
     syncGestureFrame(head);
     const snap = match?.getSnapshot();
     const combatOpen = isCombatInputGateOpen(snap, head, sample, status, nowNs);
+    if (finisherDiagnostics && snap?.finisherRemaining && !isDuplicateLiveSample) {
+      finisherDiagnostics.samples++;
+      if (combatOpen) finisherDiagnostics.openSamples++;
+      finisherDiagnostics.lastInput = {
+        status,
+        focused: sample?.focused ?? false,
+        actionsReady: sample?.actionsReady ?? false,
+        fresh: isInputFreshForCombat(sample, nowNs),
+        trackedGrip: sample ? hasTrackedCombatGrip(sample) : false,
+        recentering: recenterNeutral || head.recentering === true,
+        sampleEpoch: sample?.refEpoch ?? null,
+        headEpoch: head.refEpoch ?? null,
+        menuFocused,
+        paused,
+      };
+      for (const hand of ['left', 'right'] as const) {
+        const grip = sample?.[hand].grip;
+        const y = grip?.tracking === 'tracked' ? grip.position?.[1] : undefined;
+        if (typeof y !== 'number' || !Number.isFinite(y)) continue;
+        if (hand === 'left') {
+          finisherDiagnostics.leftMinY = Math.min(finisherDiagnostics.leftMinY, y);
+          finisherDiagnostics.leftMaxY = Math.max(finisherDiagnostics.leftMaxY, y);
+        } else {
+          finisherDiagnostics.rightMinY = Math.min(finisherDiagnostics.rightMinY, y);
+          finisherDiagnostics.rightMaxY = Math.max(finisherDiagnostics.rightMaxY, y);
+        }
+      }
+    }
     if (isDuplicateLiveSample && combatOpen && match && snap) {
       syncBlueExhaustionLatch(snap);
       if (
@@ -1149,7 +1282,23 @@ export function createQuestArenaSession(
       } else if (intent.type === 'punch' || intent.type === 'uppercut') {
         const hand: 'L' | 'R' = intent.hand === 'left' ? 'L' : 'R';
         const latest = match.getSnapshot();
-        match.attack(intent.type, latest.roundId, hand);
+        const accepted = match.attack(intent.type, latest.roundId, hand);
+        if (latest.finisherRemaining > 0) {
+          const telemetry = match.getQuestCombatTelemetry();
+          console.warn(
+            '[QuestFinisher] gesture',
+            JSON.stringify({
+              kind: intent.type,
+              hand,
+              accepted,
+              remaining: latest.finisherRemaining,
+              distance: telemetry.distance,
+              uppercutReach: telemetry.uppercutReach,
+              playerMode: latest.blue.mode,
+              canUppercut: latest.blue.canUppercut,
+            })
+          );
+        }
         syncAttackOutcomeHud(match);
         publish();
       }
@@ -1208,10 +1357,16 @@ export function createQuestArenaSession(
     };
   }
 
+  /**
+   * `observeOnly`: a sample that aged past the combat freshness limit inside a live catch-up
+   * batch (JS poll stalled while native kept sampling). It still records A releases/presses so a
+   * press made during the stall is not lost, but it never starts or cancels a dash.
+   */
   function evaluateDashForSample(
     sample: QuestInputSample | null,
     status: QuestInputStatus,
-    head: QuestHeadLocomotionState & { referenceResets?: number }
+    head: QuestHeadLocomotionState & { referenceResets?: number },
+    observeOnly = false
   ) {
     const inActiveFight =
       !paused && !locomotionNeedsNeutral && match?.getSnapshot().stage === 'fighting';
@@ -1223,13 +1378,15 @@ export function createQuestArenaSession(
       appActive,
       recenterNeutral,
       head,
+      observeOnly,
+      // The controller keeps every rule: stamina, cooldown, attack/guard state, collisions.
+      tryDash: (direction) =>
+        match !== null && match.dash(direction, match.getSnapshot().roundId) === true,
       ...movementReference(),
     });
     dashTriggerState = evalResult.nextState;
     if (evalResult.neutralized) {
       if (match?.cancelDash()) notifyFrame(0);
-    } else if (evalResult.triggered && evalResult.direction && match) {
-      match.dash(evalResult.direction, match.getSnapshot().roundId);
     }
   }
 
@@ -1862,6 +2019,7 @@ export function createQuestArenaSession(
           dispatchCombatFeedback(events);
         }
         syncAttackOutcomeHud(match);
+        logFinisherState(match);
         if (
           isTutorial &&
           tutorialController &&
@@ -1998,6 +2156,7 @@ export function createQuestArenaSession(
     clearDamageVignette();
     feedbackStream.reset();
     seenOutcomeId = 0;
+    finisherDiagnostics = null;
     reportedOutcomeResolutions.clear();
     desiredGuardHeld = false;
     guardNeedsPhysicalRelease = false;
@@ -2130,12 +2289,19 @@ export function createQuestArenaSession(
           punchDamage: 6,
           uppercutDamage: 10,
         }
-      : { ...QUEST_ARENA_RULES, ...rulesOverride };
+      : {
+          ...QUEST_ARENA_RULES,
+          ...questCpuRuleOverlay(settings.cpuDifficulty),
+          ...rulesOverride,
+        };
     const created = new ArenaMatch(
       'solo',
       rounds,
       undefined,
-      matchRules as Partial<typeof ARENA_RULES>
+      matchRules as Partial<typeof ARENA_RULES>,
+      undefined,
+      undefined,
+      !tutorialMode
     );
     unsubscribe = created.subscribe(() => publish());
     const token = created.attachSession(sessionLease);
@@ -2196,6 +2362,7 @@ export function createQuestArenaSession(
       const previousMode = settings.movementMode;
       const previousRounds = settings.rounds;
       const previousIndicators = settings.fightIndicatorsEnabled;
+      const previousDifficulty = settings.cpuDifficulty;
       settings = {
         ...settings,
         ...partial,
@@ -2207,6 +2374,9 @@ export function createQuestArenaSession(
           partial.fightIndicatorsEnabled !== undefined
             ? partial.fightIndicatorsEnabled
             : previousIndicators
+        ),
+        cpuDifficulty: normalizeQuestCpuDifficulty(
+          partial.cpuDifficulty !== undefined ? partial.cpuDifficulty : previousDifficulty
         ),
       };
       if (settings.movementMode !== previousMode) {
@@ -2229,6 +2399,13 @@ export function createQuestArenaSession(
       if (settings.fightIndicatorsEnabled !== previousIndicators) {
         try {
           movementPreference?.writeFightIndicators?.(settings.fightIndicatorsEnabled);
+        } catch {
+          // Keep the current-session setting if native storage is unavailable.
+        }
+      }
+      if (settings.cpuDifficulty !== previousDifficulty) {
+        try {
+          movementPreference?.writeCpuDifficulty?.(settings.cpuDifficulty);
         } catch {
           // Keep the current-session setting if native storage is unavailable.
         }
@@ -2284,6 +2461,8 @@ export function createQuestArenaSession(
     ) {
       const isBatchLive = Boolean(batch && batch.length > 0 && status === 'live');
       const samples = isBatchLive ? batch! : [sample];
+      const batchNewestFresh =
+        isBatchLive && isInputFreshForCombat(samples[samples.length - 1] ?? null, nowNs);
       latestInputNowNs = nowNs;
       for (const nextSample of samples) {
         if (recenterNeutral) {
@@ -2444,7 +2623,18 @@ export function createQuestArenaSession(
             updateGestureFrameForTurn(readHeadState());
           }
         }
-        if (!duplicateActionSample) evaluateDashForSample(nextSample, inputStatus, head);
+        if (!duplicateActionSample) {
+          // A late sample in a live batch whose newest sample is fresh is backlog, not a dead
+          // source: it must not disarm A or cancel a dash in flight.
+          const lateInLiveBatch =
+            isBatchLive && inputStatus === 'stale' && batchNewestFresh && nextSample !== null;
+          evaluateDashForSample(
+            nextSample,
+            lateInLiveBatch ? 'live' : inputStatus,
+            head,
+            lateInLiveBatch
+          );
+        }
         evaluateCombatForSample(
           nextSample,
           inputStatus,

@@ -7,6 +7,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PorterDuff
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.net.Uri
@@ -160,6 +161,7 @@ class QuestInputModule : Module() {
   private val colorCache = HashMap<String, Int>()
   private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
   private val glyphPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
+  private val capBounds = Rect()
   private val scratchRect = RectF()
 
   // Patch cadence & CPU/JNI timing metrics (logged at ~0.5 Hz while active).
@@ -354,7 +356,18 @@ class QuestInputModule : Module() {
               else -> Paint.Align.LEFT
             }
             val shown = TextUtils.ellipsize(text, glyphPaint, maxWidth, TextUtils.TruncateAt.END).toString()
-            canvas.drawText(shown, x, y - glyphPaint.ascent(), glyphPaint)
+            val centerY = op.optDouble("centerY", Double.NaN).takeIf { it.isFinite() }?.toFloat()
+            val baseline = if (centerY != null) {
+              // The options layer uses this renderer, not QuestPanelModule. Honour
+              // the same button centre so the font's extra ascent does not push
+              // the round and difficulty labels toward the bottom of their chips.
+              glyphPaint.getTextBounds("H", 0, 1, capBounds)
+              val capHeight = if (capBounds.height() > 0) capBounds.height().toFloat() else -glyphPaint.ascent() * 0.7f
+              centerY + capHeight / 2f
+            } else {
+              y - glyphPaint.ascent()
+            }
+            canvas.drawText(shown, x, baseline, glyphPaint)
           }
         }
         else -> error("Unknown diagnostics draw operation.")
@@ -603,6 +616,22 @@ class QuestInputModule : Module() {
       val context = appContext.reactContext ?: return@Function false
       context.getSharedPreferences("quest_preferences", Context.MODE_PRIVATE)
         .edit().putBoolean("tutorial_seen", seen).apply()
+      true
+    }
+
+    Function("readCpuDifficulty") {
+      appContext.reactContext
+        ?.getSharedPreferences("quest_preferences", Context.MODE_PRIVATE)
+        ?.getString("cpu_difficulty", "easy")
+    }
+
+    Function("writeCpuDifficulty") { difficulty: String ->
+      if (difficulty != "easy" && difficulty != "normal" && difficulty != "hard") {
+        return@Function false
+      }
+      val context = appContext.reactContext ?: return@Function false
+      context.getSharedPreferences("quest_preferences", Context.MODE_PRIVATE)
+        .edit().putString("cpu_difficulty", difficulty).apply()
       true
     }
 

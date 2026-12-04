@@ -429,7 +429,16 @@ test('the right-hand options window keeps rounds, posture, and indicators clear 
   assert.ok(standing.ops.every((op) => op.op === 'roundRect' || op.op === 'text'));
   assert.deepEqual(
     standing.buttons.map((button) => button.action),
-    ['posture', 'rounds-1', 'rounds-3', 'rounds-5', 'fight-indicators']
+    [
+      'posture',
+      'rounds-1',
+      'rounds-3',
+      'rounds-5',
+      'cpu-easy',
+      'cpu-normal',
+      'cpu-hard',
+      'fight-indicators',
+    ]
   );
   assert.equal(standing.buttons[0].label, 'Mode: Standing');
   assert.equal(standing.buttons.at(-1).label, 'Indicators: Off');

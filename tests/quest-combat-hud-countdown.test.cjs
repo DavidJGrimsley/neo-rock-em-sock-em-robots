@@ -44,6 +44,9 @@ test('announcement phrases and result scores', () => {
   assert.equal(questAnnouncementText(hud({ announcement: { key: 'fight' } })), 'Fight!');
   assert.equal(questAnnouncementText(hud({ countdown: 2 })), null);
   assert.equal(questAnnouncementText(hud({ countdownActive: true, roundNumber: 4 })), 'Round 4');
+  assert.equal(questAnnouncementText(hud({ finisherRemaining: 3.01 })), null);
+  assert.equal(questAnnouncementText(hud({ finisherRemaining: 3 })), 'Finish with uppercut');
+  assert.equal(questAnnouncementText(hud({ finisherRemaining: 0 })), null);
   assert.equal(
     questAnnouncementText(hud({ stage: 'finished', outcome: 'blue', wins: { blue: 8, red: -1 } })),
     'You Win 3-0'

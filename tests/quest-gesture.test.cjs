@@ -1011,11 +1011,23 @@ test('Stage 06 QuestArenaSession executes grip punches, preserves uppercut eligi
       duckCtx.fc.stepFrame(20);
     }
   };
-  // Crouch smoothly to verticalM = -0.25 m as CPU throws its first punch -> evaded!
+  // Easy's punch tell is 0.48s. Duck once that windup is visible so the 0.75s evade covers contact.
+  let sawTelegraph = false;
+  for (let i = 0; i < 80; i++) {
+    duckCtx.feedHead([0, 1.5, 0], 180);
+    duckCtx.pushGrip({});
+    duckCtx.fc.stepFrame(20);
+    const telegraph = duckCtx.session.getMatch().getQuestCombatTelemetry().redTelegraph;
+    if (telegraph?.kind === 'punch') {
+      sawTelegraph = true;
+      break;
+    }
+  }
+  assert.equal(sawTelegraph, true, 'CPU shows a punch windup before the duck');
   moveHeadSmooth([0, 1.5, 0], [0, 1.25, 0], 6);
   assert.equal(duckCtx.session.isEvading(), true);
   let sawCpuPunch = false;
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 50; i++) {
     duckCtx.feedHead([0, 1.25, 0], 180);
     duckCtx.pushGrip({});
     duckCtx.fc.stepFrame(20);
@@ -1533,12 +1545,22 @@ test('Stage 06 QuestArenaSession requires physical hand exit after guard-exhaust
   assert.equal(sawRecoveredStamina, true, 'guard stamina recovered while hands remained up');
   assert.equal(session.getMatchSnapshot().blue.guardHeld, false);
 
-  // Drop hands physically out of guard volume, wait for idle if hit, then re-enter -> guard re-raises cleanly.
-  for (let i = 0; i < 20; i++) {
+  // Easy solo keeps swinging on its own cadence. This check is the physical
+  // hand release, so stop further CPU actions and let any swing already in
+  // the air finish before the hands come back up.
+  session.getMatch().round.setCpuEnabled(false);
+  let released = false;
+  for (let i = 0; i < 90; i++) {
     ctx.feedHead([0, 1.5, 0], 180);
     pushGrip({ leftGripPos: [-0.2, 1.15, -0.1], rightGripPos: [0.2, 1.15, -0.1] });
     fc.stepFrame(20);
+    const blue = session.getMatchSnapshot().blue;
+    if (!blue.guardHeld && (blue.mode === 'idle' || blue.mode === 'walk') && blue.canBlock) {
+      released = true;
+      break;
+    }
   }
+  assert.equal(released, true, 'hands left the guard volume and the fighter can block again');
   for (let i = 0; i < 30; i++) {
     ctx.feedHead([0, 1.5, 0], 180);
     pushGrip({ leftGripPos: [-0.15, 1.48, -0.3], rightGripPos: [0.15, 1.48, -0.3] });
@@ -2387,8 +2409,17 @@ test('QuestArenaSession dispatches targeted OpenXR haptics, live combatHud, dodg
     'incoming CPU hit fires bilateral mask=3 haptic'
   );
 
-  // Wait for hitstun/stagger to clear, then smoothly duck beneath incoming CPU punch and verify DODGED! event.
-  for (let i = 0; i < 35; i++) stepCpuFight(1.5, 20);
+  // Wait for the next readable punch windup, then duck under that swing.
+  let sawWindup = false;
+  for (let i = 0; i < 120; i++) {
+    stepCpuFight(1.5, 20);
+    const telegraph = cpuSession.getMatch().getQuestCombatTelemetry().redTelegraph;
+    if (telegraph?.kind === 'punch') {
+      sawWindup = true;
+      break;
+    }
+  }
+  assert.equal(sawWindup, true, 'CPU shows a punch windup before the dodge');
   let sawDodged = false;
   for (let i = 0; i < 5; i++) stepCpuFight(1.5 - (i + 1) * 0.04, 20);
   for (let i = 0; i < 45; i++) {

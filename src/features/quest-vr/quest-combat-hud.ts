@@ -34,6 +34,7 @@ export type QuestEvadeHudStatus =
   'armed' | 'active' | 'cooldown' | 'recenter-to-rearm' | 'oob' | 'unavailable';
 
 export interface QuestCombatHudState {
+  finisherRemaining?: number;
   stage: string;
   outcome: 'blue' | 'red' | 'draw' | null;
   playerHealth: number;
@@ -146,6 +147,7 @@ export function questCombatHudCueViewPose() {
 }
 
 export function questAnnouncementText(hud: QuestCombatHudState): string | null {
+  if (hud.finisherRemaining && hud.finisherRemaining <= 3) return 'Finish with uppercut';
   const key = hud.announcement?.key;
   if (
     (hud.stage === 'intermission' || hud.stage === 'finished' || key === 'result') &&

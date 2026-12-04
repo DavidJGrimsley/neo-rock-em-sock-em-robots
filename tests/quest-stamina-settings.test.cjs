@@ -357,10 +357,17 @@ test('native QuestInput preferences persist match rounds and fight indicators', 
   assert.match(js, /writeMatchRounds\?\(rounds: 1 \| 3 \| 5\): boolean;/);
   assert.match(js, /readFightIndicators\?\(\): boolean \| null;/);
   assert.match(js, /writeFightIndicators\?\(enabled: boolean\): boolean;/);
+  assert.match(js, /readCpuDifficulty\?\(\): string \| null;/);
+  assert.match(js, /writeCpuDifficulty\?\(difficulty: 'easy' \| 'normal' \| 'hard'\): boolean;/);
   assert.match(kt, /Function\("readMatchRounds"\)/);
   assert.match(kt, /Function\("writeMatchRounds"\)/);
   assert.match(kt, /Function\("readFightIndicators"\)/);
   assert.match(kt, /Function\("writeFightIndicators"\)/);
+  assert.match(kt, /Function\("readCpuDifficulty"\)/);
+  assert.match(kt, /Function\("writeCpuDifficulty"\)/);
+  assert.match(kt, /getString\("cpu_difficulty", "easy"\)/);
+  assert.match(kt, /putString\("cpu_difficulty", difficulty\)/);
+  assert.match(kt, /difficulty != "easy" && difficulty != "normal" && difficulty != "hard"/);
   assert.match(kt, /getSharedPreferences\("quest_preferences"/);
   assert.match(kt, /getInt\("match_rounds", 3\)/);
   assert.match(kt, /putInt\("match_rounds", rounds\)/);

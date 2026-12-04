@@ -9,6 +9,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PorterDuff
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.net.Uri
@@ -48,6 +49,7 @@ class QuestPanelModule : Module() {
   private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
   private val imagePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
   private val glyphPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
+  private val capBounds = Rect()
 
   private external fun nativeVersion(): Int
   private external fun nativeRefSpaceEpoch(): Int
@@ -389,7 +391,8 @@ class QuestPanelModule : Module() {
     align: String,
     bold: Boolean,
     font: String,
-    maxWidth: Float
+    maxWidth: Float,
+    centerY: Float? = null
   ) {
     if (text.isEmpty()) return
     synchronized(glyphPaint) {
@@ -403,8 +406,18 @@ class QuestPanelModule : Module() {
         maxWidth.coerceAtLeast(0f),
         TextUtils.TruncateAt.END
       ).toString()
-      // y is the top of the em box. Canvas draws from the baseline.
-      canvas.drawText(shown, x, y - glyphPaint.ascent(), glyphPaint)
+      val baseline = if (centerY != null) {
+        // Button labels: centre the cap height on centerY. The em box (ascent to
+        // descent) is taller than the glyphs and sits low in Noto Sans, so
+        // box-centred labels drew visibly below the middle of their buttons.
+        glyphPaint.getTextBounds("H", 0, 1, capBounds)
+        val capHeight = if (capBounds.height() > 0) capBounds.height().toFloat() else -glyphPaint.ascent() * 0.7f
+        centerY + capHeight / 2f
+      } else {
+        // y is the top of the em box. Canvas draws from the baseline.
+        y - glyphPaint.ascent()
+      }
+      canvas.drawText(shown, x, baseline, glyphPaint)
     }
   }
 
@@ -454,7 +467,8 @@ class QuestPanelModule : Module() {
               align = op.optString("align"),
               bold = op.optBoolean("bold"),
               font = op.optString("font"),
-              maxWidth = op.optDouble("maxWidth", width.toDouble()).toFloat()
+              maxWidth = op.optDouble("maxWidth", width.toDouble()).toFloat(),
+              centerY = op.optDouble("centerY", Double.NaN).takeIf { it.isFinite() }?.toFloat()
             )
           }
           else -> error("Unknown menu draw operation.")

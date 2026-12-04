@@ -43,6 +43,8 @@ export interface QuestInputNative {
   writeMatchRounds?(rounds: 1 | 3 | 5): boolean;
   readFightIndicators?(): boolean | null;
   writeFightIndicators?(enabled: boolean): boolean;
+  readCpuDifficulty?(): string | null;
+  writeCpuDifficulty?(difficulty: 'easy' | 'normal' | 'hard'): boolean;
   readTutorialSeen?(): boolean;
   writeTutorialSeen?(seen: boolean): boolean;
   setMarkersEnabled?(enabled: boolean): boolean;

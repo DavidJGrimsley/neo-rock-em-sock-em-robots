@@ -1048,12 +1048,12 @@ test('extracted quest-blue-body.glb has valid 20-joint skin, 9 locomotion clips 
 
   // Pin the Combat packs and the six extracted arm and fist assets.
   assert.deepEqual(sha256File('assets/arena/Mike_Player1_Blue_Combat_AR.glb'), {
-    bytes: 20278960,
-    sha256: '8a0a20c7104819dc3110798eb7dce95f42e4ca48eff8a5cf5b953e29c911784c',
+    bytes: 20651244,
+    sha256: '56c7babc6427316d9265318be53aa7b5c071f81b90f54f0b16202d696dbeefcf',
   });
   assert.deepEqual(sha256File('assets/arena/Mike_Player2_RedOrange_Combat_AR.glb'), {
-    bytes: 19388208,
-    sha256: '51c8a18d57bb8a4a7f8302339f3036a39053397f6654c93084f218eafde13a42',
+    bytes: 19760496,
+    sha256: '03fbadb625a33be02ce42def2f680e3fd85684dd485b59dca6cf0406c69464cc',
   });
   assert.deepEqual(sha256File('assets/arena/quest/quest-blue-upper-left.glb'), {
     bytes: 110280,

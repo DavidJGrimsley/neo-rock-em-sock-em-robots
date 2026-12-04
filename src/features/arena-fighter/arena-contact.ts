@@ -67,6 +67,7 @@ export function contactBoxes(pose: ContactPose): Box[] {
   if (!clip) throw new Error(`Missing collision pose: ${pose.clip}`);
   const loops = [
     'IdleAggro',
+    'HitFrontDazed',
     'WalkForward',
     'WalkBackward',
     'StrafeLeft',

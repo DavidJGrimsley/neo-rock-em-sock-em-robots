@@ -65,7 +65,12 @@ import {
   type QuestCombatHudState,
 } from './quest-combat-hud.ts';
 import { useQuestArenaAudio } from './quest-arena-audio.native.ts';
-import { QUEST_TUNING, type QuestMovementMode, type QuestUserSettings } from './quest-tuning.ts';
+import {
+  QUEST_TUNING,
+  type QuestCpuDifficulty,
+  type QuestMovementMode,
+  type QuestUserSettings,
+} from './quest-tuning.ts';
 import {
   createQuestMenuCompositor,
   questMenuLayerMaskMaterial,
@@ -196,6 +201,8 @@ type QuestInputOptionNative = {
   writeMatchRounds?: (rounds: 1 | 3 | 5) => void;
   readFightIndicators?: () => unknown;
   writeFightIndicators?: (enabled: boolean) => void;
+  readCpuDifficulty?: () => unknown;
+  writeCpuDifficulty?: (difficulty: QuestCpuDifficulty) => boolean;
   readTutorialSeen?: () => unknown;
   writeTutorialSeen?: (seen: boolean) => void;
   openDiagnostics?: () => number;
@@ -259,6 +266,7 @@ const LOOPING_CLIPS = new Set([
   'Run',
   'RunFast',
   'DefeatedLoop',
+  'HitFrontDazed',
   'BlockHold',
   'BlockAdvance',
   'BlockStrafeLeft',
@@ -1915,6 +1923,10 @@ export default function QuestArenaScene() {
       writeFightIndicators: (enabled: boolean) => {
         questInputOptionNative()?.writeFightIndicators?.(enabled);
       },
+      readCpuDifficulty: () => questInputOptionNative()?.readCpuDifficulty?.(),
+      writeCpuDifficulty: (difficulty: QuestCpuDifficulty) => {
+        questInputOptionNative()?.writeCpuDifficulty?.(difficulty);
+      },
       readTutorialSeen: () => questInputOptionNative()?.readTutorialSeen?.(),
       writeTutorialSeen: (seen: boolean) => {
         questInputOptionNative()?.writeTutorialSeen?.(seen);
@@ -2891,7 +2903,7 @@ export default function QuestArenaScene() {
     optionsCompositor.present({
       label: `options ${page} ${posture} ${optionFields.rounds} ind=${
         optionFields.fightIndicatorsEnabled ? 1 : 0
-      }`,
+      } cpu=${optionFields.cpuDifficulty}`,
       pose: questOptionsPanelPose(menuCalibration, page).pose,
       ops: optionsPanel.ops,
       widthPx: optionsPanel.widthPx,
@@ -3042,6 +3054,11 @@ export default function QuestArenaScene() {
       const enabled = !readQuestOptionFields(current.settings).fightIndicatorsEnabled;
       session.updateSettings({ fightIndicatorsEnabled: enabled });
       questInputOptionNative()?.writeFightIndicators?.(enabled);
+    } else if (action === 'cpu-easy' || action === 'cpu-normal' || action === 'cpu-hard') {
+      const cpuDifficulty =
+        action === 'cpu-normal' ? 'normal' : action === 'cpu-hard' ? 'hard' : 'easy';
+      session.updateSettings({ cpuDifficulty });
+      questInputOptionNative()?.writeCpuDifficulty?.(cpuDifficulty);
     } else if (action === 'back') session.back();
     else if (action === 'posture') questHeadTracker.cyclePosture();
     else if (action === 'exit' && current.page === 'menu') leave(session);

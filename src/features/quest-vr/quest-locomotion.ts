@@ -254,6 +254,11 @@ export function questLocomotionFromInput(
 
 export interface QuestDashTriggerState {
   armed: boolean;
+  /**
+   * Capture time (`sample.capturedNs`) of the A press that is still waiting to dash, or absent.
+   * A press stays live for `QUEST_TUNING.dash.pressWindowMs` and produces at most one dash.
+   */
+  pressNs?: number | null;
 }
 
 export interface QuestDashInputEvaluation {
@@ -266,8 +271,18 @@ export interface QuestDashInputEvaluation {
 /**
  * Evaluates a rising-edge A-button (`/user/hand/right/input/a/click` -> `right.buttons.primary`)
  * dash trigger against continuous controller state, live head heading, active fight state, and
- * safety gates. Never reads left-hand primary (X), never fires on held startup/reconnect/focus
- * recovery, and never buffers a neutral-stick press into later movement.
+ * safety gates. Never reads left-hand primary (X) and never fires on held startup/reconnect/focus
+ * recovery.
+ *
+ * A rising edge opens one press window of `pressWindowMs` on the sample capture clock. Inside
+ * it, every sample with a stick outside the deadzone asks `tryDash` (the controller, which still
+ * enforces stamina, cooldown, attack/guard state and collision). The first accepted request ends
+ * the press. A stick that leaves the deadzone a frame after A, or a cooldown/guard-exit that ends
+ * just after the press, therefore still dashes; holding A never repeats a dash and a press never
+ * outlives its window. Without `tryDash` the first request counts as accepted.
+ *
+ * `observeOnly` (a late sample inside a live catch-up batch) tracks A releases and presses but
+ * neither requests a dash nor neutralizes one in flight.
  */
 export function evaluateQuestDashInput(
   prevState: QuestDashTriggerState,
@@ -279,13 +294,22 @@ export function evaluateQuestDashInput(
     appActive?: boolean;
     recenterNeutral?: boolean;
     head?: QuestHeadLocomotionState | null;
+    observeOnly?: boolean;
+    tryDash?: (direction: AnalogMovement) => boolean;
+    pressWindowMs?: number;
   } & QuestMovementReference,
   deadzone = QUEST_STICK_DEADZONE
 ): QuestDashInputEvaluation {
   const neutralResult = (neutralized: boolean): QuestDashInputEvaluation => ({
-    nextState: { armed: false },
+    nextState: { armed: false, pressNs: null },
     triggered: false,
     neutralized,
+    direction: null,
+  });
+  const idle = (state: QuestDashTriggerState): QuestDashInputEvaluation => ({
+    nextState: state,
+    triggered: false,
+    neutralized: false,
     direction: null,
   });
 
@@ -321,19 +345,21 @@ export function evaluateQuestDashInput(
     return neutralResult(true);
   }
 
+  const nowNs = Number.isFinite(sample.capturedNs) ? sample.capturedNs : null;
+  const windowNs = Math.max(0, input.pressWindowMs ?? QUEST_TUNING.dash.pressWindowMs) * 1_000_000;
   const aDown = sample.right.buttons.primary;
-  if (aDown === false) {
-    return { nextState: { armed: true }, triggered: false, neutralized: false, direction: null };
-  }
 
   // Rising edge requires an observed false in the same valid, active-fight state.
-  // Neutral or rejected presses still consume arming so holding A never buffers.
-  if (!prevState.armed) {
-    return neutralResult(false);
+  // Without a capture time the press can only act on its own edge sample.
+  const edge = aDown === true && prevState.armed;
+  let pressNs = edge ? nowNs : (prevState.pressNs ?? null);
+  if (pressNs !== null && (nowNs === null || nowNs < pressNs || nowNs - pressNs > windowNs)) {
+    pressNs = null;
   }
-  if (!sample.left.thumbstick.active) {
-    return neutralResult(false);
-  }
+  const state: QuestDashTriggerState = { armed: aDown === false, pressNs };
+  if ((!edge && pressNs === null) || input.observeOnly === true) return idle(state);
+
+  if (!sample.left.thumbstick.active) return idle(state);
   const move = mapMovementReference(
     sample.left.thumbstick.x,
     sample.left.thumbstick.y,
@@ -341,21 +367,18 @@ export function evaluateQuestDashInput(
     input,
     deadzone
   );
-  if (!move.active || move.magnitude <= 0) {
-    return neutralResult(false);
-  }
   const len = Math.hypot(move.advance, move.strafe);
-  if (len <= 0) {
-    return neutralResult(false);
-  }
+  if (!move.active || move.magnitude <= 0 || len <= 0) return idle(state);
+  const direction = {
+    advance: cleanZero(move.advance / len),
+    strafe: cleanZero(move.strafe / len),
+  };
+  if (input.tryDash && !input.tryDash(direction)) return idle(state);
   return {
-    nextState: { armed: false },
+    nextState: { armed: state.armed, pressNs: null },
     triggered: true,
     neutralized: false,
-    direction: {
-      advance: cleanZero(move.advance / len),
-      strafe: cleanZero(move.strafe / len),
-    },
+    direction,
   };
 }
 

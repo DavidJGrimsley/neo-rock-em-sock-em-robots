@@ -5,6 +5,7 @@ const { AndroidConfig, withFinalizedMod } = require('@expo/config-plugins');
 const PATCH_MARKER = 'supersededByOtherActivity';
 const EXIT_TASK_PATCH_MARKER = 'questAppTaskCleanup';
 const MAIN_ACTIVITY_PATCH_MARKER = 'questLauncherReopen';
+const BACK_NO_EXIT_PATCH_MARKER = 'questBackButtonNoExit';
 const QUEST_SPLASH_SOURCE_REL = path.join(
   'assets',
   'arena',
@@ -24,6 +25,18 @@ const ON_CREATE_ANCHOR = '    override fun onCreate(savedInstanceState: Bundle?)
 const ON_CREATE_SUPER_ANCHOR = '        super.onCreate(savedInstanceState)';
 const ON_PAUSE_ANCHOR = '    override fun onPause() {\n        expectingForeignPause = false';
 const WINDOW_MANAGER_IMPORT = 'import android.view.WindowManager';
+// Viro's OpenXR renderer calls Activity.onBackPressed() on the right controller B button.
+// ReactActivity would forward it to JS BackHandler, whose default (or a JS handler) can
+// finish VRActivity and close the app. Back is consumed here so B never exits; the menu
+// Exit button (QuestPanel exitApp) is the only way out of VR.
+const BACK_NO_EXIT_BLOCK = [
+  `    // ${BACK_NO_EXIT_PATCH_MARKER}: Quest B and Android Back never finish VRActivity.`,
+  '    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")',
+  '    override fun onBackPressed() {',
+  '        android.util.Log.i("QuestVRActivity", "Back/B consumed; use the menu Exit button to leave")',
+  '    }',
+  '',
+].join('\n');
 const CLEAR_KEEP_SCREEN_ON =
   '        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)';
 const DESTROY_CLEANUP_ANCHOR = [
@@ -332,6 +345,14 @@ function patchVRActivitySource(source) {
       'Activity import'
     );
   }
+  if (!patched.includes(BACK_NO_EXIT_PATCH_MARKER)) {
+    patched = replaceOnce(
+      patched,
+      ON_RESUME_ANCHOR,
+      `${BACK_NO_EXIT_BLOCK}\n${ON_RESUME_ANCHOR}`,
+      'onResume override'
+    );
+  }
   for (const [anchor, label] of [
     ['        super.onCreate(null)', 'onCreate super call'],
     [ON_PAUSE_ANCHOR, 'onPause override'],
@@ -497,6 +518,7 @@ function withQuestVRActivity(config) {
 withQuestVRActivity.PATCH_MARKER = PATCH_MARKER;
 withQuestVRActivity.EXIT_TASK_PATCH_MARKER = EXIT_TASK_PATCH_MARKER;
 withQuestVRActivity.MAIN_ACTIVITY_PATCH_MARKER = MAIN_ACTIVITY_PATCH_MARKER;
+withQuestVRActivity.BACK_NO_EXIT_PATCH_MARKER = BACK_NO_EXIT_PATCH_MARKER;
 withQuestVRActivity.patchQuestAndroidManifest = patchQuestAndroidManifest;
 withQuestVRActivity.applyQuestManifestPatch = applyQuestManifestPatch;
 withQuestVRActivity.patchVRActivitySource = patchVRActivitySource;

@@ -579,12 +579,144 @@ def bake_quest(source, stage):
     write_manifest(stage / 'combat-animation-manifest.json', manifest, newline='\r\n')
 
 
+DAZED = 'HitFrontDazed'
+# Two Idle cycles, so the Idle base meets itself at the loop seam.
+DAZED_SECONDS = 3.0
+DAZED_KEY_RATE = 30
+# HitFront's deepest reel is near 0.2 s. A partial weight keeps the stance readable.
+DAZED_REEL_PEAK = .22
+DAZED_WEIGHT = .6
+IDENTITY = np.array([0., 0., 0., 1.])
+
+
+def dazed_reel(time):
+    """HitFront time at a loop time. It eases out and back once and is 0 at both ends."""
+    return DAZED_REEL_PEAK * (1 - np.cos(2 * np.pi * time / DAZED_SECONDS)) / 2
+
+
+def author_dazed(d, b):
+    """Return a looping dazed sway: Idle plus a partial HitFront reel.
+
+    The reel is layered on Idle as a local offset from HitFront's first frame. At the
+    seam the reel offset is identity with zero velocity and Idle is on a cycle boundary.
+    """
+    animations = {a['name']: a for a in d['animations']}
+    idle = tracks(d, b, animations['Idle'])
+    hit = tracks(d, b, animations['HitFront'])
+    assert idle.keys() == hit.keys()
+    idle_seconds = max(ts[-1] for ts, _ in idle.values())
+    cycles = DAZED_SECONDS / idle_seconds
+    assert abs(cycles - round(cycles)) < 1e-6, idle_seconds
+    timeline = np.arange(int(round(DAZED_SECONDS * DAZED_KEY_RATE)) + 1) / DAZED_KEY_RATE
+    outputs = {}
+    for key, (hts, hys) in hit.items():
+        path = key[1]
+        its, iys = idle[key]
+        rest = sample(hts, hys, 0, path)
+        values = []
+        for time in timeline:
+            base = sample(its, iys, float(time % idle_seconds), path)
+            reel = sample(hts, hys, float(dazed_reel(time)), path)
+            if path == 'rotation':
+                offset = quaternion(rotation(rest).T @ rotation(reel))
+                value = quaternion(rotation(base) @ rotation(slerp(IDENTITY, offset, DAZED_WEIGHT)))
+                if values and np.dot(values[-1], value) < 0:
+                    value = -value
+            elif path == 'scale':
+                ratio = np.divide(reel, rest, out=np.ones(3), where=np.abs(rest) > 1e-8)
+                value = base * (1 + DAZED_WEIGHT * (ratio - 1))
+            else:
+                value = base + DAZED_WEIGHT * (reel - rest)
+            values.append(value)
+        outputs[key] = np.array(values)
+    # The final key repeats the first, so a looping player has no seam jump.
+    for (node, path), values in outputs.items():
+        first = values[0]
+        if path == 'rotation' and np.dot(values[-2], first) < 0:
+            first = -first
+        assert np.allclose(values[-1], first, atol=1e-5), (node, path)
+        values[-1] = first
+    return timeline, outputs
+
+
+def write_dazed_pack(path, destination, timeline, outputs):
+    """Insert the dazed clip after HitFrontFast. Existing bytes and accessors stay unchanged."""
+    doc, original = parse(path)
+    binary = bytearray(original)
+    assert DAZED not in {a['name'] for a in doc['animations']}
+    template = next(a for a in doc['animations'] if a['name'] == 'Idle')
+    clip = {'name': DAZED, 'channels': [], 'samplers': []}
+    timeline_index = append_accessor(doc, binary, timeline.reshape(-1, 1))
+    for channel in template['channels']:
+        target = channel['target']
+        key = (target['node'], target['path'])
+        clip['channels'].append({'sampler': len(clip['samplers']), 'target': dict(target)})
+        clip['samplers'].append({'input': timeline_index, 'interpolation': 'LINEAR',
+                                 'output': append_accessor(doc, binary, outputs[key])})
+    index = next(i for i, a in enumerate(doc['animations']) if a['name'] == 'HitFrontFast') + 1
+    doc['animations'].insert(index, clip)
+    payload = encode_glb(doc, binary)
+    assert bytes(binary[:len(original)]) == original
+    destination.write_bytes(payload)
+
+
+def stage_dazed(source, stage):
+    """Stage both Combat packs with the dazed loop, its 60 Hz contact bake and manifests."""
+    manifest = json.loads((source / 'combat-animation-manifest.json').read_text(encoding='utf-8'))
+    fighter = json.loads((source / 'fighter-animation-manifest.json').read_text(encoding='utf-8'))
+    collision = json.loads((source / 'combat-collision-data.json').read_text(encoding='utf-8'))
+    blue, red = [entry['file'] for entry in manifest['files']]
+    timeline, outputs = author_dazed(*parse(source / blue))
+    manifest['previousPackHashes'] = {file: digest(source / file) for file in (blue, red)}
+    for entry in manifest['files']:
+        file = entry['file']
+        write_dazed_pack(source / file, stage / file, timeline, outputs)
+        entry.update(bytes=(stage / file).stat().st_size, sha256=digest(stage / file))
+    doc, binary = parse(stage / blue)
+    other_doc, other_binary = parse(stage / red)
+    by_name = {a['name']: a for a in doc['animations']}
+    other_by_name = {a['name']: a for a in other_doc['animations']}
+    assert (sample_digest(doc, binary, by_name[DAZED])
+            == sample_digest(other_doc, other_binary, other_by_name[DAZED]))
+    baker = Baker(doc, binary)
+    assert list(baker.groups) == collision['groups']
+    collision['clips'].update(baker.bake({DAZED}))
+    collision['packHashes'] = {entry['file']: entry['sha256'] for entry in manifest['files']}
+    index = next(i for i, c in enumerate(manifest['clips']) if c['name'] == 'HitFrontFast') + 1
+    manifest['clips'].insert(index, {
+        'name': DAZED,
+        'durationSeconds': collision['clips'][DAZED]['duration'],
+        'loopRecommended': True,
+        'derivation': (f'Idle loop with a {DAZED_WEIGHT:g}-weight HitFront reel layered as a '
+                       f'local offset from its first frame; the reel eases to '
+                       f'{DAZED_REEL_PEAK:g}s and back once per {DAZED_SECONDS:g}s loop'),
+        'file': None,
+        'sourceSampleSha256': sample_digest(doc, binary, by_name[DAZED]),
+    })
+    fighter['combatFiles'] = copy.deepcopy(manifest['files'])
+    fighter_path = stage / 'fighter-animation-manifest.json'
+    write_manifest(fighter_path, fighter, newline='\r\n')
+    fighter_hash = digest(fighter_path)
+    manifest['originals'][fighter_path.name] = fighter_hash
+    collision['originals'][fighter_path.name] = fighter_hash
+    collision_path = stage / 'combat-collision-data.json'
+    collision_path.write_bytes((json.dumps(collision, separators=(',', ':')) + '\n').encode())
+    manifest['collisionDataSha256'] = digest(collision_path)
+    write_manifest(stage / 'combat-animation-manifest.json', manifest, newline='\r\n')
+
+
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--stage',type=Path,default=ROOT/'.expo/arena-contact');parser.add_argument('--package',action='store_true')
     parser.add_argument('--quest', action='store_true', help='stage the Quest arm animations and collision data')
-    parser.add_argument('--source', type=Path, default=ASSETS, help='input packs and manifests for --quest')
+    parser.add_argument('--dazed', action='store_true', help='stage the looping HitFrontDazed finisher clip')
+    parser.add_argument('--source', type=Path, default=ASSETS, help='input packs and manifests for --quest or --dazed')
     args=parser.parse_args()
     stage=args.stage.resolve();stage.mkdir(parents=True,exist_ok=True)
+    if args.dazed:
+        if stage == args.source.resolve() or args.package:
+            parser.error('--dazed requires a separate staging directory')
+        stage_dazed(args.source.resolve(), stage)
+        return
     if args.quest:
         if stage == args.source.resolve() or args.package:
             parser.error('--quest requires a separate staging directory')

@@ -791,7 +791,19 @@ function panelNode(all) {
 
 const MENU_LABELS = ['Solo', 'Tutorial', 'Exit'];
 const RING_LABELS = ['Ready', 'Back'];
-const OPTIONS_LABELS = ['Options', 'Mode: Standing', 'Rounds', '1', '3', '5', 'Indicators: Off'];
+const OPTIONS_LABELS = [
+  'Options',
+  'Mode: Standing',
+  'Rounds',
+  '1',
+  '3',
+  '5',
+  'CPU',
+  'Easy',
+  'Normal',
+  'Hard',
+  'Indicators: Off',
+];
 
 test('QuestArenaScene wires onCameraTransformUpdate, solo calibration, posture, packaged fonts, and visible={false} blue model', (t) => {
   questMenuLayer.set('compositor');
@@ -854,6 +866,9 @@ test('QuestArenaScene wires onCameraTransformUpdate, solo calibration, posture, 
     'rounds-1',
     'rounds-3',
     'rounds-5',
+    'cpu-easy',
+    'cpu-normal',
+    'cpu-hard',
     'fight-indicators',
   ]) {
     assert.ok(hitQuad(initial.all, action), `missing hit target ${action}`);
@@ -1195,7 +1210,16 @@ test('page changes move the layer, panel and targets together with no loading bl
   }
   assert.equal(hitQuad(frame.all, 'exit'), undefined, 'ring has no Exit target');
   assert.equal(panel.texts().includes('Exit'), false, 'ring does not draw Exit');
-  for (const action of ['posture', 'rounds-1', 'rounds-3', 'rounds-5', 'fight-indicators']) {
+  for (const action of [
+    'posture',
+    'rounds-1',
+    'rounds-3',
+    'rounds-5',
+    'cpu-easy',
+    'cpu-normal',
+    'cpu-hard',
+    'fight-indicators',
+  ]) {
     assert.equal(hitQuad(frame.all, action), undefined, `ring hides options hit ${action}`);
   }
   assert.ok(!hitQuad(frame.all, 'solo'));
@@ -1324,7 +1348,7 @@ test('a failed or missing layer falls back to Viro buttons that still work', asy
   frame = off.render();
   assert.equal(off.panel.opened, 0);
   assert.equal(off.panel.optionsOpened, 0);
-  assert.equal(fallbackQuads(frame.all).length, 8);
+  assert.equal(fallbackQuads(frame.all).length, 11);
   assert.ok(hasText(frame.all, 'Options'));
   assert.ok(hasText(frame.all, 'Mode: Standing'));
   off.unmount();
@@ -1379,6 +1403,10 @@ test('Tutorial calibrates into the ring, and Options stores rounds and fight ind
   frame = harness.render();
   assert.match(panel.latestOptions().label, /options menu standing 5 ind=1/);
   assert.ok(panel.optionTexts().includes('Indicators: On'));
+  clickAction(frame.all, 'cpu-hard', 1);
+  frame = harness.render();
+  assert.match(panel.latestOptions().label, /options menu standing 5 ind=1 cpu=hard/);
+  assert.ok(panel.optionTexts().includes('Hard'));
   harness.unmount();
 });
 
