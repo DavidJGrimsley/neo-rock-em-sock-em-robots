@@ -7,6 +7,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PorterDuff
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.net.Uri
@@ -88,6 +89,9 @@ class QuestInputModule : Module() {
   private external fun nativeHapticsVersion(): Int
   private external fun nativeTriggerHaptic(handMask: Int, amplitude: Float, durationMs: Int): Boolean
   private external fun nativeHapticsStatus(outStats: LongArray): Boolean
+  // QuestPointerVisibility.h in tools/quest/viro-renderer/0010-openxr-pointer-visibility.patch.
+  // The native flag defaults to shown, so boot menus have lasers before the first JS call.
+  private external fun nativeSetPointersVisible(visible: Boolean)
 
   // Phone builds and renderers without patch 0003 have no QuestInputSampler symbols.
   private val available: Boolean by lazy {
@@ -157,6 +161,7 @@ class QuestInputModule : Module() {
   private val colorCache = HashMap<String, Int>()
   private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
   private val glyphPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
+  private val capBounds = Rect()
   private val scratchRect = RectF()
 
   // Patch cadence & CPU/JNI timing metrics (logged at ~0.5 Hz while active).
@@ -351,7 +356,18 @@ class QuestInputModule : Module() {
               else -> Paint.Align.LEFT
             }
             val shown = TextUtils.ellipsize(text, glyphPaint, maxWidth, TextUtils.TruncateAt.END).toString()
-            canvas.drawText(shown, x, y - glyphPaint.ascent(), glyphPaint)
+            val centerY = op.optDouble("centerY", Double.NaN).takeIf { it.isFinite() }?.toFloat()
+            val baseline = if (centerY != null) {
+              // The options layer uses this renderer, not QuestPanelModule. Honour
+              // the same button centre so the font's extra ascent does not push
+              // the round and difficulty labels toward the bottom of their chips.
+              glyphPaint.getTextBounds("H", 0, 1, capBounds)
+              val capHeight = if (capBounds.height() > 0) capBounds.height().toFloat() else -glyphPaint.ascent() * 0.7f
+              centerY + capHeight / 2f
+            } else {
+              y - glyphPaint.ascent()
+            }
+            canvas.drawText(shown, x, baseline, glyphPaint)
           }
         }
         else -> error("Unknown diagnostics draw operation.")
@@ -547,9 +563,87 @@ class QuestInputModule : Module() {
 
     Function("isAvailable") { available }
 
+    Function("readMovementMode") {
+      appContext.reactContext
+        ?.getSharedPreferences("quest_preferences", Context.MODE_PRIVATE)
+        ?.getString("movement_mode", "view-relative")
+    }
+
+    Function("writeMovementMode") { mode: String ->
+      if (mode != "view-relative" && mode != "opponent-relative") return@Function false
+      val context = appContext.reactContext ?: return@Function false
+      context.getSharedPreferences("quest_preferences", Context.MODE_PRIVATE)
+        .edit().putString("movement_mode", mode).apply()
+      true
+    }
+
+    Function("readMatchRounds") {
+      val context = appContext.reactContext ?: return@Function null
+      val value = context.getSharedPreferences("quest_preferences", Context.MODE_PRIVATE)
+        .getInt("match_rounds", 3)
+      if (value == 1 || value == 3 || value == 5) value else 3
+    }
+
+    Function("writeMatchRounds") { rounds: Int ->
+      if (rounds != 1 && rounds != 3 && rounds != 5) return@Function false
+      val context = appContext.reactContext ?: return@Function false
+      context.getSharedPreferences("quest_preferences", Context.MODE_PRIVATE)
+        .edit().putInt("match_rounds", rounds).apply()
+      true
+    }
+
+    Function("readFightIndicators") {
+      appContext.reactContext
+        ?.getSharedPreferences("quest_preferences", Context.MODE_PRIVATE)
+        ?.getBoolean("fight_indicators", false)
+    }
+
+    Function("writeFightIndicators") { enabled: Boolean ->
+      val context = appContext.reactContext ?: return@Function false
+      context.getSharedPreferences("quest_preferences", Context.MODE_PRIVATE)
+        .edit().putBoolean("fight_indicators", enabled).apply()
+      true
+    }
+
+    Function("readTutorialSeen") {
+      appContext.reactContext
+        ?.getSharedPreferences("quest_preferences", Context.MODE_PRIVATE)
+        ?.getBoolean("tutorial_seen", false)
+        ?: false
+    }
+
+    Function("writeTutorialSeen") { seen: Boolean ->
+      val context = appContext.reactContext ?: return@Function false
+      context.getSharedPreferences("quest_preferences", Context.MODE_PRIVATE)
+        .edit().putBoolean("tutorial_seen", seen).apply()
+      true
+    }
+
+    Function("readCpuDifficulty") {
+      appContext.reactContext
+        ?.getSharedPreferences("quest_preferences", Context.MODE_PRIVATE)
+        ?.getString("cpu_difficulty", "easy")
+    }
+
+    Function("writeCpuDifficulty") { difficulty: String ->
+      if (difficulty != "easy" && difficulty != "normal" && difficulty != "hard") {
+        return@Function false
+      }
+      val context = appContext.reactContext ?: return@Function false
+      context.getSharedPreferences("quest_preferences", Context.MODE_PRIVATE)
+        .edit().putString("cpu_difficulty", difficulty).apply()
+      true
+    }
+
     Function("setMarkersEnabled") { enabled: Boolean ->
       if (!available) return@Function false
       nativeSetMarkersEnabled(enabled)
+      true
+    }
+
+    Function("setPointersVisible") { visible: Boolean ->
+      if (!available) return@Function false
+      nativeSetPointersVisible(visible)
       true
     }
 
@@ -601,6 +695,12 @@ class QuestInputModule : Module() {
       }
     }
 
+    Function("invalidateDiagnostics") { id: Int ->
+      synchronized(diagDrawLock) {
+        if (id == diagOwner) drawnDiagPixelsKey = null
+      }
+    }
+
     Function("rigSyncVersion") { if (rigSyncReady) RIG_SYNC_VERSION else 0 }
 
     Function("publishRigState") { active: Boolean, values: FloatArray ->
@@ -646,7 +746,11 @@ class QuestInputModule : Module() {
 
     OnDestroy {
       if (handsReady) nativeSetHandsEnabled(false)
-      if (available) nativeSetMarkersEnabled(false)
+      if (available) {
+        nativeSetMarkersEnabled(false)
+        // Session teardown restores the boot-menu default. The next presenter snaps to it.
+        nativeSetPointersVisible(true)
+      }
       if (rigSyncReady) nativeClearRigState()
       synchronized(diagDrawLock) {
         ++diagOwner

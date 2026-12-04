@@ -10,14 +10,21 @@
 
 import { menuFrame, type Calibration, type Vec3 } from './quest-head-rig.ts';
 import {
-  QUEST_MENU_ALERT_SHIFT_M,
   QUEST_MENU_ALERT_SIZE,
   QUEST_MENU_CARD_RADIUS_PX,
   QUEST_MENU_POSE,
   QUEST_MENU_SIZE,
   QUEST_MENU_TEXTURE,
+  QUEST_OPTIONS_POSE,
+  QUEST_OPTIONS_SIZE,
+  QUEST_OPTIONS_TEXTURE,
   QUEST_TITLE_POSE,
+  questMenuCardMetrics,
+  questMenuCardShiftM,
+  questMenuTitleShiftM,
+  resolveQuestMenuLineCount,
   type QuestMenuDrawOp,
+  type QuestMenuMessages,
   type QuestMenuPage,
 } from './quest-menu-layout.ts';
 
@@ -55,18 +62,32 @@ function worldPoseFromLocal(
 /**
  * The compact button card centre and orientation built from menuFrame(cal) and
  * QUEST_MENU_POSE[page]. When alert/error lines expand the card upward, its
- * centre shifts up by QUEST_MENU_ALERT_SHIFT_M so button positions stay fixed.
+ * centre shifts up by half the height growth so button positions stay fixed.
  */
-export function questMenuPanelPose(cal: Calibration, page: QuestMenuPage, hasMessages = false) {
-  return worldPoseFromLocal(cal, QUEST_MENU_POSE[page], hasMessages ? QUEST_MENU_ALERT_SHIFT_M : 0);
+export function questMenuPanelPose(
+  cal: Calibration,
+  page: QuestMenuPage,
+  messages: QuestMenuMessages = false
+) {
+  return worldPoseFromLocal(cal, QUEST_MENU_POSE[page], questMenuCardShiftM(messages));
 }
 
 /**
  * The floating transparent branded title centre and orientation built from
- * menuFrame(cal) and QUEST_TITLE_POSE[page].
+ * menuFrame(cal) and QUEST_TITLE_POSE[page]. Cards above the lower ring position
+ * raise their title by the full upward card growth so text never overlaps it.
  */
-export function questMenuTitlePose(cal: Calibration, page: QuestMenuPage) {
-  return worldPoseFromLocal(cal, QUEST_TITLE_POSE[page]);
+export function questMenuTitlePose(
+  cal: Calibration,
+  page: QuestMenuPage,
+  messages: QuestMenuMessages = false
+) {
+  return worldPoseFromLocal(cal, QUEST_TITLE_POSE[page], questMenuTitleShiftM(page, messages));
+}
+
+/** Right-hand Options quad. Local yaw of -24 deg is added to the menu frame. */
+export function questOptionsPanelPose(cal: Calibration, page: 'menu' | 'ring') {
+  return worldPoseFromLocal(cal, QUEST_OPTIONS_POSE[page]);
 }
 
 export interface QuestMenuPanelFrame {
@@ -78,6 +99,7 @@ export interface QuestMenuPanelFrame {
   heightPx?: number;
   widthM?: number;
   heightM?: number;
+  lineCount?: number;
   viewLocked?: boolean;
 }
 
@@ -124,6 +146,31 @@ export const QUEST_MENU_ALERT_LAYER_MASK_FRAGMENT = roundedMaskFragment(
   QUEST_MENU_TEXTURE.widthPx
 );
 
+function alertMaskFragment(lines: 1 | 2 | 3 | 4) {
+  const { widthM, heightM, widthPx } = questMenuCardMetrics(lines);
+  return roundedMaskFragment(widthM, heightM, widthPx);
+}
+
+export const QUEST_MENU_ALERT_LAYER_MASK_FRAGMENTS = {
+  1: alertMaskFragment(1),
+  2: alertMaskFragment(2),
+  3: alertMaskFragment(3),
+  4: alertMaskFragment(4),
+} as const;
+
+export function questMenuLayerMaskMaterial(messages: QuestMenuMessages = false) {
+  const lineCount = resolveQuestMenuLineCount(messages);
+  return lineCount === 0
+    ? ('questMenuLayerMask' as const)
+    : (`questMenuLayerMaskAlert${lineCount as 1 | 2 | 3 | 4}` as const);
+}
+
+export const QUEST_OPTIONS_LAYER_MASK_FRAGMENT = roundedMaskFragment(
+  QUEST_OPTIONS_SIZE.widthM,
+  QUEST_OPTIONS_SIZE.heightM,
+  QUEST_OPTIONS_TEXTURE.widthPx
+);
+
 function maskMaterial(fragment: string) {
   return {
     lightingModel: 'Constant' as const,
@@ -146,6 +193,11 @@ export function questMenuLayerMaterials() {
   return {
     questMenuLayerMask: maskMaterial(QUEST_MENU_LAYER_MASK_FRAGMENT),
     questMenuLayerMaskAlert: maskMaterial(QUEST_MENU_ALERT_LAYER_MASK_FRAGMENT),
+    questMenuLayerMaskAlert1: maskMaterial(QUEST_MENU_ALERT_LAYER_MASK_FRAGMENTS[1]),
+    questMenuLayerMaskAlert2: maskMaterial(QUEST_MENU_ALERT_LAYER_MASK_FRAGMENTS[2]),
+    questMenuLayerMaskAlert3: maskMaterial(QUEST_MENU_ALERT_LAYER_MASK_FRAGMENTS[3]),
+    questMenuLayerMaskAlert4: maskMaterial(QUEST_MENU_ALERT_LAYER_MASK_FRAGMENTS[4]),
+    questOptionsLayerMask: maskMaterial(QUEST_OPTIONS_LAYER_MASK_FRAGMENT),
     // Hover outline drawn by Viro, so pointing never redraws the panel.
     questMenuFocus: {
       lightingModel: 'Constant' as const,

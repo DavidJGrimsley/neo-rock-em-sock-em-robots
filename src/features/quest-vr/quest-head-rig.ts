@@ -3,7 +3,7 @@ import { viroEulerDegrees, type Quat } from './quest-input.ts';
 
 export type Vec3 = readonly [number, number, number];
 export type Posture = 'standing' | 'seated';
-export type RigAnchor = Pick<FighterTransform, 'x' | 'z' | 'yaw'>;
+export type RigAnchor = Pick<FighterTransform, 'x' | 'z' | 'yaw'> & { lift?: number };
 
 export const QUEST_WORLD_SCALE = 16;
 export const ROBOT_EYE_MODEL: Vec3 = [0, 1.1271, 0.2028];
@@ -120,19 +120,67 @@ export function yawFromForward(forward: Vec3): number | null {
   return wrap180((Math.atan2(forward[0], forward[2]) * 180) / Math.PI);
 }
 
-export function eyeRingLocal(anchor: RigAnchor): Vec3 {
-  const r = (anchor.yaw * Math.PI) / 180;
+function fighterBaseY({ lift }: RigAnchor): number {
+  const finiteLift = typeof lift === 'number' && Number.isFinite(lift) ? lift : 0;
+  return ARENA_LAYOUT.floorHeight + ARENA_LAYOUT.footOffset + finiteLift;
+}
+
+function eyeOffsetXZ(yaw: number): readonly [number, number] {
+  const r = (yaw * Math.PI) / 180;
   const cos = Math.cos(r);
   const sin = Math.sin(r);
   const s = ARENA_LAYOUT.fighterScale;
   const mx = ROBOT_EYE_MODEL[0] * s;
-  const my = ROBOT_EYE_MODEL[1] * s;
   const mz = ROBOT_EYE_MODEL[2] * s;
+  return [mx * cos + mz * sin, -mx * sin + mz * cos];
+}
+
+export function eyeRingLocal(anchor: RigAnchor): Vec3 {
+  const [eyeX, eyeZ] = eyeOffsetXZ(anchor.yaw);
   return [
-    anchor.x + mx * cos + mz * sin,
-    ARENA_LAYOUT.floorHeight + ARENA_LAYOUT.footOffset + my,
-    anchor.z - mx * sin + mz * cos,
+    anchor.x + eyeX,
+    fighterBaseY(anchor) + ROBOT_EYE_MODEL[1] * ARENA_LAYOUT.fighterScale,
+    anchor.z + eyeZ,
   ];
+}
+
+/**
+ * Exact inverse of questRigTransform into ArenaController collision-box space
+ * (Y=0 at fighter feet, excluding floorHeight+footOffset).
+ */
+export function questOpenXrPointToArenaContact(
+  worldPoint: Vec3,
+  cal: Calibration,
+  anchor: RigAnchor,
+  scale = QUEST_WORLD_SCALE
+): Vec3 {
+  const dx = worldPoint[0] - cal.origin[0];
+  const dy = worldPoint[1] - cal.origin[1];
+  const dz = worldPoint[2] - cal.origin[2];
+  const invYawRad = (-wrap180(cal.yaw - anchor.yaw) * Math.PI) / 180;
+  const cos = Math.cos(invYawRad);
+  const sin = Math.sin(invYawRad);
+  const lx = (dx * cos + dz * sin) / scale;
+  const lz = (-dx * sin + dz * cos) / scale;
+  const eye = eyeRingLocal(anchor);
+  const baseY = ARENA_LAYOUT.floorHeight + ARENA_LAYOUT.footOffset;
+  return [eye[0] + lx, eye[1] - baseY + dy / scale, eye[2] + lz];
+}
+
+/** Ring-local body transform that keeps the wearer's eyes fixed as the body follows head yaw. */
+export function questFirstPersonBodyTransform(
+  anchor: RigAnchor,
+  calibration: Calibration,
+  liveHeadYaw: number
+): { position: Vec3; rotation: Vec3 } {
+  const deltaYaw = wrap180(liveHeadYaw - calibration.yaw);
+  const bodyYaw = wrap180(anchor.yaw + deltaYaw);
+  const [eyeX, , eyeZ] = eyeRingLocal(anchor);
+  const [offsetX, offsetZ] = eyeOffsetXZ(bodyYaw);
+  return {
+    position: [eyeX - offsetX, fighterBaseY(anchor), eyeZ - offsetZ],
+    rotation: [0, bodyYaw, 0],
+  };
 }
 
 /**

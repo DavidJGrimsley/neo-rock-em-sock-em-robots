@@ -404,7 +404,7 @@ test('the Quest scene mounts the headless body without hiding the original load'
   assert.match(scene, /animation=\{idleAnimation\}/);
   assert.match(
     scene,
-    /onLoadEnd=\{\(\) => session\.assetLoaded\(lease, token, placementVersion, id\)\}/
+    /useFighterCallback\(\(\) => \{[\s\S]*?session\.assetLoaded\(lease, token, placementVersion, id\);[\s\S]*?onLoadEnd=\{onLoadEnd\}/
   );
   assert.match(scene, /visible=\{visible\}/);
   assert.match(scene, /const nodeVisible = id === 'blue' \? true : visible/);

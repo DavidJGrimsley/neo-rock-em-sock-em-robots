@@ -1,5 +1,6 @@
 import exportedManifest from '../../../assets/arena/fighter-animation-manifest.json' with { type: 'json' };
 import combatManifest from '../../../assets/arena/combat-animation-manifest.json' with { type: 'json' };
+import collisionData from '../../../assets/arena/combat-collision-data.json' with { type: 'json' };
 import {
   canFighterAttack,
   canFighterBeHit,
@@ -13,7 +14,7 @@ import {
   pathTravel,
   type ArenaPoint,
 } from './arena-combat-motion.ts';
-import { sweptContact, type ContactPose } from './arena-contact.ts';
+import { sweptContact, sweptPointContact, type ContactPose } from './arena-contact.ts';
 import { arenaLinearMovement, arenaMovement } from './arena-movement.ts';
 
 // The manifest is the exported motion contract, not executable Unreal montage logic.
@@ -40,7 +41,8 @@ export interface HeadEvasionInput {
 }
 /**
  * Hook for future general dash stamina (Stage 06+).
- * Stage 05 keeps `dashStaminaCost = 0`; `guardStamina` belongs exclusively to blocking and is never charged here.
+ * Stage 05 / Phone AR keep `dashStaminaCost = 0`; `guardStamina` belongs exclusively to blocking
+ * unless `staminaUnifiedEnabled` is true, in which case dash spends `dashStaminaCost` from it.
  */
 export interface DashStaminaHook {
   canAfford?: (fighter: FighterId, cost: number) => boolean;
@@ -114,6 +116,7 @@ export const ARENA_RULES = {
   dashDuration: 0.24,
   dashRecovery: 0.25,
   dashStaminaCost: 0,
+  staminaUnifiedEnabled: false,
   headEvasionEnabled: false,
   evadeDuration: 0.75,
   evadeCooldown: 0.35,
@@ -173,6 +176,105 @@ export const ARENA_RULES = {
   cpuTurnDegPerSec: 180,
 };
 
+type ArenaRules = typeof ARENA_RULES & {
+  questImmediateBlueContact?: boolean;
+  cpuGuardHoldSeconds?: number;
+  questPunchComboChainAt?: number;
+  questLiveGloveContact?: boolean;
+  questGloveContactRadius?: number;
+  /** Visible threats between reactive blocks. Absent means today's every 3rd. Floor is 2. */
+  cpuBlockThreatStride?: number;
+  /** Visible threats between uppercut hop-backs. Absent means today's every 4th. Floor is 2. */
+  cpuEvadeThreatStride?: number;
+  /** Chance a variety retreat becomes a stamina dash. Absent or 0 keeps hop-back only. */
+  cpuDashOnRetreat?: number;
+  /** Chance a non-blocking punch reaction becomes a stamina dash. Absent or 0 is no dash. */
+  cpuReactiveDashChance?: number;
+  cpuWalkSlowRatio?: number;
+  cpuWalkFastRatio?: number;
+  /** 1 or absent keeps cpuMaxSpeedRatio. 0 uses the fast ratio. A fraction samples per state entry. */
+  cpuWalkSlowChance?: number;
+  /** False skips the VictoryUppercut finisher after a match win. Absent keeps it. */
+  victoryFinisher?: boolean;
+  /**
+   * A first-person winner whose celebration the local player cannot see. That winner skips
+   * Victory clips, so the KO ends once the loser is down plus `koHoldSeconds`.
+   */
+  hiddenVictor?: FighterId;
+  /** Hold on the downed loser before a hidden victor's KO presentation ends. */
+  koHoldSeconds?: number;
+  /** Seconds after a KO before rematch or the next round can be confirmed. Absent means 2. */
+  resultUnlockSeconds?: number;
+  /**
+   * Visible winner celebration needed before results. The clip keeps playing to its end
+   * behind the result card. Absent waits for every Victory play and the finisher.
+   */
+  victoryRevealSeconds?: number;
+} & ArenaCpuStyleRules;
+
+/**
+ * Optional proactive CPU behaviour (Quest Normal and Hard). Every field absent or 0 keeps the
+ * reactive-only CPU exactly as before, including its random-number sequence.
+ */
+export interface ArenaCpuStyleRules {
+  /** Chance per tactical decision in reach to hold a proactive guard (shell). */
+  cpuShellChance?: number;
+  /** Longest proactive shell. Each shell ends in a counter attempt, so it cannot turtle. */
+  cpuShellSeconds?: number;
+  /** Shell or cover only while stamina is above this, so the CPU avoids its own guard break. */
+  cpuShellStaminaFloor?: number;
+  /** Chance to cover up with a guard as a hit reaction ends. */
+  cpuCoverChance?: number;
+  /** Chance a blocked punch drops the guard early into a counter. */
+  cpuCounterChance?: number;
+  /** Idle windup before a counter or whiff punish. The attack clip windup still follows. */
+  cpuCounterWindow?: number;
+  /** Blocked punches absorbed before a shell may counter. Absent means 1. */
+  cpuCounterAfterBlocks?: number;
+  /** Chance each landed or blocked CPU punch continues the string. */
+  cpuComboChance?: number;
+  /** Most punches in one CPU string. */
+  cpuComboMax?: number;
+  /** Idle windup between punches of one string. */
+  cpuComboWindow?: number;
+  /** Chance to sidestep when the player's uppercut opens, or after a CPU string. */
+  cpuSidestepChance?: number;
+  /** Chance to punish a whiffed player attack. */
+  cpuWhiffPunishChance?: number;
+  /** CPU-only anti-stunlock chain length. Absent uses antiStunlockMaxChain. */
+  cpuStunChainMax?: number;
+  /** While anti-stunlock armor is up, skip recovery and counter at once. */
+  cpuArmorCounter?: boolean;
+}
+
+export type ArenaAttackQueueStatus = 'applied' | 'buffered' | 'dropped';
+export type ArenaAttackResolution =
+  'pending' | 'hit' | 'blocked' | 'guard-break' | 'evaded' | 'missed';
+export type ArenaAttackDropReason =
+  | 'inactive'
+  | 'guard-held'
+  | 'staggered'
+  | 'recovery'
+  | 'rest'
+  | 'uppercut-locked'
+  | 'buffer-full'
+  | 'interrupted'
+  | 'expired';
+export interface ArenaAttackOutcome {
+  id: number;
+  fighter: FighterId;
+  kind: AttackKind;
+  hand: 'L' | 'R' | null;
+  roundId: number;
+  timeSeconds: number;
+  distanceAtRequest: number;
+  queueStatus: ArenaAttackQueueStatus;
+  dropReason?: ArenaAttackDropReason;
+  resolution: ArenaAttackResolution;
+  resolutionTimeSeconds?: number;
+  distanceAtResolution?: number;
+}
+
 // GLB already rotates its source mesh into Y-up. Its base is at Y=-0.14273847.
 // Largest horizontal span=1.139190018m; the fighting floor is at about Y=-0.027.
 // Enlarge only X/Z from 60cm to 75cm, preserving the base and fighting floor height.
@@ -193,11 +295,36 @@ const clipDuration = (name: string) => {
 };
 const ids: FighterId[] = ['blue', 'red'];
 const epsilon = 1e-7;
+/** Continuous strafe/advance required before BlockHold yields to a guard locomotion clip. */
+const GUARD_CLIP_DWELL_S = 0.16;
+/** Red CPU walk clips follow displayed-axis displacement, with start/stop hysteresis. */
+const CPU_LOCO_START_SPEED = 0.012;
+const CPU_LOCO_STOP_SPEED = 0.006;
+const CPU_LOCO_SWITCH_DWELL_S = 0.15;
+/** Exponential pursuit gain (1/s). The per-frame step is still capped by cpuTurnDegPerSec. */
+const CPU_YAW_SLEW_GAIN = 6;
+const wrap180 = (degrees: number) => ((((degrees + 180) % 360) + 360) % 360) - 180;
+function slewYaw(current: number, desired: number, dt: number, maxDegPerSec: number) {
+  const diff = wrap180(desired - current);
+  if (Math.abs(diff) <= epsilon) return wrap180(desired);
+  const maxStep = Math.max(0, maxDegPerSec) * Math.max(0, dt);
+  const step = diff * (1 - Math.exp(-CPU_YAW_SLEW_GAIN * Math.max(0, dt)));
+  const capped = Math.abs(step) > maxStep ? Math.sign(diff) * maxStep : step;
+  return wrap180(current + capped);
+}
 const attackTimings = new Map(manifest.combo.map((entry) => [entry.clip, entry]));
 function attackTiming(clip: string) {
   const timing = attackTimings.get(clip);
   if (!timing) throw new Error(`Missing fighter attack timing: ${clip}`);
   return timing;
+}
+const collisionClips = collisionData.clips as Record<
+  string,
+  { frames?: readonly unknown[] } | undefined
+>;
+function collisionClipAvailable(name: string) {
+  const frames = collisionClips[name]?.frames;
+  return Array.isArray(frames) && frames.length > 0;
 }
 
 interface Attack {
@@ -210,6 +337,9 @@ interface Attack {
   step: number;
   direction: ArenaPoint;
   yaw: number;
+  outcomeId?: number;
+  immediateSwept?: boolean;
+  liveGloveCheckedNs?: number;
 }
 export type CpuAiState =
   | 'approach'
@@ -267,6 +397,7 @@ interface Fighter {
   dodgeCounterUntil: number;
   lightHitReaction: boolean;
   guardStamina: number;
+  staminaExhausted: boolean;
   guardState: GuardState;
   guardHeld: boolean;
   guardNeedsRelease: boolean;
@@ -318,6 +449,9 @@ export interface QuestCombatTelemetry {
     hitAt: number;
     hitChecked: boolean;
   } | null;
+  blueStaminaExhausted: boolean;
+  redStaminaExhausted: boolean;
+  redGuardStamina: number;
 }
 
 export interface FighterView {
@@ -331,6 +465,7 @@ export interface FighterView {
   motionElapsed: number;
   impact: ArenaImpact | null;
   guardStamina: number;
+  staminaExhausted?: boolean;
   guardState: GuardState;
   guardHeld: boolean;
   pendingBlock: boolean;
@@ -386,7 +521,7 @@ export function sanitizeAnalogMovement(input: AnalogMovement): AnalogMovement {
 
 /** Owns every gameplay event. Native callbacks only supply readiness, never damage. */
 export class ArenaController {
-  private rules: typeof ARENA_RULES;
+  private rules: ArenaRules;
   private random: () => number;
   private fighters: Record<FighterId, Fighter>;
   private listeners = new Set<() => void>();
@@ -399,6 +534,8 @@ export class ArenaController {
   private impactPauseRemaining = 0;
   private victoryPlays = 0;
   private fullVictory = true;
+  private koHold = 0;
+  private celebration = 0;
   private attached = false;
   private landscape = false;
   private tracking = false;
@@ -411,6 +548,30 @@ export class ArenaController {
   private resumePhase: 'fighting' | 'ending' = 'fighting';
   private clock = 0;
   private outcome: FighterId | 'draw' | null = null;
+  private knockoutAttackKind: AttackKind | null = null;
+  private finisherRemaining = 0;
+  private finisherCpuEnabled = false;
+  private finisherDazeYaw = 0;
+
+  getFinisherRemaining = () => this.finisherRemaining;
+  getKnockoutAttackKind = () => this.knockoutAttackKind;
+  startVictoryFinisher = () => {
+    if (this.phase !== 'ending' || this.outcome !== 'blue') return false;
+    this.finisherRemaining = 5;
+    this.finisherCpuEnabled = this.rules.cpuEnabled;
+    this.setCpuEnabled(false);
+    this.phase = 'fighting';
+    this.outcome = null;
+    const opponent = this.fighters.red;
+    opponent.health = 1;
+    opponent.staggerUntil = Infinity;
+    this.finisherDazeYaw = opponent.yaw;
+    // Idle with a partial HitFront reel, baked as one seamless loop with matching contact boxes.
+    this.setAnimation(opponent, 'hit', 'HitFrontDazed', true);
+    this.grantUppercutOpening('blue', 5);
+    this.publish();
+    return true;
+  };
   private error: string | null = null;
   private held = {
     blue: { advance: false, strafeLeft: false, strafeRight: false },
@@ -418,6 +579,7 @@ export class ArenaController {
   };
   private analog: Record<FighterId, AnalogMovement | null> = { blue: null, red: null };
   private dashStaminaHook?: DashStaminaHook;
+  private tutorialFloorHealth = 0;
   private blueStartsLeft = true;
   private arenaYaw = 0;
   private cpuAttackAt: number | null = null;
@@ -428,10 +590,29 @@ export class ArenaController {
   private cpuThreats = 0;
   private cpuGuardUntil = 0;
   private cpuDefenseDone = false;
+  private cpuReactiveDashRolled = false;
+  private cpuWalkScale = 0.78;
   private cpuAiState: CpuAiState = 'approach';
   private cpuStateUntil = 0;
   private cpuStrafeDir = 1;
   private cpuNonAttackStreak = 0;
+  private cpuShellActive = false;
+  private cpuShellRollAt = 0;
+  private cpuSidestepRollAt = 0;
+  private cpuCounterQueued = false;
+  private cpuComboQueued = false;
+  private cpuComboWindup = false;
+  private cpuWhiffQueued = false;
+  private cpuStringCount = 0;
+  private cpuShellBlocks = 0;
+  /** Style counters only. Easy never sets it, so Easy tells do not step in. */
+  private cpuCloseOnTell = false;
+  /** Clock when Blue's last swing ended. 0 while a swing is active or before the first one. */
+  private cpuBlueQuietSince = 0;
+  private cpuBlueSawAttack = false;
+  /** After a shell, step in and take the hits that arm a punch-through counter. */
+  private cpuBrawling = false;
+  private cpuDisengagePending = false;
   private cpuTelegraph: {
     kind: AttackKind;
     hand: 'L' | 'R';
@@ -440,14 +621,40 @@ export class ArenaController {
     feinted: boolean;
   } | null = null;
   private cpuLockedAttackYaw: number | null = null;
+  private guardMoveSeconds: Record<FighterId, number> = { blue: 0, red: 0 };
+  private redLocoCandidate: string | null = null;
+  private redLocoCandidateSeconds = 0;
+  private attackOutcomeSequence = 0;
+  private attackOutcomes: ArenaAttackOutcome[] = [];
+  private bufferedOutcomeId: Record<FighterId, number | null> = { blue: null, red: null };
+  private blueGloveTrack: Record<
+    'L' | 'R',
+    { point: [number, number, number]; capturedNs: number }[]
+  > = { L: [], R: [] };
+  private blueGloveRoundId = -1;
+  private blueGloveEpoch: number | null = null;
+  private blueGloveFloorNs: Record<'L' | 'R', number> = { L: 0, R: 0 };
+  /** Quest-only. Phone AR leaves this undefined so attack clips stay on the stock names. */
+  private questAttackClipSuffix?: string;
+  /** Added only to Quest uppercut sweeps. Phone AR stays at `contactTolerance`. */
+  private uppercutContactPadding = 0;
   private redRecoil: { direction: ArenaPoint; travel: number; elapsed: number } | null = null;
   private preview: { fighter: FighterId; clip: string; elapsed: number } | null = null;
   private frameTotal = 0;
   private frameSamples = 0;
   private fps: number | null = null;
 
-  constructor(rules: Partial<typeof ARENA_RULES> = {}, random: () => number = Math.random) {
+  constructor(rules: Partial<ArenaRules> = {}, random: () => number = Math.random) {
+    const questRules = rules as Partial<ArenaRules> & {
+      questAttackClipSuffix?: string;
+      uppercutContactPadding?: number;
+    };
+    this.questAttackClipSuffix = questRules.questAttackClipSuffix === '_Q' ? '_Q' : undefined;
+    const padding = questRules.uppercutContactPadding;
+    this.uppercutContactPadding =
+      typeof padding === 'number' && Number.isFinite(padding) ? padding : 0;
     this.rules = { ...ARENA_RULES, ...rules };
+    this.cpuWalkScale = this.rules.cpuMaxSpeedRatio;
     this.random = random;
     this.fighters = {
       blue: this.newFighter(-this.rules.spawn),
@@ -477,6 +684,41 @@ export class ArenaController {
   };
   setDashStaminaHook = (hook?: DashStaminaHook) => {
     this.dashStaminaHook = hook;
+  };
+  setCpuEnabled = (enabled: boolean) => {
+    this.rules = { ...this.rules, cpuEnabled: enabled };
+    if (!enabled) {
+      this.cpuAttackAt = null;
+      this.cpuTelegraph = null;
+      this.cpuLockedAttackYaw = null;
+      if (this.fighters.red.guardHeld) this.block(false, 'red');
+    }
+    this.publish();
+  };
+  setTutorialFloorHealth = (minHealth: number) => {
+    this.tutorialFloorHealth = Math.max(0, minHealth);
+  };
+  resetFightersForSparring = () => {
+    this.tutorialFloorHealth = 0;
+    for (const id of ['blue', 'red'] as const) {
+      const f = this.fighters[id];
+      f.health = this.rules.health;
+      f.guardStamina = this.rules.guardCapacity;
+      f.staminaExhausted = false;
+      f.guardNeedsRelease = false;
+      f.guardRegenAt = 0;
+      f.poise = this.rules.poiseMax;
+      this.clearReward(f);
+    }
+    this.publish();
+  };
+  grantUppercutOpening = (id: FighterId, durationSeconds: number) => {
+    const f = this.fighters[id];
+    f.punchProgress = this.rules.punchStringLength;
+    f.rewardAt = this.clock;
+    f.uppercutWindowUntil = Math.max(f.uppercutWindowUntil, this.clock + durationSeconds);
+    f.punchRestUntil = 0;
+    this.publish();
   };
   setVictoryCelebration = (matchVictory: boolean) => {
     if (this.phase === 'ending' && this.victoryPlays === 0) this.fullVictory = matchVictory;
@@ -598,6 +840,7 @@ export class ArenaController {
     this.cpuAttackAt = null;
     this.resetCpuStateMachine();
     this.combatYaw = { blue: null, red: null };
+    this.clearQuestGlovePoses();
     this.publish();
     return true;
   };
@@ -634,6 +877,7 @@ export class ArenaController {
     this.cpuAttackAt = null;
     this.resetCpuStateMachine();
     this.combatYaw = { blue: null, red: null };
+    this.clearQuestGlovePoses();
     this.publish();
     return true;
   };
@@ -735,6 +979,70 @@ export class ArenaController {
 
   takeEvadedHits = (id: FighterId = 'blue') => this.fighters[id].evadeHits.splice(0);
 
+  getAttackOutcomes = (sinceId = 0): ArenaAttackOutcome[] =>
+    this.attackOutcomes.filter((entry) => entry.id > sinceId).map((entry) => ({ ...entry }));
+
+  recordDroppedAttack = (
+    id: FighterId,
+    kind: AttackKind,
+    preferredHand: 'L' | 'R' | undefined,
+    reason?: ArenaAttackDropReason
+  ): ArenaAttackOutcome => {
+    const fighter = this.fighters[id];
+    const resolvedReason = reason ?? this.classifyDropReason(fighter, kind);
+    return this.recordAttackOutcome({
+      fighter: id,
+      kind,
+      hand: preferredHand ?? null,
+      roundId: this.roundId,
+      timeSeconds: this.clock,
+      distanceAtRequest: distance(this.fighters.blue, this.fighters.red),
+      queueStatus: 'dropped',
+      dropReason: resolvedReason,
+      resolution: 'missed',
+      resolutionTimeSeconds: this.clock,
+      distanceAtResolution: distance(this.fighters.blue, this.fighters.red),
+    });
+  };
+
+  recordQuestGlovePose = (
+    hand: 'L' | 'R',
+    point: readonly [number, number, number],
+    capturedNs: number,
+    roundId: number,
+    epoch: number | null
+  ) => {
+    if (
+      !this.rules.questLiveGloveContact ||
+      roundId !== this.roundId ||
+      epoch === null ||
+      !Number.isFinite(epoch) ||
+      !Number.isFinite(capturedNs) ||
+      !Number.isFinite(point[0]) ||
+      !Number.isFinite(point[1]) ||
+      !Number.isFinite(point[2])
+    ) {
+      return;
+    }
+    if (roundId !== this.blueGloveRoundId || epoch !== this.blueGloveEpoch) {
+      this.clearQuestGlovePoses();
+      this.blueGloveRoundId = roundId;
+      this.blueGloveEpoch = epoch;
+    }
+    const track = this.blueGloveTrack[hand];
+    const last = track.at(-1);
+    if (last && capturedNs < last.capturedNs) return;
+    track.push({ point: [point[0], point[1], point[2]], capturedNs });
+    if (track.length > 32) track.shift();
+  };
+
+  clearQuestGlovePoses = () => {
+    this.blueGloveTrack = { L: [], R: [] };
+    this.blueGloveRoundId = -1;
+    this.blueGloveEpoch = null;
+    this.blueGloveFloorNs = { L: 0, R: 0 };
+  };
+
   getQuestCombatTelemetry = (): QuestCombatTelemetry => {
     const blue = this.fighters.blue;
     const red = this.fighters.red;
@@ -774,24 +1082,35 @@ export class ArenaController {
             hitChecked: red.attack.hitChecked,
           }
         : null,
+      blueStaminaExhausted: blue.staminaExhausted,
+      redStaminaExhausted: red.staminaExhausted,
+      redGuardStamina: Math.round(red.guardStamina * 10) / 10,
     };
   };
 
+  private hasBlockStamina(f: Fighter) {
+    if (this.rules.staminaUnifiedEnabled) {
+      return !f.staminaExhausted && f.guardStamina > epsilon;
+    }
+    return f.guardStamina + epsilon >= this.rules.guardMinimum;
+  }
   private canRaiseGuard(f: Fighter) {
+    if (this.rules.staminaUnifiedEnabled && f.staminaExhausted) return false;
     return (
       ['idle', 'walk'].includes(f.mode) &&
       f.guardRecoveryRemaining <= epsilon &&
       !f.guardNeedsRelease &&
-      f.guardStamina + epsilon >= this.rules.guardMinimum
+      this.hasBlockStamina(f)
     );
   }
   private canAcceptBlock(f: Fighter) {
+    if (this.rules.staminaUnifiedEnabled && f.staminaExhausted) return false;
     const lightHitCancel = this.isLightHitReaction(f);
     return (
       (['idle', 'walk'].includes(f.mode) || lightHitCancel) &&
       f.guardRecoveryRemaining <= epsilon &&
       !f.guardNeedsRelease &&
-      f.guardStamina + epsilon >= this.rules.guardMinimum
+      this.hasBlockStamina(f)
     );
   }
   private isLightHitReaction(f: Fighter) {
@@ -831,7 +1150,9 @@ export class ArenaController {
         this.setAnimation(f, 'guard-exit', 'BlockExit', true);
       }
     }
-    f.guardRegenAt = this.clock + this.rules.guardRegenDelay;
+    if (!this.rules.staminaUnifiedEnabled) {
+      f.guardRegenAt = this.clock + this.rules.guardRegenDelay;
+    }
     this.publish();
     return true;
   }
@@ -862,7 +1183,9 @@ export class ArenaController {
       f.hop = { start: { x: f.x, z: f.z }, direction, travel };
     } else {
       f.hop = { start: { x: f.x, z: f.z }, direction, travel };
-      f.yaw = (Math.atan2(-direction.x, -direction.z) * 180) / Math.PI;
+      if (!(id === 'red' && this.rules.cpuStateMachineEnabled)) {
+        f.yaw = (Math.atan2(-direction.x, -direction.z) * 180) / Math.PI;
+      }
       f.hopReadyAt = this.clock + this.rules.hopDuration + this.rules.hopRecovery;
       this.held[id] = { advance: false, strafeLeft: false, strafeRight: false };
       this.analog[id] = null;
@@ -897,8 +1220,8 @@ export class ArenaController {
 
   /**
    * Quest-only local directional dash along current movement intent.
-   * Uses `dashStaminaCost` / `dashStaminaHook` for future general stamina (Stage 06+);
-   * never reads or modifies `guardStamina`.
+   * Phone AR uses `dashStaminaCost` / `dashStaminaHook` and never reads `guardStamina`.
+   * Unified stamina spends `dashStaminaCost` from `guardStamina` and shares exhaustion with block.
    */
   dash = (direction: AnalogMovement, roundId = this.roundId, id: FighterId = 'blue') => {
     if (
@@ -920,7 +1243,9 @@ export class ArenaController {
     ) {
       return false;
     }
-    if (
+    if (this.rules.staminaUnifiedEnabled) {
+      if (f.staminaExhausted || f.guardStamina <= epsilon) return false;
+    } else if (
       this.rules.dashStaminaCost > 0 &&
       this.dashStaminaHook?.canAfford &&
       !this.dashStaminaHook.canAfford(id, this.rules.dashStaminaCost)
@@ -956,7 +1281,11 @@ export class ArenaController {
       1
     );
     if (distance(f, simulated[id]) + epsilon < this.rules.dashMinimum) return false;
-    if (this.rules.dashStaminaCost > 0) {
+    if (this.rules.staminaUnifiedEnabled) {
+      f.guardStamina = Math.max(0, f.guardStamina - this.rules.dashStaminaCost);
+      f.guardRegenAt = this.clock + this.rules.guardRegenDelay;
+      if (f.guardStamina <= epsilon) f.staminaExhausted = true;
+    } else if (this.rules.dashStaminaCost > 0) {
       this.dashStaminaHook?.spend?.(id, this.rules.dashStaminaCost);
     }
     const clip =
@@ -1112,6 +1441,23 @@ export class ArenaController {
       this.publish();
       return 0;
     }
+    if (this.finisherRemaining > 0 && this.phase === 'fighting') {
+      this.finisherRemaining = Math.max(0, this.finisherRemaining - dt);
+      if (this.finisherRemaining <= epsilon) {
+        this.finisherRemaining = 0;
+        this.rules = { ...this.rules, cpuEnabled: this.finisherCpuEnabled };
+        this.fighters.red.health = 0;
+        this.endRound([]);
+        this.publish();
+        return dt;
+      }
+      const player = this.fighters.blue;
+      player.punchProgress = this.rules.punchStringLength;
+      player.uppercutWindowUntil = this.clock + this.finisherRemaining + dt;
+      const elapsed = 5 - this.finisherRemaining;
+      const fadeIn = Math.min(1, elapsed / 0.5);
+      this.fighters.red.yaw = this.finisherDazeYaw + 8 * fadeIn * Math.sin(elapsed * 2.5);
+    }
     if (this.phase === 'ending') {
       this.tickEnding(dt);
       this.publish();
@@ -1160,23 +1506,23 @@ export class ArenaController {
       }
       if (fighter.mode === 'hit' && this.clock + epsilon >= fighter.staggerUntil) {
         this.setAnimation(fighter, 'idle', 'IdleAggro');
-        if (id === 'red') this.recoverCPU();
+        if (id === 'red') this.recoverRedAfterHit();
       }
       if (fighter.guardHeld && this.canRaiseGuard(fighter)) this.raiseGuard(fighter);
       if (fighter.counterpunchBuffered) {
         if (fighter.guardHeld || this.clock > fighter.counterpunchUntil + epsilon) {
-          fighter.buffered = null;
-          fighter.bufferedHand = null;
-          fighter.counterpunchBuffered = false;
+          this.dropBuffered(id, fighter.guardHeld ? 'guard-held' : 'expired');
         } else if (
           this.clock + epsilon >= fighter.punchReadyAt &&
           ['idle', 'walk'].includes(fighter.mode)
         ) {
           const nextHand = fighter.bufferedHand ?? undefined;
+          const nextOutcomeId = this.bufferedOutcomeId[id] ?? undefined;
           fighter.buffered = null;
           fighter.bufferedHand = null;
           fighter.counterpunchBuffered = false;
-          this.startAttack(id, 'punch', nextHand);
+          this.bufferedOutcomeId[id] = null;
+          this.startAttack(id, 'punch', nextHand, nextOutcomeId);
         }
       }
     }
@@ -1195,6 +1541,7 @@ export class ArenaController {
       recovery: number;
       blocked: boolean;
       point: { x: number; y: number; z: number };
+      outcomeId?: number;
     }[] = [];
     for (const id of ids) {
       const fighter = this.fighters[id];
@@ -1210,27 +1557,66 @@ export class ArenaController {
       if (!attack) continue;
       const activeEnd =
         attack.kind === 'punch' ? this.rules.punchActiveEnd : this.rules.uppercutActiveEnd;
-      if (!attack.hitChecked && attack.elapsed + epsilon >= attack.hitAt) {
+      const immediate = this.rules.questImmediateBlueContact && id === 'blue';
+      const allowInitialImmediate = immediate && !attack.immediateSwept;
+      const allowUppercutImmediate = immediate && attack.kind === 'uppercut';
+      const useFullImmediatePose = allowInitialImmediate || allowUppercutImmediate;
+      const allowStockWindow = useFullImmediatePose || attack.elapsed + epsilon >= attack.hitAt;
+      const allowLiveGlove =
+        id === 'blue' &&
+        this.rules.questLiveGloveContact === true &&
+        attack.elapsed + epsilon <= Math.min(activeEnd, 0.22);
+      if (!attack.hitChecked && (allowStockWindow || allowLiveGlove)) {
         const defender = id === 'blue' ? 'red' : 'blue';
-        const after = this.contactPose(id);
-        const before =
-          posesBefore[id].clip === after.clip
-            ? posesBefore[id]
-            : { ...after, elapsed: Math.max(0, attack.elapsed - dt) };
-        const point = canFighterBeHit(this.fighters[defender].mode)
-          ? sweptContact(
-              before,
-              after,
-              posesBefore[defender],
-              this.contactPose(defender),
-              Math.max(attack.hitAt, attack.elapsed - dt),
-              Math.min(activeEnd, attack.elapsed),
-              attack.hand,
-              this.rules.contactTolerance
-            )
-          : null;
+        const defenderCanBeHit = canFighterBeHit(this.fighters[defender].mode);
+        const contactTolerance =
+          this.rules.contactTolerance +
+          (attack.kind === 'uppercut' ? this.uppercutContactPadding : 0);
+        const defenderPose = this.contactPose(defender);
+        let point: { x: number; y: number; z: number } | null = null;
+        if (defenderCanBeHit && allowStockWindow) {
+          const after = this.contactPose(id);
+          const before =
+            posesBefore[id].clip === after.clip
+              ? posesBefore[id]
+              : { ...after, elapsed: Math.max(0, attack.elapsed - dt) };
+          const sweepClip = this.collisionClipForAttack(attack);
+          // On immediate tick 1 (and throughout an uppercut lunge), sweep the authored
+          // extension at current fighter positions; later punch ticks never extend static misses.
+          const sweepAfter = useFullImmediatePose
+            ? { ...after, clip: sweepClip, elapsed: activeEnd, yaw: attack.yaw }
+            : { ...after, clip: sweepClip };
+          const sweepBefore = useFullImmediatePose
+            ? { ...sweepAfter, elapsed: attack.hitAt }
+            : { ...before, clip: sweepClip };
+          point = sweptContact(
+            sweepBefore,
+            sweepAfter,
+            useFullImmediatePose ? defenderPose : posesBefore[defender],
+            defenderPose,
+            useFullImmediatePose ? attack.hitAt : Math.max(attack.hitAt, attack.elapsed - dt),
+            useFullImmediatePose ? activeEnd : Math.min(activeEnd, attack.elapsed),
+            attack.hand,
+            contactTolerance
+          );
+          if (allowInitialImmediate) attack.immediateSwept = true;
+        }
+        if (!point && defenderCanBeHit && allowLiveGlove) {
+          point = this.checkBlueLiveGloveContact(
+            attack,
+            posesBefore[defender],
+            defenderPose,
+            contactTolerance
+          );
+        }
         if (point) {
           attack.hitChecked = true;
+          if (id === 'blue') {
+            this.blueGloveFloorNs[attack.hand] = Math.max(
+              this.blueGloveFloorNs[attack.hand],
+              this.latestBlueGloveNs(attack.hand)
+            );
+          }
           if (attack.kind === 'punch' && this.isEvading(defender)) {
             this.fighters[defender].evadeHits.push({
               id: ++this.evadeSequence,
@@ -1238,6 +1624,7 @@ export class ArenaController {
               kind: attack.kind,
               hand: attack.hand,
             });
+            this.resolveOutcome(attack.outcomeId, 'evaded');
             if (this.rules.combatFeelEnabled) {
               this.fighters[defender].dodgeCounterUntil =
                 this.clock + this.rules.dodgeCounterWindow;
@@ -1248,11 +1635,12 @@ export class ArenaController {
               defender,
               kind: attack.kind,
               hand: attack.hand,
+              outcomeId: attack.outcomeId,
               point,
               recovery: Math.max(0, attack.duration - attack.elapsed),
               blocked:
                 attack.kind === 'punch' &&
-                this.fighters[defender].guardState === 'holding' &&
+                this.cpuGuardCoversPunch(defender) &&
                 inCone(
                   this.fighters[defender],
                   this.fighters[id],
@@ -1261,8 +1649,19 @@ export class ArenaController {
                 ),
             });
           }
+        } else {
+          const movingLiveGlove = allowLiveGlove && this.hasBlueLiveGloveMotion(attack);
+          const uppercutRetry =
+            attack.kind === 'uppercut' && attack.elapsed + epsilon < this.rules.uppercutStepEnd;
+          const canRetry = !immediate
+            ? attack.elapsed + epsilon < activeEnd
+            : uppercutRetry || (attack.kind === 'punch' && movingLiveGlove);
+          if (!canRetry || attack.elapsed + epsilon >= activeEnd) {
+            const whiffed = !attack.hitChecked;
+            this.finalizeAttackMiss(id, attack);
+            if (whiffed && id === 'blue') this.noteCpuWhiff();
+          }
         }
-        if (attack.elapsed + epsilon >= activeEnd) attack.hitChecked = true;
       }
     }
     for (const hit of hits) {
@@ -1273,16 +1672,23 @@ export class ArenaController {
         fighter.guardRegenAt = this.clock + this.rules.guardRegenDelay;
         const broken = fighter.guardStamina <= epsilon;
         if (broken) {
+          if (this.rules.staminaUnifiedEnabled) fighter.staminaExhausted = true;
           this.exhaustGuard(fighter);
           if (hit.defender === 'red') {
             this.cpuTelegraph = null;
             this.cpuLockedAttackYaw = null;
+            this.cpuShellActive = false;
+            this.cpuCounterQueued = false;
+            this.cpuComboQueued = false;
+            this.cpuComboWindup = false;
             this.cpuAiState = 'stagger';
             this.cpuStateUntil = this.clock + fighter.guardRecoveryRemaining;
           }
         } else {
           this.setAnimation(fighter, 'guard', 'BlockHit', true);
+          if (hit.defender === 'red') this.noteCpuBlockedPunch();
         }
+        if (hit.attacker === 'red') this.noteCpuComboChain();
         fighter.impact = {
           id: ++this.impactSequence,
           kind: hit.kind,
@@ -1292,20 +1698,19 @@ export class ArenaController {
           staggerDuration: broken ? fighter.guardRecoveryRemaining : 0,
           clip: fighter.clip,
         };
+        this.resolveOutcome(hit.outcomeId, broken ? 'guard-break' : 'blocked');
         this.impactPauseRemaining = Math.max(this.impactPauseRemaining, this.rules.blockHitstop);
         continue;
       }
 
       if (!this.rules.combatFeelEnabled) {
-        fighter.health = Math.max(
-          0,
-          fighter.health -
-            (hit.kind === 'punch' ? this.rules.punchDamage : this.rules.uppercutDamage)
+        this.applyCombatDamage(
+          fighter,
+          hit.kind === 'punch' ? this.rules.punchDamage : this.rules.uppercutDamage
         );
+        if (fighter.attack) this.finalizeAttackMiss(hit.defender, fighter.attack);
         fighter.attack = null;
-        fighter.buffered = null;
-        fighter.bufferedHand = null;
-        fighter.counterpunchBuffered = false;
+        this.dropBuffered(hit.defender, 'interrupted');
         this.clearReward(fighter);
         fighter.impact = {
           id: ++this.impactSequence,
@@ -1314,10 +1719,14 @@ export class ArenaController {
           ...hit.point,
           outcome: 'hit',
         };
+        this.resolveOutcome(hit.outcomeId, 'hit');
+        if (hit.attacker === 'red') this.noteCpuComboChain();
         if (hit.kind === 'uppercut') fighter.guardHeld = false;
         fighter.guardState = 'off';
         fighter.guardElapsed = 0;
-        fighter.guardRegenAt = this.clock + this.rules.guardRegenDelay;
+        if (!this.rules.staminaUnifiedEnabled) {
+          fighter.guardRegenAt = this.clock + this.rules.guardRegenDelay;
+        }
         this.impactPauseRemaining = Math.max(
           this.impactPauseRemaining,
           hit.kind === 'uppercut' ? this.rules.uppercutHitstop : this.rules.punchHitstop
@@ -1356,7 +1765,7 @@ export class ArenaController {
       const appliedDamage = counterActive
         ? Math.round(baseDamage * this.rules.dodgeCounterDamageMultiplier)
         : baseDamage;
-      fighter.health = Math.max(0, fighter.health - appliedDamage);
+      this.applyCombatDamage(fighter, appliedDamage);
       const poiseHit =
         hit.kind === 'uppercut' ? this.rules.poiseUppercutDamage : this.rules.poisePunchDamage;
       fighter.poise = Math.max(0, fighter.poise - poiseHit);
@@ -1384,6 +1793,8 @@ export class ArenaController {
       fighter.stunWindowResetAt = this.clock + this.rules.antiStunlockWindow;
 
       if (hyperArmored) {
+        if (hit.defender === 'red' && this.rules.cpuArmorCounter === true)
+          this.cpuCounterQueued = true;
         fighter.impact = {
           id: ++this.impactSequence,
           kind: hit.kind,
@@ -1396,6 +1807,7 @@ export class ArenaController {
           staggerDuration: 0,
           clip: fighter.clip,
         };
+        this.resolveOutcome(hit.outcomeId, 'hit');
         this.impactPauseRemaining = Math.max(
           this.impactPauseRemaining,
           this.rules.punchHitstop * 0.7
@@ -1404,7 +1816,7 @@ export class ArenaController {
       }
 
       fighter.stunChainCount += 1;
-      const hitLimitReached = fighter.stunChainCount >= this.rules.antiStunlockMaxChain;
+      const hitLimitReached = fighter.stunChainCount >= this.cpuStunChainLimit(hit.defender);
       const heavyStagger = hit.kind === 'uppercut' || poiseBroken;
       const mediumHit =
         !heavyStagger && (counterActive || rearHit || attackerFighter.punchProgress >= 1);
@@ -1431,10 +1843,9 @@ export class ArenaController {
               ? 'HitFrontFast'
               : 'HitLeft';
 
+      if (fighter.attack) this.finalizeAttackMiss(hit.defender, fighter.attack);
       fighter.attack = null;
-      fighter.buffered = null;
-      fighter.bufferedHand = null;
-      fighter.counterpunchBuffered = false;
+      this.dropBuffered(hit.defender, 'interrupted');
       this.clearReward(fighter);
       fighter.impact = {
         id: ++this.impactSequence,
@@ -1448,11 +1859,15 @@ export class ArenaController {
         staggerDuration: stunDuration,
         clip: directionalClip,
       };
+      this.resolveOutcome(hit.outcomeId, 'hit');
+      if (hit.attacker === 'red') this.noteCpuComboChain();
       fighter.lightHitReaction = !heavyStagger && !mediumHit;
       if (hit.kind === 'uppercut') fighter.guardHeld = false;
       fighter.guardState = 'off';
       fighter.guardElapsed = 0;
-      fighter.guardRegenAt = this.clock + this.rules.guardRegenDelay;
+      if (!this.rules.staminaUnifiedEnabled) {
+        fighter.guardRegenAt = this.clock + this.rules.guardRegenDelay;
+      }
       this.impactPauseRemaining = Math.max(
         this.impactPauseRemaining,
         heavyStagger ? this.rules.uppercutHitstop : this.rules.punchHitstop
@@ -1486,6 +1901,11 @@ export class ArenaController {
         this.cpuAttackAt = null;
         this.cpuTelegraph = null;
         this.cpuLockedAttackYaw = null;
+        this.cpuComboQueued = false;
+        this.cpuComboWindup = false;
+        this.cpuShellActive = false;
+        if (this.rules.cpuArmorCounter === true && hitLimitReached) this.cpuCounterQueued = true;
+        else this.cpuCounterQueued = false;
         this.cpuAiState = heavyStagger ? 'stagger' : 'hit-react';
         this.cpuStateUntil = fighter.staggerUntil;
         if (hit.kind === 'punch') {
@@ -1497,6 +1917,9 @@ export class ArenaController {
         }
       }
     }
+    // A Quest Blue contact lets reactions animate immediately, including on trades.
+    if (this.rules.questImmediateBlueContact && hits.some((hit) => hit.attacker === 'blue'))
+      this.impactPauseRemaining = 0;
     // Grant openings after all hits resolve, so a simultaneous counter cannot create a stale cue.
     for (const hit of hits) {
       const attacker = this.fighters[hit.attacker];
@@ -1516,8 +1939,7 @@ export class ArenaController {
         attacker.uppercutWindowUntil = this.clock + hit.recovery + this.rules.uppercutWindow;
         attacker.punchRestUntil = this.clock + hit.recovery + this.rules.punchRest;
         if (attacker.buffered === 'punch') {
-          attacker.buffered = null;
-          attacker.bufferedHand = null;
+          this.dropBuffered(hit.attacker, 'rest');
         }
       }
     }
@@ -1526,17 +1948,33 @@ export class ArenaController {
     } else {
       for (const id of ids) {
         const fighter = this.fighters[id];
-        if (fighter.attack && fighter.attack.elapsed + epsilon >= fighter.attack.duration) {
+        const chainAt = this.rules.questPunchComboChainAt;
+        const canChainBuffered =
+          id === 'blue' &&
+          chainAt !== undefined &&
+          fighter.attack !== null &&
+          fighter.attack.kind === 'punch' &&
+          (fighter.buffered === 'punch' || fighter.buffered === 'uppercut') &&
+          fighter.attack.elapsed + epsilon >= chainAt &&
+          (fighter.attack.hitChecked ||
+            fighter.attack.elapsed + epsilon >= Math.min(this.rules.punchActiveEnd, chainAt));
+        if (
+          fighter.attack &&
+          (fighter.attack.elapsed + epsilon >= fighter.attack.duration || canChainBuffered)
+        ) {
+          this.finalizeAttackMiss(id, fighter.attack);
           const next = fighter.buffered;
           const nextHand = fighter.bufferedHand ?? undefined;
+          const nextOutcomeId = this.bufferedOutcomeId[id] ?? undefined;
           fighter.attack = null;
           fighter.buffered = null;
           fighter.bufferedHand = null;
+          this.bufferedOutcomeId[id] = null;
           this.setAnimation(fighter, 'idle', 'IdleAggro');
           if (id === 'red') this.recoverCPU();
           // A buffered Uppercut already consumed its earned opportunity.
           if (next === 'jump-back') this.jumpBack(id);
-          else if (next) this.startAttack(id, next, nextHand);
+          else if (next) this.startAttack(id, next, nextHand, nextOutcomeId);
         } else if (fighter.mode === 'launch') {
           this.advanceLaunch(fighter, false);
         } else if (
@@ -1544,7 +1982,7 @@ export class ArenaController {
           fighter.elapsed + epsilon >= clipDuration('HitFront')
         ) {
           this.setAnimation(fighter, 'idle', 'IdleAggro');
-          if (id === 'red') this.recoverCPU();
+          if (id === 'red') this.recoverRedAfterHit();
         }
       }
     }
@@ -1583,6 +2021,7 @@ export class ArenaController {
       dodgeCounterUntil: 0,
       lightHitReaction: false,
       guardStamina: this.rules.guardCapacity,
+      staminaExhausted: false,
       guardState: 'off',
       guardHeld: false,
       guardNeedsRelease: false,
@@ -1625,6 +2064,13 @@ export class ArenaController {
       fighter.elapsed = 0;
     }
   }
+  private collisionClipForAttack(attack: Attack): string {
+    const stock = `Combo_${attack.kind === 'punch' ? 'Punch' : 'Uppercut'}${attack.hand}`;
+    if (this.questAttackClipSuffix !== '_Q') return stock;
+    if (attack.kind === 'punch') return stock;
+    const visual = `${stock}_Q`;
+    return collisionClipAvailable(visual) ? visual : stock;
+  }
   private contactPose(id: FighterId): ContactPose {
     const f = this.fighters[id];
     return {
@@ -1648,10 +2094,9 @@ export class ArenaController {
   private clearInput() {
     this.clearHeldMovement();
     this.redRecoil = null;
+    this.clearQuestGlovePoses();
     ids.forEach((id) => {
-      this.fighters[id].buffered = null;
-      this.fighters[id].bufferedHand = null;
-      this.fighters[id].counterpunchBuffered = false;
+      this.dropBuffered(id, 'interrupted');
       this.fighters[id].dash = null;
       this.fighters[id].evadingPose = false;
       this.fighters[id].evadeOutOfBounds = false;
@@ -1669,6 +2114,7 @@ export class ArenaController {
     }
     for (const id of ids) {
       const fighter = this.fighters[id];
+      if (fighter.attack) this.finalizeAttackMiss(id, fighter.attack);
       fighter.attack = null;
       fighter.staggerUntil = 0;
       fighter.punchReadyAt = 0;
@@ -1690,6 +2136,9 @@ export class ArenaController {
     this.cpuDefenseDone = false;
     this.cpuTelegraph = null;
     this.cpuLockedAttackYaw = null;
+    this.guardMoveSeconds = { blue: 0, red: 0 };
+    this.redLocoCandidate = null;
+    this.redLocoCandidateSeconds = 0;
     this.cpuAiState = 'approach';
     this.cpuStateUntil = this.rules.cpuStateMachineEnabled
       ? this.clock + this.rules.cpuFirstDelay
@@ -1708,30 +2157,221 @@ export class ArenaController {
     );
   }
   private requestAttack(id: FighterId, kind: AttackKind, preferredHand?: 'L' | 'R') {
-    if (this.phase !== 'fighting' || !this.prerequisites()) return false;
     const safeHand = preferredHand === 'L' || preferredHand === 'R' ? preferredHand : undefined;
     const fighter = this.fighters[id];
-    if (!this.canAcceptAttack(fighter, kind)) return false;
+    if (
+      this.phase !== 'fighting' ||
+      !this.prerequisites() ||
+      !this.canAcceptAttack(fighter, kind)
+    ) {
+      this.recordDroppedAttack(id, kind, safeHand);
+      return false;
+    }
     if (kind === 'punch' && this.clock + epsilon < fighter.punchReadyAt) {
+      const entry = this.recordAttackOutcome({
+        fighter: id,
+        kind,
+        hand: safeHand ?? null,
+        roundId: this.roundId,
+        timeSeconds: this.clock,
+        distanceAtRequest: distance(this.fighters.blue, this.fighters.red),
+        queueStatus: 'buffered',
+        resolution: 'pending',
+      });
       fighter.buffered = 'punch';
       fighter.bufferedHand = safeHand ?? null;
       fighter.counterpunchBuffered = true;
       fighter.counterpunchUntil = fighter.punchReadyAt + this.rules.counterpunchBuffer;
+      this.bufferedOutcomeId[id] = entry.id;
       this.publish();
       return true;
     }
-    if (fighter.attack || fighter.mode === 'guard-exit') {
-      if (fighter.buffered && !(kind === 'uppercut' && fighter.buffered === 'punch')) return false;
+    const chainAt = this.rules.questPunchComboChainAt;
+    const canChainNow =
+      id === 'blue' &&
+      chainAt !== undefined &&
+      fighter.attack !== null &&
+      fighter.attack.kind === 'punch' &&
+      !fighter.buffered &&
+      fighter.attack.elapsed + epsilon >= chainAt &&
+      (fighter.attack.hitChecked ||
+        fighter.attack.elapsed + epsilon >= Math.min(this.rules.punchActiveEnd, chainAt));
+    if (canChainNow && fighter.attack) {
+      this.finalizeAttackMiss(id, fighter.attack);
+      fighter.attack = null;
+      this.setAnimation(fighter, 'idle', 'IdleAggro');
+    } else if (fighter.attack || fighter.mode === 'guard-exit') {
+      if (fighter.buffered && !(kind === 'uppercut' && fighter.buffered === 'punch')) {
+        this.recordDroppedAttack(id, kind, safeHand, 'buffer-full');
+        return false;
+      }
+      if (kind === 'uppercut' && fighter.buffered === 'punch') {
+        this.dropBuffered(id, 'interrupted');
+      }
+      const entry = this.recordAttackOutcome({
+        fighter: id,
+        kind,
+        hand: safeHand ?? null,
+        roundId: this.roundId,
+        timeSeconds: this.clock,
+        distanceAtRequest: distance(this.fighters.blue, this.fighters.red),
+        queueStatus: 'buffered',
+        resolution: 'pending',
+      });
       fighter.buffered = kind;
       fighter.bufferedHand = safeHand ?? null;
+      this.bufferedOutcomeId[id] = entry.id;
       if (kind === 'uppercut') this.clearReward(fighter);
       this.publish();
       return true;
     }
     if (kind === 'uppercut') this.clearReward(fighter);
-    this.startAttack(id, kind, safeHand);
+    const entry = this.recordAttackOutcome({
+      fighter: id,
+      kind,
+      hand: safeHand ?? null,
+      roundId: this.roundId,
+      timeSeconds: this.clock,
+      distanceAtRequest: distance(this.fighters.blue, this.fighters.red),
+      queueStatus: 'applied',
+      resolution: 'pending',
+    });
+    this.startAttack(id, kind, safeHand, entry.id);
     this.publish();
     return true;
+  }
+  private classifyDropReason(fighter: Fighter, kind: AttackKind): ArenaAttackDropReason {
+    if (this.phase !== 'fighting' || !this.prerequisites()) return 'inactive';
+    if (kind === 'uppercut' && !this.uppercutReady(fighter)) return 'uppercut-locked';
+    if (fighter.guardHeld) return 'guard-held';
+    const lightHitCancel = this.isLightHitReaction(fighter);
+    const bufferingCounter =
+      kind === 'punch' &&
+      lightHitCancel &&
+      this.clock + epsilon >= fighter.punchReadyAt - this.rules.counterpunchBuffer;
+    if (!canFighterAttack(fighter.mode) && !bufferingCounter) return 'staggered';
+    if (kind === 'punch') {
+      if (this.clock + epsilon < fighter.punchRestUntil) return 'rest';
+      if (this.clock + epsilon < fighter.punchReadyAt - this.rules.counterpunchBuffer) {
+        return 'recovery';
+      }
+    }
+    return 'buffer-full';
+  }
+  private recordAttackOutcome(entry: Omit<ArenaAttackOutcome, 'id'>): ArenaAttackOutcome {
+    const item: ArenaAttackOutcome = { id: ++this.attackOutcomeSequence, ...entry };
+    this.attackOutcomes.push(item);
+    if (this.attackOutcomes.length > 32) this.attackOutcomes.shift();
+    return item;
+  }
+  private resolveOutcome(
+    outcomeId: number | null | undefined,
+    resolution: ArenaAttackResolution,
+    dropReason?: ArenaAttackDropReason
+  ) {
+    if (typeof outcomeId !== 'number') return;
+    const item = this.attackOutcomes.find((entry) => entry.id === outcomeId);
+    if (!item || item.resolution !== 'pending') return;
+    item.resolution = resolution;
+    item.resolutionTimeSeconds = this.clock;
+    item.distanceAtResolution = distance(this.fighters.blue, this.fighters.red);
+    if (dropReason) {
+      item.queueStatus = 'dropped';
+      item.dropReason = dropReason;
+    }
+  }
+  private dropBuffered(id: FighterId, reason: ArenaAttackDropReason) {
+    const fighter = this.fighters[id];
+    const outcomeId = this.bufferedOutcomeId[id];
+    if (fighter.buffered === 'punch' || fighter.buffered === 'uppercut') {
+      this.resolveOutcome(outcomeId, 'missed', reason);
+    }
+    fighter.buffered = null;
+    fighter.bufferedHand = null;
+    fighter.counterpunchBuffered = false;
+    this.bufferedOutcomeId[id] = null;
+  }
+  private finalizeAttackMiss(id: FighterId, attack: Attack) {
+    if (attack.hitChecked) return;
+    attack.hitChecked = true;
+    this.resolveOutcome(attack.outcomeId, 'missed');
+    if (id === 'blue') {
+      this.blueGloveFloorNs[attack.hand] = Math.max(
+        this.blueGloveFloorNs[attack.hand],
+        this.latestBlueGloveNs(attack.hand)
+      );
+    }
+  }
+  private latestBlueGloveNs(hand: 'L' | 'R'): number {
+    return this.blueGloveTrack[hand].at(-1)?.capturedNs ?? 0;
+  }
+  private hasBlueLiveGloveMotion(attack: Attack): boolean {
+    if (this.blueGloveRoundId !== this.roundId || this.blueGloveEpoch === null) return false;
+    const track = this.blueGloveTrack[attack.hand];
+    if (track.length < 2) return false;
+    const latest = track[track.length - 1];
+    const recentFloor = Math.max(
+      this.blueGloveFloorNs[attack.hand],
+      latest.capturedNs - 60_000_000
+    );
+    let firstPoint = track[track.length - 2].point;
+    for (let i = track.length - 2; i >= 0; i--) {
+      if (track[i].capturedNs >= recentFloor) firstPoint = track[i].point;
+      else break;
+    }
+    const moveDist = Math.hypot(
+      latest.point[0] - firstPoint[0],
+      latest.point[1] - firstPoint[1],
+      latest.point[2] - firstPoint[2]
+    );
+    return moveDist > 0.0015;
+  }
+  private checkBlueLiveGloveContact(
+    attack: Attack,
+    defenderBefore: ContactPose,
+    defenderAfter: ContactPose,
+    contactTolerance: number
+  ): { x: number; y: number; z: number } | null {
+    if (this.blueGloveRoundId !== this.roundId || this.blueGloveEpoch === null) {
+      return null;
+    }
+    const track = this.blueGloveTrack[attack.hand];
+    if (track.length === 0) return null;
+    const latestNs = track[track.length - 1].capturedNs;
+    const defaultWindowFloor = latestNs - 160_000_000;
+    const startNs =
+      attack.liveGloveCheckedNs !== undefined
+        ? Math.max(this.blueGloveFloorNs[attack.hand], attack.liveGloveCheckedNs)
+        : Math.max(this.blueGloveFloorNs[attack.hand], defaultWindowFloor);
+    const points = track.filter(
+      (s) => s.capturedNs >= startNs && latestNs - s.capturedNs <= 260_000_000
+    );
+    attack.liveGloveCheckedNs = latestNs;
+    if (points.length === 0) return null;
+    const r = this.rules.questGloveContactRadius ?? 0.0125;
+    const half: [number, number, number] = [r, r, r];
+    if (points.length === 1) {
+      return sweptPointContact(
+        points[0].point,
+        points[0].point,
+        defenderBefore,
+        defenderAfter,
+        half,
+        contactTolerance
+      );
+    }
+    for (let i = 1; i < points.length; i++) {
+      const hit = sweptPointContact(
+        points[i - 1].point,
+        points[i].point,
+        defenderBefore,
+        defenderAfter,
+        half,
+        contactTolerance
+      );
+      if (hit) return hit;
+    }
+    return null;
   }
   private canAcceptAttack(f: Fighter, kind: AttackKind) {
     const lightHitCancel = this.isLightHitReaction(f);
@@ -1749,12 +2389,19 @@ export class ArenaController {
       return false;
     return !f.buffered || (kind === 'uppercut' && f.buffered === 'punch');
   }
-  private startAttack(id: FighterId, kind: AttackKind, preferredHand?: 'L' | 'R') {
+  private startAttack(
+    id: FighterId,
+    kind: AttackKind,
+    preferredHand?: 'L' | 'R',
+    outcomeId?: number
+  ) {
     const fighter = this.fighters[id];
     fighter.counterpunchBuffered = false;
     fighter.counterpunchUntil = 0;
     if (id === 'red' && this.rules.cpuStateMachineEnabled && this.cpuLockedAttackYaw !== null) {
       fighter.yaw = this.cpuLockedAttackYaw;
+    } else if (id === 'red' && this.rules.cpuStateMachineEnabled) {
+      // Pursuit yaw is slewed in move(); snapping to facing here is a one-frame pop.
     } else if (!(this.rules.stableFacing && id === 'blue')) {
       fighter.yaw = facing(fighter, this.fighters[id === 'blue' ? 'red' : 'blue']);
     }
@@ -1768,9 +2415,14 @@ export class ArenaController {
         : fighter.uppercutIndex++ % 2 === 0
           ? 'L'
           : 'R');
-    const clip = `Combo_${kind === 'punch' ? 'Punch' : 'Uppercut'}${hand}`;
-    const timing = attackTiming(clip);
+    const stock = `Combo_${kind === 'punch' ? 'Punch' : 'Uppercut'}${hand}`;
+    const clip = this.questAttackClipSuffix === '_Q' ? `${stock}_Q` : stock;
+    const timing = attackTimings.get(clip) ?? attackTiming(stock);
     const yaw = this.effectiveCombatYaw(id);
+    if (outcomeId !== undefined) {
+      const outcome = this.attackOutcomes.find((entry) => entry.id === outcomeId);
+      if (outcome && !outcome.hand) outcome.hand = hand;
+    }
     fighter.attack = {
       kind,
       elapsed: 0,
@@ -1781,6 +2433,7 @@ export class ArenaController {
       step: 0,
       direction: forward(yaw),
       yaw,
+      outcomeId,
     };
     this.setAnimation(fighter, 'attack', clip, true);
   }
@@ -1879,13 +2532,23 @@ export class ArenaController {
       const free = ['idle', 'walk', 'guard', 'guard-exit'].includes(f.mode);
       const cpu = id === 'red' && this.rules.cpuEnabled;
       const analog = this.analog[id];
-      const advance = free
+      let advance = free
         ? cpu
           ? this.cpuMovement()
           : analog !== null
             ? analog.advance
             : Number(this.held[id].advance)
         : 0;
+      // Style punches step in during the clip windup, then stop at connect range.
+      if (
+        cpu &&
+        f.attack?.kind === 'punch' &&
+        this.cpuCloseOnTell &&
+        f.attack.elapsed < f.attack.hitAt &&
+        distance(f, this.fighters[id === 'red' ? 'blue' : 'red']) > 0.1
+      ) {
+        advance = 1;
+      }
       const strafe = free
         ? cpu
           ? this.rules.cpuStateMachineEnabled
@@ -1899,8 +2562,7 @@ export class ArenaController {
             ? analog.strafe
             : Number(this.held[id].strafeLeft) - Number(this.held[id].strafeRight)
         : 0;
-      const cpuSpeedScale =
-        cpu && this.rules.cpuStateMachineEnabled ? this.rules.cpuMaxSpeedRatio : 1;
+      const cpuSpeedScale = cpu && this.rules.cpuStateMachineEnabled ? this.cpuWalkScale : 1;
       const scale =
         (this.rules.speed * cpuSpeedScale * (f.mode === 'guard' ? this.rules.guardSpeed : 1)) /
         Math.max(1, Math.hypot(advance, strafe));
@@ -1951,6 +2613,11 @@ export class ArenaController {
     for (const id of ids) {
       const f = this.fighters[id],
         v = velocity[id];
+      if (id === 'red' && f.mode !== 'idle' && f.mode !== 'walk') {
+        this.redLocoCandidate = null;
+        this.redLocoCandidateSeconds = 0;
+      }
+      if (f.mode !== 'guard') this.guardMoveSeconds[id] = 0;
       if (!['idle', 'walk', 'guard', 'guard-exit'].includes(f.mode)) continue;
       if (
         id === 'red' &&
@@ -1958,17 +2625,11 @@ export class ArenaController {
         this.cpuAiState === 'telegraph' &&
         this.cpuTelegraph
       ) {
-        f.yaw = this.cpuTelegraph.committedYaw;
+        f.yaw = slewYaw(f.yaw, this.cpuTelegraph.committedYaw, dt, this.rules.cpuTurnDegPerSec);
         continue;
       }
       if (id === 'red' && this.rules.cpuStateMachineEnabled) {
-        const desired = facing(f, this.fighters.blue);
-        const diff = ((((desired - f.yaw + 180) % 360) + 360) % 360) - 180;
-        const maxStep = this.rules.cpuTurnDegPerSec * dt;
-        f.yaw =
-          Math.abs(diff) <= maxStep
-            ? desired
-            : ((((f.yaw + Math.sign(diff) * maxStep + 180) % 360) + 360) % 360) - 180;
+        f.yaw = slewYaw(f.yaw, facing(f, this.fighters.blue), dt, this.rules.cpuTurnDegPerSec);
       } else if (!(this.rules.stableFacing && id === 'blue')) {
         f.yaw = facing(f, this.fighters[id === 'blue' ? 'red' : 'blue']);
       }
@@ -1992,22 +2653,31 @@ export class ArenaController {
       if (f.mode === 'guard-exit') continue;
       const moving = distance(f, before[id]) > epsilon;
       if (f.mode === 'guard') {
-        if (
-          f.guardState === 'raising' ||
-          (f.clip === 'BlockHit' && f.elapsed < clipDuration('BlockHit') - epsilon)
-        )
-          continue;
+        const blockEnterPlaying =
+          f.clip === 'BlockEnter' && f.guardElapsed + epsilon < clipDuration('BlockEnter');
+        const blockHitPlaying =
+          f.clip === 'BlockHit' && f.elapsed + epsilon < clipDuration('BlockHit');
+        // Hit detection can flip to holding before BlockEnter's 0.10s clip finishes.
+        if (blockEnterPlaying || blockHitPlaying || f.guardState === 'raising') continue;
+        const axisActive = Math.abs(v.strafe) > epsilon || Math.abs(v.advance) > epsilon;
+        this.guardMoveSeconds[id] = axisActive ? this.guardMoveSeconds[id] + dt : 0;
+        const cpuGuardSteady =
+          id === 'red' && this.rules.cpuStateMachineEnabled && this.cpuAiState === 'guard';
+        const guardLocomotionReady =
+          !cpuGuardSteady && this.guardMoveSeconds[id] + epsilon >= GUARD_CLIP_DWELL_S;
         this.setAnimation(
           f,
           'guard',
-          !moving
+          !guardLocomotionReady
             ? 'BlockHold'
-            : v.strafe !== 0
+            : Math.abs(v.strafe) > epsilon
               ? v.strafe > 0
                 ? 'BlockStrafeLeft'
                 : 'BlockStrafeRight'
               : 'BlockAdvance'
         );
+      } else if (id === 'red' && this.rules.cpuStateMachineEnabled) {
+        this.applyRedDisplayedLocomotion(f, before[id], dt);
       } else
         this.setAnimation(
           f,
@@ -2025,6 +2695,51 @@ export class ArenaController {
     }
   }
 
+  /** Walk/idle clips from Red's actual displacement on the yaw shown this frame. */
+  private applyRedDisplayedLocomotion(f: Fighter, origin: ArenaPoint, dt: number) {
+    const dx = f.x - origin.x;
+    const dz = f.z - origin.z;
+    const fwd = forward(f.yaw);
+    const left = { x: fwd.z, z: -fwd.x };
+    const invDt = dt > epsilon ? 1 / dt : 0;
+    const forwardSpeed = (dx * fwd.x + dz * fwd.z) * invDt;
+    const leftSpeed = (dx * left.x + dz * left.z) * invDt;
+    const speed = Math.hypot(forwardSpeed, leftSpeed);
+    const threshold = f.mode === 'walk' ? CPU_LOCO_STOP_SPEED : CPU_LOCO_START_SPEED;
+    let desired = 'IdleAggro';
+    if (speed + epsilon >= threshold) {
+      desired =
+        Math.abs(leftSpeed) > Math.abs(forwardSpeed)
+          ? leftSpeed >= 0
+            ? 'StrafeLeft'
+            : 'StrafeRight'
+          : forwardSpeed >= 0
+            ? 'WalkForward'
+            : 'WalkBackward';
+    }
+    const mode: FighterMode = desired === 'IdleAggro' ? 'idle' : 'walk';
+    if (f.clip === desired && f.mode === mode) {
+      this.redLocoCandidate = null;
+      this.redLocoCandidateSeconds = 0;
+      return;
+    }
+    const elapsed = (this.redLocoCandidate === desired ? this.redLocoCandidateSeconds : 0) + dt;
+    if (elapsed + epsilon >= CPU_LOCO_SWITCH_DWELL_S) {
+      this.redLocoCandidate = null;
+      this.redLocoCandidateSeconds = 0;
+      this.setAnimation(f, mode, desired);
+      return;
+    }
+    this.redLocoCandidate = desired;
+    this.redLocoCandidateSeconds = elapsed;
+  }
+
+  private applyCombatDamage(fighter: Fighter, amount: number) {
+    fighter.health = Math.max(0, fighter.health - amount);
+    if (this.tutorialFloorHealth > 0) {
+      fighter.health = Math.max(this.tutorialFloorHealth, fighter.health);
+    }
+  }
   private exhaustGuard(f: Fighter) {
     f.guardState = 'exhausted';
     f.guardHeld = false;
@@ -2051,14 +2766,29 @@ export class ArenaController {
         return;
       }
       f.guardElapsed = f.guardState === 'raising' ? f.elapsed : f.guardElapsed + dt;
-      f.guardStamina = Math.max(
-        0,
-        f.guardStamina - this.rules.guardDrain * Math.min(dt, f.elapsed)
-      );
-      f.guardRegenAt = this.clock + this.rules.guardRegenDelay;
-      if (f.guardStamina <= epsilon) this.exhaustGuard(f);
-      else if (f.guardState === 'raising' && f.guardElapsed + epsilon >= this.rules.guardStartup) {
+      if (!this.rules.staminaUnifiedEnabled) {
+        f.guardStamina = Math.max(
+          0,
+          f.guardStamina - this.rules.guardDrain * Math.min(dt, f.elapsed)
+        );
+        f.guardRegenAt = this.clock + this.rules.guardRegenDelay;
+        if (f.guardStamina <= epsilon) this.exhaustGuard(f);
+      }
+      if (
+        f.mode === 'guard' &&
+        f.guardStamina > epsilon &&
+        f.guardState === 'raising' &&
+        f.guardElapsed + epsilon >= this.rules.guardStartup
+      ) {
         f.guardState = 'holding';
+      }
+      // Quest guardStartup (0.05s) arms blocking before BlockEnter (0.10s) visually finishes.
+      if (
+        f.mode === 'guard' &&
+        f.guardState === 'holding' &&
+        f.clip === 'BlockEnter' &&
+        f.guardElapsed + epsilon >= clipDuration('BlockEnter')
+      ) {
         this.setAnimation(f, 'guard', 'BlockHold', true);
       }
     } else if (f.mode === 'guard-exit') {
@@ -2067,28 +2797,46 @@ export class ArenaController {
         f.guardState = 'off';
         const next = f.buffered;
         const nextHand = f.bufferedHand ?? undefined;
+        const nextOutcomeId = this.bufferedOutcomeId[id] ?? undefined;
         f.buffered = null;
         f.bufferedHand = null;
+        this.bufferedOutcomeId[id] = null;
         this.setAnimation(f, 'idle', 'IdleAggro');
         if (next === 'jump-back') this.jumpBack(id);
         else if (next === 'punch' && this.clock + epsilon < f.punchReadyAt) {
           f.buffered = 'punch';
           f.bufferedHand = nextHand ?? null;
-        } else if (next) this.startAttack(id, next, nextHand);
+          f.counterpunchBuffered = true;
+          f.counterpunchUntil = f.punchReadyAt + this.rules.counterpunchBuffer;
+          this.bufferedOutcomeId[id] = nextOutcomeId ?? null;
+        } else if (next) this.startAttack(id, next, nextHand, nextOutcomeId);
       }
     } else if (f.mode === 'guard-break' && f.guardRecoveryRemaining <= epsilon) {
       f.guardState = 'off';
       this.setAnimation(f, 'idle', 'IdleAggro');
     }
-    if (
+    if (this.rules.staminaUnifiedEnabled) {
+      if (this.clock > f.guardRegenAt && f.guardStamina < this.rules.guardCapacity) {
+        f.guardStamina = Math.min(
+          this.rules.guardCapacity,
+          f.guardStamina + this.rules.guardRegen * Math.min(dt, this.clock - f.guardRegenAt)
+        );
+      }
+      if (f.guardStamina + epsilon >= this.rules.guardCapacity) {
+        f.guardStamina = this.rules.guardCapacity;
+        f.staminaExhausted = false;
+        f.guardNeedsRelease = false;
+      }
+    } else if (
       ['idle', 'walk', 'attack', 'hit', 'landing', 'guard-exit', 'guard-break'].includes(f.mode) &&
       !f.guardHeld &&
       this.clock > f.guardRegenAt
-    )
+    ) {
       f.guardStamina = Math.min(
         this.rules.guardCapacity,
         f.guardStamina + this.rules.guardRegen * Math.min(dt, this.clock - f.guardRegenAt)
       );
+    }
     if (f.mode === 'hop' && f.hop) {
       const h = f.hop;
       const t = Math.max(
@@ -2148,15 +2896,53 @@ export class ArenaController {
       this.clock +
       (blue.attack.kind === 'punch' ? this.rules.cpuGuardReaction : this.rules.cpuReaction);
     this.cpuDefenseDone = false;
+    this.cpuReactiveDashRolled = false;
     this.cpuThreats++;
+  }
+  private cpuThreatStride(value: number | undefined, fallback: number) {
+    if (value === undefined || !Number.isFinite(value)) return fallback;
+    return Math.max(2, Math.floor(value));
+  }
+  private sampleCpuWalkScale() {
+    const slow = this.rules.cpuWalkSlowRatio ?? this.rules.cpuMaxSpeedRatio;
+    const fast = this.rules.cpuWalkFastRatio ?? this.rules.cpuMaxSpeedRatio;
+    const chance = this.rules.cpuWalkSlowChance;
+    if (chance === undefined || !(chance < 1)) {
+      this.cpuWalkScale = this.rules.cpuMaxSpeedRatio;
+      return;
+    }
+    if (!(chance > 0)) {
+      this.cpuWalkScale = fast;
+      return;
+    }
+    this.cpuWalkScale = this.random() < chance ? slow : fast;
+  }
+  /** Spacing dash only. It does not set head evasion, so a punch that still connects hits. */
+  private tryCpuStrafeDash() {
+    const strafe = this.cpuStrafeDir === 0 ? 1 : this.cpuStrafeDir;
+    return this.dash({ advance: 0, strafe }, this.roundId, 'red');
+  }
+  private commitCpuDash() {
+    this.cpuDefenseDone = true;
+    this.cpuNonAttackStreak += 1;
+    this.cpuAiState = 'reset';
+    this.cpuStateUntil = this.clock + this.rules.cpuResetWindow;
+  }
+  private tryCpuReactiveDash() {
+    const chance = this.rules.cpuReactiveDashChance ?? 0;
+    if (!(chance > 0) || this.cpuReactiveDashRolled) return;
+    this.cpuReactiveDashRolled = true;
+    if (this.random() >= chance || !this.tryCpuStrafeDash()) return;
+    this.commitCpuDash();
   }
   private cpuEvades() {
     const attack = this.fighters.blue.attack;
+    const stride = this.cpuThreatStride(this.rules.cpuEvadeThreatStride, 4);
     return (
       attack &&
       !attack.hitChecked &&
       this.clock + epsilon >= this.cpuReactAt &&
-      this.cpuThreats % 4 === 0
+      this.cpuThreats % stride === 0
     );
   }
   private cpuCanRetreat() {
@@ -2180,8 +2966,70 @@ export class ArenaController {
     this.cpuStateUntil = this.clock + this.rules.cpuFirstDelay;
     this.cpuStrafeDir = 1;
     this.cpuNonAttackStreak = 0;
+    this.cpuReactiveDashRolled = false;
+    this.cpuShellActive = false;
+    this.cpuShellRollAt = 0;
+    this.cpuSidestepRollAt = 0;
+    this.cpuCounterQueued = false;
+    this.cpuComboQueued = false;
+    this.cpuComboWindup = false;
+    this.cpuWhiffQueued = false;
+    this.cpuStringCount = 0;
+    this.cpuShellBlocks = 0;
+    this.cpuCloseOnTell = false;
+    this.cpuBlueQuietSince = 0;
+    this.cpuBlueSawAttack = false;
+    this.cpuBrawling = false;
+    this.cpuDisengagePending = false;
+    this.guardMoveSeconds = { blue: 0, red: 0 };
+    this.redLocoCandidate = null;
+    this.redLocoCandidateSeconds = 0;
+    this.sampleCpuWalkScale();
   }
 
+  private cpuStaminaThin() {
+    if (!(this.cpuChance(this.rules.cpuShellChance) > 0) || this.cpuBrawling) return false;
+    const red = this.fighters.red;
+    if (red.guardHeld || this.cpuShellActive || this.cpuArmorReady()) return false;
+    return (
+      red.staminaExhausted ||
+      red.guardStamina < (this.rules.cpuShellStaminaFloor ?? 40) ||
+      this.uppercutReady(this.fighters.blue)
+    );
+  }
+  private cpuNeedsSpace(d: number) {
+    return this.cpuStaminaThin() && d < this.rules.reach + 0.08;
+  }
+  /** Normal/Hard only. Easy has no shell chance, so this never changes its spacing or RNG. */
+  private cpuStyleActive() {
+    return this.cpuChance(this.rules.cpuShellChance) > 0;
+  }
+  private cpuOffenseWindowOpen() {
+    if (this.cpuArmorReady() || this.fighters.blue.guardHeld) return true;
+    if (this.fighters.blue.attack) return false;
+    // A player who has not punched yet is not a mash. Waiting for a quiet gap turtles.
+    if (!this.cpuBlueSawAttack) return true;
+    return this.cpuBlueQuietSince > 0 && this.clock >= this.cpuBlueQuietSince + 0.48;
+  }
+  /**
+   * Stand where a Quest punch still connects (~0.118) but a retreat hop still clears
+   * separation. Step into connect range only while a counter can survive the mash.
+   * Returns null for Easy and the phone CPU.
+   */
+  private cpuPocketDrive(d: number): number | null {
+    if (!this.cpuStyleActive()) return null;
+    if (this.cpuOffenseQueued() && this.cpuOffenseWindowOpen()) {
+      if (d > 0.1) return 1;
+      if (d < 0.094) return -0.45;
+      return 0;
+    }
+    // Regen takes about 3s. A full retreat at Hard speed matches the player and the round stalls.
+    // Hop when they arrive; only creep off the separation floor.
+    if (this.cpuStaminaThin()) return d < 0.098 ? -0.4 : 0;
+    if (d < 0.106) return -0.9;
+    if (d > 0.116) return 0.85;
+    return 0;
+  }
   private cpuMovement() {
     const d = distance(this.fighters.red, this.fighters.blue);
     if (!canFighterBeHit(this.fighters.blue.mode)) return 0;
@@ -2189,23 +3037,35 @@ export class ArenaController {
       if (d < this.rules.cpuMinimumRange) return -1;
       return d > this.rules.cpuPreferredRange ? 1 : 0;
     }
+    if (this.cpuAiState === 'telegraph') {
+      // The idle tell is long enough to close the last couple of centimetres.
+      return this.cpuCloseOnTell && d > 0.098 ? 1 : 0;
+    }
+    if (
+      this.cpuAiState === 'hit-react' ||
+      this.cpuAiState === 'stagger' ||
+      this.cpuAiState === 'defeated'
+    ) {
+      return 0;
+    }
+    const pocket = this.cpuPocketDrive(d);
+    if (pocket !== null) return pocket;
     switch (this.cpuAiState) {
-      case 'telegraph':
       case 'recover':
-      case 'hit-react':
-      case 'stagger':
-      case 'defeated':
         return 0;
       case 'reset':
+        if (this.cpuStaminaThin()) return d < this.rules.reach + 0.08 ? -1 : 0;
         return d < this.rules.cpuPreferredRange + this.rules.cpuHoldRangeTolerance ? -0.7 : 0;
       case 'hold-range':
+        if (this.cpuStaminaThin()) return d < this.rules.reach + 0.08 ? -1 : 0;
         if (d < this.rules.cpuMinimumRange) return -0.75;
-        if (d > this.rules.cpuPreferredRange + this.rules.cpuHoldRangeTolerance * 1.5) return 0.7;
+        if (d > this.rules.cpuPreferredRange + this.rules.cpuHoldRangeTolerance) return 0.7;
         return 0;
       case 'guard':
         return d < this.rules.cpuMinimumRange ? -0.5 : 0;
       case 'approach':
       default:
+        if (this.cpuStaminaThin()) return d < this.rules.reach + 0.08 ? -1 : 0;
         if (d < this.rules.cpuMinimumRange) return -1;
         return d > this.rules.cpuPreferredRange + this.rules.cpuHoldRangeTolerance ? 1 : 0;
     }
@@ -2213,19 +3073,326 @@ export class ArenaController {
 
   private cpuStrafe() {
     if (!canFighterBeHit(this.fighters.blue.mode)) return 0;
+    if (this.cpuStyleActive()) {
+      // A full-speed orbit walks into the rope, and a hop from the rope has no path.
+      if (!this.cpuCanRetreat()) return this.cpuStrafeDir * 0.9;
+      const d = distance(this.fighters.red, this.fighters.blue);
+      if (this.cpuPocketDrive(d) === 0) return this.cpuStrafeDir * 0.22;
+      return this.cpuStrafeDir * 0.15;
+    }
+    if (this.cpuNeedsSpace(distance(this.fighters.red, this.fighters.blue))) {
+      return this.cpuStrafeDir * 0.9;
+    }
     if (this.cpuAiState === 'hold-range') return this.cpuStrafeDir * 0.42;
     if (this.cpuAiState === 'reset') return this.cpuStrafeDir * 0.65;
     if (this.cpuAiState === 'guard') return this.cpuStrafeDir * 0.35;
     return 0;
   }
 
+  private cpuChance(value: number | undefined) {
+    return value !== undefined && Number.isFinite(value) && value > 0 ? value : 0;
+  }
+  private cpuStunChainLimit(id: FighterId) {
+    if (id !== 'red') return this.rules.antiStunlockMaxChain;
+    const custom = this.rules.cpuStunChainMax;
+    if (custom === undefined || !Number.isFinite(custom)) return this.rules.antiStunlockMaxChain;
+    return Math.max(1, Math.floor(custom));
+  }
+  private cpuOffenseQueued() {
+    return this.cpuCounterQueued || this.cpuComboWindup || this.cpuWhiffQueued;
+  }
+  /** Style rolls never run unless that Normal/Hard field is set, so Easy keeps its random sequence. */
+  private noteCpuBlockedPunch() {
+    const chance = this.cpuChance(this.rules.cpuCounterChance);
+    if (!(chance > 0)) return;
+    this.cpuShellBlocks += 1;
+    const need = Math.max(1, Math.floor(this.rules.cpuCounterAfterBlocks ?? 1));
+    if (
+      !this.cpuCounterQueued &&
+      this.cpuShellBlocks >= need &&
+      (chance >= 1 || this.random() < chance)
+    ) {
+      // Keep the shell up. Dropping it here starts a tell the next immediate punch cancels.
+      this.cpuCounterQueued = true;
+    }
+    if (this.fighters.red.guardStamina <= this.rules.guardPunchCost + epsilon) {
+      this.cpuCounterQueued = true;
+      this.tryCpuDisengage();
+    }
+  }
+  private cpuStyleMayTelegraph(distanceToBlue: number) {
+    if (!(this.cpuChance(this.rules.cpuShellChance) > 0)) return true;
+    return this.cpuCanReleaseOffense(distanceToBlue);
+  }
+  /**
+   * A tell may start here. Blue's immediate punch reaches ~0.118 and the CPU punch
+   * connects nearer 0.100; the idle windup and punch step close that gap.
+   */
+  private cpuPunchConnects(distanceToBlue: number) {
+    return distanceToBlue <= 0.112;
+  }
+  private cpuArmorReady() {
+    return (
+      this.rules.cpuArmorCounter === true &&
+      this.clock + epsilon < this.fighters.red.hyperArmorUntil
+    );
+  }
+  private noteCpuBlueAttackClock() {
+    const attack = this.fighters.blue.attack;
+    if (attack) {
+      this.cpuBlueSawAttack = true;
+      this.cpuBlueQuietSince = 0;
+      return;
+    }
+    if (this.cpuBlueSawAttack && this.cpuBlueQuietSince === 0) this.cpuBlueQuietSince = this.clock;
+  }
+  private cpuCanReleaseOffense(distanceToBlue: number) {
+    if (!this.cpuPunchConnects(distanceToBlue)) return false;
+    if (this.cpuArmorReady()) return true;
+    // Finish the visible shell before cashing a counter. Armor still punches through.
+    if (
+      this.cpuShellActive &&
+      this.fighters.red.guardHeld &&
+      this.fighters.red.guardStamina > this.rules.guardPunchCost + epsilon
+    ) {
+      return false;
+    }
+    if (this.fighters.blue.guardHeld) return true;
+    if (this.fighters.blue.attack) return false;
+    if (!this.cpuBlueSawAttack) return true;
+    return this.cpuBlueQuietSince > 0 && this.clock >= this.cpuBlueQuietSince + 0.48;
+  }
+  /** A Quest punch that has not resolved yet. Dropping the shell on this tick turns it into a clean hit. */
+  private cpuLiveBluePunch() {
+    const attack = this.fighters.blue.attack;
+    return !!attack && !attack.hitChecked;
+  }
+  /**
+   * Holding blocks. A style CPU's buffered retreat also covers the short BlockExit,
+   * so the punch that is already in flight does not skip the guard. An empty guard
+   * still breaks on the next punch.
+   */
+  private cpuGuardCoversPunch(defender: FighterId) {
+    const fighter = this.fighters[defender];
+    if (fighter.guardState === 'holding') return true;
+    return (
+      defender === 'red' &&
+      this.cpuStyleActive() &&
+      fighter.mode === 'guard-exit' &&
+      fighter.buffered === 'jump-back' &&
+      fighter.guardStamina > epsilon
+    );
+  }
+  /** Leave reach before the next punch breaks the guard. The queued counter stays queued. */
+  private tryCpuDisengage() {
+    const red = this.fighters.red;
+    if (this.cpuLiveBluePunch()) {
+      this.cpuDisengagePending = true;
+      if (red.guardHeld) this.cpuGuardUntil = Math.max(this.cpuGuardUntil, this.clock + 0.15);
+      return false;
+    }
+    this.cpuDisengagePending = false;
+    if (!this.cpuCanRetreat()) {
+      this.cpuStrafeDir = -this.cpuStrafeDir;
+      if (red.guardHeld) {
+        this.cpuGuardUntil = Math.min(this.cpuGuardUntil, this.clock + 0.25);
+        this.cpuAiState = 'guard';
+      }
+      return false;
+    }
+    if (red.guardHeld) this.block(false, 'red');
+    this.cpuShellActive = false;
+    if (this.cpuCanRetreat() && this.jumpBack('red')) {
+      this.cpuNonAttackStreak += 1;
+      this.cpuAiState = 'reset';
+      this.cpuStateUntil = this.clock + Math.max(0.22, this.rules.cpuResetWindow * 0.45);
+      return true;
+    }
+    if (this.tryCpuStrafeDash()) {
+      this.commitCpuDash();
+      return true;
+    }
+    // No way out. Keep the guard so the next punch breaks it instead of landing clean.
+    if (this.block(true, 'red')) {
+      this.cpuShellActive = true;
+      this.cpuShellBlocks = 0;
+      this.cpuGuardUntil = this.clock + 0.35;
+      this.cpuAiState = 'guard';
+      this.cpuStateUntil = this.cpuGuardUntil;
+    }
+    return false;
+  }
+  private recoverRedAfterHit() {
+    if (this.cpuArmorReady()) {
+      this.cpuCounterQueued = true;
+      this.recoverCPU();
+      return;
+    }
+    if (!this.tryCpuCover()) this.recoverCPU();
+  }
+  private noteCpuComboChain() {
+    const chance = this.cpuChance(this.rules.cpuComboChance);
+    const max = this.rules.cpuComboMax ?? 1;
+    if (!(chance > 0) || max < 2) return;
+    if (this.cpuStringCount + 1 >= max) {
+      this.cpuStringCount = 0;
+      return;
+    }
+    if (this.random() < chance) {
+      this.cpuComboQueued = true;
+      this.cpuStringCount += 1;
+    } else this.cpuStringCount = 0;
+  }
+  private noteCpuWhiff() {
+    const chance = this.cpuChance(this.rules.cpuWhiffPunishChance);
+    if (!(chance > 0) || this.cpuWhiffQueued || this.cpuCounterQueued) return;
+    const red = this.fighters.red;
+    if (!['idle', 'walk'].includes(red.mode) || red.guardHeld || red.attack) return;
+    if (distance(red, this.fighters.blue) > this.rules.reach + 0.02) return;
+    if (this.random() < chance) this.cpuWhiffQueued = true;
+  }
+  private tryCpuCover() {
+    const chance = this.cpuChance(this.rules.cpuCoverChance);
+    if (!(chance > 0)) return false;
+    const red = this.fighters.red;
+    if (!red.lightHitReaction || red.staminaExhausted) return false;
+    if (red.guardStamina < (this.rules.cpuShellStaminaFloor ?? 40)) return false;
+    if (this.random() >= chance) return false;
+    if (!this.block(true, 'red')) return false;
+    const hold = Math.max(0.45, Math.min(this.rules.cpuShellSeconds ?? 0.55, 1.2));
+    this.cpuGuardUntil = this.clock + hold;
+    this.cpuShellActive = true;
+    this.cpuShellBlocks = 0;
+    this.cpuAiState = 'guard';
+    this.cpuStateUntil = this.cpuGuardUntil;
+    return true;
+  }
+  private maybeProactiveDefense() {
+    const shellChance = this.cpuChance(this.rules.cpuShellChance);
+    const stepChance = this.cpuChance(this.rules.cpuSidestepChance);
+    if (!(shellChance > 0) && !(stepChance > 0)) return;
+    if (!this.rules.cpuStateMachineEnabled) return;
+    const red = this.fighters.red;
+    const blue = this.fighters.blue;
+    if (this.cpuTelegraph || red.attack || red.guardHeld) return;
+    if (['hit-react', 'stagger', 'defeated', 'attack', 'telegraph'].includes(this.cpuAiState))
+      return;
+    if (!['idle', 'walk'].includes(red.mode) || !canFighterBeHit(blue.mode)) return;
+    const d = distance(red, blue);
+    const floor = this.rules.cpuShellStaminaFloor ?? 40;
+    const uppercutThreat = this.uppercutReady(blue);
+    const lowStamina = red.staminaExhausted || red.guardStamina < floor;
+    if (uppercutThreat) this.cpuBrawling = false;
+    // Armor still shells while it closes. The counter drops the guard on the tick the tell starts.
+    // Sidestep only when a shell cannot answer the threat. A sidestep inside reach is still a hit.
+    if (
+      stepChance > 0 &&
+      (uppercutThreat || lowStamina) &&
+      this.cpuNonAttackStreak < 2 &&
+      d <= this.rules.reach + 0.07 &&
+      d > this.rules.reach + 0.008 &&
+      this.clock >= this.cpuSidestepRollAt &&
+      red.guardStamina >= this.rules.dashStaminaCost
+    ) {
+      this.cpuSidestepRollAt = this.clock + 0.85;
+      if (stepChance >= 1 || this.random() < stepChance) {
+        if (!lowStamina && this.tryCpuStrafeDash()) {
+          this.commitCpuDash();
+          return;
+        }
+        if (this.cpuCanRetreat() && this.jumpBack('red')) {
+          this.cpuNonAttackStreak += 1;
+          this.cpuAiState = 'reset';
+          this.cpuStateUntil = this.clock + Math.max(0.22, this.rules.cpuResetWindow * 0.45);
+          return;
+        }
+      }
+    }
+    // Hop back through the stamina gap. The player walks faster than Normal, so one hop is not enough.
+    if (shellChance > 0 && (lowStamina || uppercutThreat) && d < this.rules.reach + 0.05) {
+      if (!this.cpuCanRetreat()) this.cpuStrafeDir = -this.cpuStrafeDir;
+    }
+    if (
+      shellChance > 0 &&
+      (lowStamina || uppercutThreat) &&
+      d < this.rules.reach + 0.05 &&
+      this.cpuCanRetreat() &&
+      this.jumpBack('red')
+    ) {
+      this.cpuNonAttackStreak += 1;
+      this.cpuAiState = 'reset';
+      this.cpuStateUntil = this.clock + Math.max(0.22, this.rules.cpuResetWindow * 0.45);
+      return;
+    }
+    if (!(shellChance > 0) || lowStamina || uppercutThreat) return;
+    // Faster CPUs cross the punch band before a 0.05s guard startup finishes, so they raise earlier.
+    const shellLead = 0.02 + Math.max(0, (this.rules.cpuMaxSpeedRatio ?? 0.78) - 0.78) * 0.15;
+    if (d > this.rules.reach + shellLead) return;
+    if (this.clock < this.cpuShellRollAt) return;
+    this.cpuShellRollAt = this.clock + 0.35;
+    if (shellChance < 1 && this.random() >= shellChance) return;
+    if (!this.block(true, 'red')) return;
+    const hold = Math.max(0.45, this.rules.cpuShellSeconds ?? 0.8);
+    this.cpuGuardUntil = this.clock + hold;
+    this.cpuShellActive = true;
+    this.cpuShellBlocks = 0;
+    this.cpuAiState = 'guard';
+    this.cpuStateUntil = this.cpuGuardUntil;
+  }
+  private startQueuedCpuOffense(red: Fighter, blue: Fighter) {
+    const combo = this.cpuComboWindup;
+    const whiff = this.cpuWhiffQueued;
+    const counter = this.cpuCounterQueued;
+    if (!combo && !whiff && !counter) return false;
+    if (!canFighterBeHit(blue.mode)) return false;
+    if (!['idle', 'walk', 'guard', 'guard-exit'].includes(red.mode)) return false;
+    const gap = distance(red, blue);
+    // In the pocket a mash cancels the tell on the same tick. Release only in a real window.
+    if (!this.cpuCanReleaseOffense(gap)) return false;
+    if (red.guardHeld) this.block(false, 'red');
+    const windup = combo
+      ? (this.rules.cpuComboWindow ?? 0.24)
+      : (this.rules.cpuCounterWindow ?? 0.26);
+    if (!this.beginCpuTelegraph(red, blue, false, windup)) return false;
+    this.cpuBrawling = false;
+    this.cpuComboWindup = false;
+    this.cpuWhiffQueued = false;
+    this.cpuCounterQueued = false;
+    this.cpuShellActive = false;
+    return true;
+  }
   private defendCPU() {
     if (!this.rules.cpuEnabled) return;
     const red = this.fighters.red,
       attack = this.fighters.blue.attack;
-    if (red.guardHeld && this.clock >= this.cpuGuardUntil) this.block(false, 'red');
+    this.noteCpuBlueAttackClock();
+    // Armor is the only time style CPUs skip a shell to walk in and punch.
+    this.cpuBrawling = this.cpuArmorReady() && !this.uppercutReady(this.fighters.blue);
+    if (this.cpuDisengagePending && !this.cpuLiveBluePunch()) {
+      this.cpuDisengagePending = false;
+      this.tryCpuDisengage();
+    }
+    if (red.guardHeld && this.clock >= this.cpuGuardUntil) {
+      const shellEnded = this.cpuShellActive && this.cpuChance(this.rules.cpuShellChance) > 0;
+      if (shellEnded && this.cpuLiveBluePunch()) {
+        this.cpuCounterQueued = true;
+        this.cpuDisengagePending = true;
+        this.cpuGuardUntil = this.clock + 0.15;
+      } else {
+        if (shellEnded) {
+          this.cpuCounterQueued = true;
+          // The shell timer is over, so the "finish the shell" hold must not block this release.
+          this.cpuShellActive = false;
+          const gap = distance(red, this.fighters.blue);
+          if (this.cpuCanReleaseOffense(gap)) this.block(false, 'red');
+          else if (!this.tryCpuDisengage()) this.block(false, 'red');
+        } else this.block(false, 'red');
+        this.cpuShellActive = false;
+      }
+    }
     if (red.guardNeedsRelease) this.block(false, 'red');
     if (this.rules.cpuStateMachineEnabled && this.cpuAiState === 'telegraph') return;
+    this.maybeProactiveDefense();
     if (
       !attack ||
       attack.hitChecked ||
@@ -2234,9 +3401,10 @@ export class ArenaController {
     )
       return;
     if (this.uppercutReady(red)) return;
-    if (attack.kind === 'punch' && this.cpuThreats % 3 === 0) {
+    const blockStride = this.cpuThreatStride(this.rules.cpuBlockThreatStride, 3);
+    if (attack.kind === 'punch' && this.cpuThreats % blockStride === 0) {
       if (this.block(true, 'red')) {
-        this.cpuGuardUntil = this.clock + 0.45;
+        this.cpuGuardUntil = this.clock + (this.rules.cpuGuardHoldSeconds ?? 0.45);
         this.cpuDefenseDone = true;
         if (this.rules.cpuStateMachineEnabled) {
           this.cpuAiState = 'guard';
@@ -2251,12 +3419,26 @@ export class ArenaController {
           this.cpuStateUntil = this.clock + this.rules.cpuResetWindow;
         }
       }
+    } else if (attack.kind === 'punch') {
+      this.tryCpuReactiveDash();
     }
   }
   private recoverCPU() {
     if (this.rules.cpuStateMachineEnabled) {
       this.cpuLockedAttackYaw = null;
       this.cpuTelegraph = null;
+      if (this.cpuComboQueued) {
+        this.cpuComboQueued = false;
+        this.cpuComboWindup = true;
+        this.cpuAiState = 'hold-range';
+        this.cpuStateUntil = this.clock;
+        return;
+      }
+      if (this.cpuCounterQueued || this.cpuWhiffQueued) {
+        this.cpuAiState = 'hold-range';
+        this.cpuStateUntil = this.clock;
+        return;
+      }
       this.cpuAiState = 'recover';
       const recoverDur = Math.min(this.rules.cpuRecoveryWindow, this.rules.cpuRecovery);
       this.cpuStateUntil = this.clock + recoverDur;
@@ -2267,13 +3449,20 @@ export class ArenaController {
     const rhythm = [1, 1.4, 0.8][this.cpuAttacks % 3];
     this.cpuAttackAt = this.cpuRecoveryUntil = this.clock + this.rules.cpuRecovery * rhythm;
   }
-  private beginCpuTelegraph(red: Fighter, blue: Fighter, allowFeint: boolean) {
+  private beginCpuTelegraph(
+    red: Fighter,
+    blue: Fighter,
+    allowFeint: boolean,
+    windupOverride?: number
+  ) {
     if (
       this.rules.cpuRequireFov &&
       (!inCone(red, blue, red.yaw, this.rules.punchCone) ||
         !inCone(blue, red, this.playerViewYaw ?? blue.yaw, this.rules.cpuFovHalfDeg))
     )
       return false;
+    this.redLocoCandidate = null;
+    this.redLocoCandidateSeconds = 0;
     const useUppercut =
       this.uppercutReady(red) &&
       distance(red, blue) <= this.rules.uppercutReach + this.rules.uppercutLunge + epsilon &&
@@ -2283,7 +3472,9 @@ export class ArenaController {
     const windup =
       kind === 'uppercut'
         ? this.rules.cpuTelegraphUppercutWindow
-        : this.rules.cpuTelegraphPunchWindow;
+        : windupOverride !== undefined
+          ? Math.max(0.22, windupOverride)
+          : this.rules.cpuTelegraphPunchWindow;
     const committedYaw = red.yaw;
     this.cpuLockedAttackYaw = committedYaw;
     if (useUppercut) {
@@ -2296,9 +3487,15 @@ export class ArenaController {
       committedYaw,
       feinted: allowFeint && kind === 'punch' && this.random() < this.rules.cpuFeintChance,
     };
+    // A retreat buffered during BlockExit is not an attack. Leaving it set drops the punch.
+    if (this.cpuStyleActive() && red.buffered === 'jump-back') {
+      red.buffered = null;
+      if (red.mode !== 'hop') red.hop = null;
+    }
+    this.cpuCloseOnTell = this.cpuChance(this.rules.cpuShellChance) > 0;
     this.cpuAiState = 'telegraph';
-    // Raise visual windup pose distinct from idle; contact cannot fire until startAttack runs.
-    this.setAnimation(red, 'idle', 'BlockEnter', true);
+    // Readable windup stays on idle. Contact cannot fire until startAttack runs.
+    this.setAnimation(red, 'idle', 'IdleAggro', false);
     return true;
   }
   private decideCPU() {
@@ -2363,6 +3560,7 @@ export class ArenaController {
       this.cpuAiState = 'attack';
       return;
     }
+    if (this.startQueuedCpuOffense(red, blue)) return;
     if (red.mode === 'guard' || red.mode === 'guard-exit' || red.guardHeld) {
       this.cpuAiState = 'guard';
       return;
@@ -2394,7 +3592,7 @@ export class ArenaController {
         this.cpuLockedAttackYaw = null;
         this.cpuNonAttackStreak += 1;
         if (this.block(true, 'red')) {
-          this.cpuGuardUntil = this.clock + 0.3;
+          this.cpuGuardUntil = this.clock + (this.rules.cpuGuardHoldSeconds ?? 0.3);
           this.cpuAiState = 'guard';
         } else {
           this.cpuAiState = 'reset';
@@ -2422,6 +3620,7 @@ export class ArenaController {
       const quickHold = Math.min(this.rules.cpuHoldWindowMin, this.rules.cpuRecovery * 0.35);
       this.cpuAiState = 'hold-range';
       this.cpuStateUntil = this.clock + quickHold;
+      this.sampleCpuWalkScale();
       return;
     }
 
@@ -2434,26 +3633,33 @@ export class ArenaController {
       if (this.cpuAiState === 'hold-range') {
         this.cpuStateUntil = this.clock + this.rules.cpuHoldWindowMin * 0.5;
       }
+      this.sampleCpuWalkScale();
       return;
     }
 
     if (this.cpuAiState === 'approach') {
       if (this.clock + epsilon < this.cpuStateUntil) return;
-      if (d <= this.rules.reach + this.rules.cpuHoldRangeTolerance) {
-        if (this.cpuAttacks === 0 && this.beginCpuTelegraph(red, blue, false)) {
+      if (d <= this.rules.cpuPreferredRange + this.rules.cpuHoldRangeTolerance) {
+        if (
+          this.cpuAttacks === 0 &&
+          this.cpuStyleMayTelegraph(d) &&
+          this.beginCpuTelegraph(red, blue, false)
+        ) {
           return;
         }
         const span = Math.max(0, this.rules.cpuHoldWindowMax - this.rules.cpuHoldWindowMin);
         this.cpuAiState = 'hold-range';
         this.cpuStateUntil = this.clock + this.rules.cpuHoldWindowMin + this.random() * span;
+        this.sampleCpuWalkScale();
       }
       return;
     }
 
     // hold-range: wait out tactical pause then pick telegraph / retreat / guard / reposition.
     if (this.clock + epsilon < this.cpuStateUntil) return;
-    if (d > this.rules.reach + this.rules.cpuHoldRangeTolerance) {
+    if (d > this.rules.cpuPreferredRange + this.rules.cpuHoldRangeTolerance) {
       this.cpuAiState = 'approach';
+      this.sampleCpuWalkScale();
       return;
     }
     const allowVariety = this.cpuAttacks >= 2 && this.cpuNonAttackStreak === 0;
@@ -2461,6 +3667,12 @@ export class ArenaController {
       const roll = this.random();
       if (roll < this.rules.cpuRetreatChance) {
         this.cpuNonAttackStreak += 1;
+        const dashChance = this.rules.cpuDashOnRetreat ?? 0;
+        if (dashChance > 0 && this.random() < dashChance && this.tryCpuStrafeDash()) {
+          this.cpuAiState = 'reset';
+          this.cpuStateUntil = this.clock + this.rules.cpuResetWindow;
+          return;
+        }
         if (this.cpuCanRetreat() && this.jumpBack('red')) {
           this.cpuAiState = 'reset';
           this.cpuStateUntil = this.clock + this.rules.cpuResetWindow;
@@ -2473,7 +3685,7 @@ export class ArenaController {
       if (roll < this.rules.cpuRetreatChance + this.rules.cpuGuardChance * 0.5) {
         this.cpuNonAttackStreak += 1;
         if (this.block(true, 'red')) {
-          this.cpuGuardUntil = this.clock + 0.35;
+          this.cpuGuardUntil = this.clock + (this.rules.cpuGuardHoldSeconds ?? 0.35);
           this.cpuAiState = 'guard';
           return;
         }
@@ -2491,17 +3703,27 @@ export class ArenaController {
       }
     }
 
+    if (!this.cpuStyleMayTelegraph(d)) return;
     this.beginCpuTelegraph(red, blue, allowVariety);
   }
   private endRound(hits: { defender: FighterId; kind: AttackKind }[]) {
+    if (this.finisherRemaining > 0) {
+      this.finisherRemaining = 0;
+      this.rules = { ...this.rules, cpuEnabled: this.finisherCpuEnabled };
+    }
     this.outcome =
       this.fighters.blue.health === 0 ? (this.fighters.red.health === 0 ? 'draw' : 'red') : 'blue';
+    this.knockoutAttackKind =
+      hits.find((hit) => hit.defender === (this.outcome === 'blue' ? 'red' : 'blue'))?.kind ?? null;
     this.phase = 'ending';
     this.victoryPlays = 0;
     this.fullVictory = true;
+    this.koHold = 0;
+    this.celebration = 0;
     this.clearInput();
     for (const id of ids) {
       const fighter = this.fighters[id];
+      if (fighter.attack) this.finalizeAttackMiss(id, fighter.attack);
       fighter.attack = null;
       this.clearReward(fighter);
       fighter.guardHeld = false;
@@ -2533,7 +3755,11 @@ export class ArenaController {
         ) {
           this.victoryPlays++;
           this.setAnimation(fighter, 'victory', 'Victory', true);
-        } else if (fighter.clip === 'Victory' && this.fullVictory) {
+        } else if (
+          fighter.clip === 'Victory' &&
+          this.fullVictory &&
+          this.rules.victoryFinisher !== false
+        ) {
           this.setAnimation(fighter, 'victory', 'VictoryUppercut', true);
         } else this.setAnimation(fighter, 'idle', 'IdleAggro');
       }
@@ -2542,8 +3768,25 @@ export class ArenaController {
       const winner = this.fighters[this.outcome];
       const loser = this.fighters[this.outcome === 'blue' ? 'red' : 'blue'];
       if (winner.mode === 'idle' && loser.mode === 'defeated') {
-        this.victoryPlays = 1;
-        this.setAnimation(winner, 'victory', 'Victory', true);
+        if (this.rules.hiddenVictor === this.outcome) {
+          // The first-person winner's celebration is invisible: hold on the KO, then end.
+          this.koHold += dt;
+          if (this.koHold + epsilon < (this.rules.koHoldSeconds ?? 0)) return;
+          this.victoryPlays = -1;
+        } else {
+          this.victoryPlays = 1;
+          this.setAnimation(winner, 'victory', 'Victory', true);
+        }
+      }
+    }
+    const reveal = this.rules.victoryRevealSeconds;
+    if (reveal !== undefined && this.outcome && this.outcome !== 'draw' && this.victoryPlays > 0) {
+      const winner = this.fighters[this.outcome];
+      const loser = this.fighters[this.outcome === 'blue' ? 'red' : 'blue'];
+      if (winner.mode === 'victory') this.celebration += dt;
+      if (loser.mode === 'defeated' && this.celebration + epsilon >= reveal) {
+        this.phase = 'ended';
+        return;
       }
     }
     if (ids.every((id) => ['idle', 'defeated'].includes(this.fighters[id].mode)))
@@ -2592,6 +3835,7 @@ export class ArenaController {
         : 0,
       impact: fighter.impact,
       guardStamina: Math.round(fighter.guardStamina * 10) / 10,
+      staminaExhausted: fighter.staminaExhausted,
       guardState: fighter.guardState,
       guardHeld: fighter.guardHeld,
       pendingBlock: fighter.guardHeld && fighter.mode !== 'guard',

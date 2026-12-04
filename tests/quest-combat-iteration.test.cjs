@@ -199,10 +199,11 @@ test('Menu/Ring/Set card hides during active combat and Left Menu toggles pause 
   // Immediately upon Ready -> intro -> countdown -> fighting, ring/Set panel disappears!
   assert.equal(session.getSnapshot().menuVisible, false);
 
-  // Advance through intro + countdown into fighting.
-  for (let i = 0; i < 160; i++) {
+  // Advance through the 1.55s intro cover plus the held Round/Ready/Fight cue into fighting.
+  for (let i = 0; i < 280; i++) {
     mc.advance(20);
     session.stepExternalFrame(0.02);
+    if (session.getSnapshot().stage === 'fighting') break;
   }
   assert.equal(session.getSnapshot().stage, 'fighting');
   assert.equal(session.getSnapshot().menuVisible, false);
@@ -275,6 +276,8 @@ test('Menu/Ring/Set card hides during active combat and Left Menu toggles pause 
   assert.equal(session.getSnapshot().animationsRunning, true);
 
   // Right-stick 30 deg snap turn works only while fighting & unfocused, pivoting around live head.
+  // Pin snap here because the Quest default turn mode is moving to smooth.
+  session.updateSettings({ turnMode: 'snap' });
   mc.advance(400);
   const stickIdle = makeSample(8);
   session.setInputState(stickIdle, 'live');
@@ -431,6 +434,9 @@ test('Phase 1 & 2: Hit reactions distinguish light/heavy, anti-stunlock activate
   let sawHyperArmorHit = false;
   let lastImpactId = 0;
   for (let round = 0; round < 6; round++) {
+    // Hit recoil walks Red past punch reach. Park the pair back inside the hold band.
+    hitTest.fighters.red.x = hitTest.fighters.blue.x + QUEST_ARENA_RULES.separation;
+    hitTest.fighters.red.z = hitTest.fighters.blue.z;
     hitTest.attack('punch', 'blue', hitTest.getSnapshot().roundId, round % 2 === 0 ? 'L' : 'R');
     for (let step = 0; step < 30; step++) {
       hitTest.tick(t2, 0.02);
@@ -675,9 +681,10 @@ test('focus loss mid-fight enters pause state cleanly with pauseCalibration and 
   }
   assert.equal(session.ready().started, true);
   const token = session.getMatch().getSessionToken();
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 55; i++) {
     mc.advance(100);
     session.stepExternalFrame(0.1);
+    if (session.getSnapshot().stage === 'fighting') break;
   }
   assert.equal(session.getSnapshot().stage, 'fighting');
   assert.equal(session.getSnapshot().presentation, 'eyes');
@@ -936,4 +943,387 @@ test('guardian break & heavy stagger on blue use both-hand haptics and snap turn
     false,
     'updateFrame during snap turn must not synthesize a false punch'
   );
+});
+
+function openCpuTintFight(extra = {}) {
+  const mc = manualClock(4000);
+  const headState = {
+    calibration: { ...DEFAULT_CALIBRATION, yaw: 180, origin: [0, 0, 0] },
+    sample: {
+      t: 4000,
+      position: [0, 1.6, 0],
+      forward: [0, 0, -1],
+      up: [0, 1, 0],
+    },
+    recentering: false,
+    refEpoch: 1,
+    nowMs: 4000,
+  };
+  const session = createQuestArenaSession(
+    mc.clock,
+    {
+      getLiveHeadState: () => headState,
+      getSnapshot: () => ({ calibration: headState.calibration }),
+    },
+    {
+      cpuFirstDelay: 0,
+      cpuHoldWindowMin: 0,
+      cpuHoldWindowMax: 0,
+      cpuTelegraphPunchWindow: 0.05,
+      cpuRequireFov: false,
+      cpuFeintChance: 0,
+      cpuRetreatChance: 0,
+      cpuGuardChance: 0,
+      cpuPauseChance: 0,
+      cpuRecovery: 2,
+      cpuRecoveryWindow: 2,
+      spawn: QUEST_ARENA_RULES.separation / 2,
+      punchHitstop: 0,
+      uppercutHitstop: 0,
+      blockHitstop: 0,
+      ...extra,
+    }
+  );
+  assert.equal(session.solo(), true);
+  for (const asset of ['arena', 'blue', 'red']) {
+    const view = session.getSnapshot();
+    session.assetLoaded(view.lease, view.token, view.placementVersion, asset);
+  }
+  assert.equal(session.ready().started, true);
+  for (let i = 0; i < 120 && session.getSnapshot().stage !== 'fighting'; i++) {
+    mc.advance(50);
+    session.stepExternalFrame(0.05);
+  }
+  assert.equal(session.getSnapshot().stage, 'fighting');
+  return { mc, session };
+}
+
+function traceDamageTint(session, stepSeconds, limit, holdSamples = 140) {
+  const trace = [];
+  let health = session.getMatchSnapshot().blue.health;
+  let hitAt = -1;
+  let secondAt = -1;
+  for (let i = 0; i < limit; i++) {
+    session.stepExternalFrame(stepSeconds);
+    const next = session.getMatchSnapshot().blue.health;
+    const opacity = session.getDamageTintOpacity();
+    if (next < health) {
+      if (hitAt < 0) hitAt = trace.length;
+      else if (secondAt < 0) secondAt = trace.length;
+      health = next;
+    }
+    if (hitAt >= 0) trace.push({ opacity, health });
+    if (hitAt >= 0 && trace.length > holdSamples && secondAt >= 0) break;
+    if (hitAt >= 0 && secondAt < 0 && trace.length > holdSamples) break;
+  }
+  return { trace, hitAt, secondAt, health };
+}
+
+test('damage vignette rises, holds, and smoothstep-fades without dipping on a retrigger', () => {
+  const tuning = QUEST_TUNING.damageVignette;
+  assert.equal(tuning.ordinaryOpacity, 0.72);
+  assert.equal(tuning.riseDurationMs, 35);
+  assert.equal(tuning.holdDurationMs, 260);
+  assert.equal(tuning.fadeDurationMs, 500);
+  assert.equal(tuning.heavyHoldDurationMs, 420);
+
+  const slow = openCpuTintFight();
+  const first = traceDamageTint(slow.session, 0.005, 2400);
+  assert.ok(first.hitAt >= 0, 'cpu punch should flash the vignette');
+  const risen = first.trace[7]?.opacity ?? 0;
+  const early = first.trace[1]?.opacity ?? 0;
+  const held = first.trace[30]?.opacity ?? 0;
+  const faded = first.trace[110]?.opacity ?? 1;
+  assert.ok(risen > early, `rise ${early} -> ${risen}`);
+  assert.equal(risen, tuning.ordinaryOpacity);
+  assert.ok(Math.abs(held - risen) < 0.04, `hold ${held} vs ${risen}`);
+  assert.ok(faded < risen * 0.75, `fade ${faded} from ${risen}`);
+  slow.session.dispose();
+
+  const retrigger = openCpuTintFight({
+    cpuRecovery: 0.08,
+    cpuRecoveryWindow: 0.08,
+    cpuHoldWindowMin: 0.05,
+    cpuHoldWindowMax: 0.05,
+  });
+  const second = traceDamageTint(retrigger.session, 0.005, 4000, 500);
+  assert.ok(second.secondAt >= 0, 'second hit should land during the vignette');
+  const before = second.trace[second.secondAt - 1]?.opacity ?? 0;
+  const atHit = second.trace[second.secondAt]?.opacity ?? 0;
+  const after = second.trace[Math.min(second.trace.length - 1, second.secondAt + 8)]?.opacity ?? 0;
+  assert.ok(atHit + 1e-4 >= before, `retrigger dipped ${before} -> ${atHit}`);
+  assert.ok(after + 1e-4 >= atHit, `retrigger should climb from ${atHit} to ${after}`);
+  retrigger.session.dispose();
+});
+
+test('uppercut vignette holds through launch and residual lift, then fades over 600 ms', () => {
+  const { session } = openCpuTintFight({
+    cpuEnabled: false,
+    punchStringLength: 1,
+    uppercutHitstop: 0.08,
+  });
+  const { heavyOpacity, heavyFadeDurationMs } = QUEST_TUNING.damageVignette;
+  assert.equal(heavyOpacity, 0.9);
+  assert.equal(heavyFadeDurationMs, 600);
+  const match = session.getMatch();
+  const round = match.round;
+  round.fighters.red.punchProgress = 1;
+  round.fighters.red.uppercutWindowUntil = round.clock + 1;
+  assert.equal(round.attack('uppercut', 'red', match.getSnapshot().roundId, 'R'), true);
+
+  const step = () => session.stepExternalFrame(0.01);
+  for (let i = 0; i < 120 && match.getSnapshot().blue.mode !== 'launch'; i++) step();
+  assert.equal(match.getSnapshot().blue.mode, 'launch');
+  assert.ok(match.getSnapshot().impactPauseRemaining > 0);
+  assert.equal(session.getLiveTransforms().blue.lift, 0);
+  assert.equal(session.getDamageTintOpacity(), heavyOpacity);
+
+  const getTransform = match.getTransform;
+  let residualLift = 0.003;
+  match.getTransform = (id) => {
+    const transform = getTransform(id);
+    return id === 'blue' && transform.lift < residualLift
+      ? { ...transform, lift: residualLift }
+      : transform;
+  };
+  for (let i = 0; i < 120 && match.getSnapshot().blue.mode === 'launch'; i++) {
+    step();
+    assert.equal(session.getDamageTintOpacity(), heavyOpacity);
+  }
+  assert.notEqual(match.getSnapshot().blue.mode, 'launch');
+  for (let i = 0; i < 5; i++) {
+    step();
+    assert.equal(session.getDamageTintOpacity(), heavyOpacity);
+  }
+
+  residualLift = 0.002;
+  step();
+  assert.equal(session.getDamageTintOpacity(), heavyOpacity);
+  step();
+  assert.ok(session.getDamageTintOpacity() < heavyOpacity);
+  for (let i = 1; i < 30; i++) step();
+  assert.ok(Math.abs(session.getDamageTintOpacity() - heavyOpacity / 2) < 1e-9);
+  for (let i = 30; i < 59; i++) step();
+  assert.ok(session.getDamageTintOpacity() > 0);
+  step();
+  assert.equal(session.getDamageTintOpacity(), 0);
+  session.dispose();
+});
+
+test('damage vignette clears immediately on pause, focus loss, disabled tint, and result', () => {
+  const pausedFight = openCpuTintFight();
+  const pausedTrace = traceDamageTint(pausedFight.session, 0.005, 2400);
+  assert.ok((pausedTrace.trace[10]?.opacity ?? 0) > 0.2);
+  assert.equal(pausedFight.session.pause(), true);
+  assert.equal(pausedFight.session.getDamageTintOpacity(), 0);
+  pausedFight.session.dispose();
+
+  const focusFight = openCpuTintFight();
+  const focusTrace = traceDamageTint(focusFight.session, 0.005, 2400);
+  assert.ok((focusTrace.trace[10]?.opacity ?? 0) > 0.2);
+  focusFight.session.setAppActive(false);
+  assert.equal(focusFight.session.getDamageTintOpacity(), 0);
+  focusFight.session.dispose();
+
+  const settingsFight = openCpuTintFight();
+  const settingsTrace = traceDamageTint(settingsFight.session, 0.005, 2400);
+  assert.ok((settingsTrace.trace[10]?.opacity ?? 0) > 0.2);
+  settingsFight.session.updateSettings({ damageTintEnabled: false });
+  assert.equal(settingsFight.session.getDamageTintOpacity(), 0);
+  settingsFight.session.dispose();
+
+  const resultFight = openCpuTintFight({
+    health: 8,
+    cpuRecovery: 0.05,
+    cpuRecoveryWindow: 0.05,
+  });
+  for (let i = 0; i < 5000 && resultFight.session.getSnapshot().page !== 'result'; i++) {
+    const snap = resultFight.session.getMatch().getSnapshot();
+    for (const id of ['blue', 'red'])
+      resultFight.session.animationApplied(id, snap[id].animationId);
+    resultFight.session.stepExternalFrame(0.05);
+  }
+  assert.equal(resultFight.session.getSnapshot().page, 'result');
+  assert.equal(resultFight.session.getDamageTintOpacity(), 0);
+  resultFight.session.dispose();
+});
+
+test('QUEST_ARENA_RULES adopts unified stamina and session persists rounds & fightIndicatorsEnabled', () => {
+  assert.equal(QUEST_ARENA_RULES.staminaUnifiedEnabled, true);
+  assert.equal(QUEST_ARENA_RULES.guardDrain, 0);
+  assert.equal(QUEST_ARENA_RULES.guardPunchCost, 30);
+  assert.equal(QUEST_ARENA_RULES.dashStaminaCost, 30);
+  assert.equal(QUEST_ARENA_RULES.guardRegenDelay, 3.0);
+  assert.equal(QUEST_ARENA_RULES.guardMinimum, 1);
+
+  let storedMode = 'view-relative';
+  let storedRounds = 5;
+  let storedIndicators = true;
+  const pref = {
+    read: () => storedMode,
+    write: (m) => {
+      storedMode = m;
+    },
+    readRounds: () => storedRounds,
+    writeRounds: (r) => {
+      storedRounds = r;
+    },
+    readFightIndicators: () => storedIndicators,
+    writeFightIndicators: (v) => {
+      storedIndicators = v;
+    },
+  };
+
+  const mc = manualClock(6000);
+  const session = createQuestArenaSession(mc.clock, undefined, undefined, undefined, pref);
+  assert.deepEqual(
+    {
+      rounds: session.getSettings().rounds,
+      fightIndicatorsEnabled: session.getSettings().fightIndicatorsEnabled,
+    },
+    { rounds: 5, fightIndicatorsEnabled: true }
+  );
+
+  // Invalid rounds normalize to 3 and persist; false fightIndicatorsEnabled persists.
+  const updated = session.updateSettings({ rounds: 2, fightIndicatorsEnabled: false });
+  assert.equal(updated.rounds, 3);
+  assert.equal(updated.fightIndicatorsEnabled, false);
+  assert.equal(storedRounds, 3);
+  assert.equal(storedIndicators, false);
+
+  session.updateSettings({ rounds: 1, fightIndicatorsEnabled: true });
+  assert.equal(storedRounds, 1);
+  assert.equal(storedIndicators, true);
+
+  assert.equal(session.solo(), true);
+  const view = session.getSnapshot();
+  assert.equal(view.isTutorial, false);
+  assert.equal(session.getMatchSnapshot().rounds, 1);
+  for (const a of ['arena', 'blue', 'red']) {
+    session.assetLoaded(view.lease, view.token, view.placementVersion, a);
+  }
+  assert.equal(session.ready().started, true);
+  const hud = session.getSnapshot().combatHud;
+  assert.ok(hud);
+  assert.equal(hud.totalRounds, 1);
+  assert.equal(hud.fightIndicatorsEnabled, true);
+  assert.equal(hud.isTutorial, false);
+  assert.equal(hud.tutorialStepLabel, null);
+  assert.equal(hud.tutorialPrompt, null);
+  assert.equal(typeof hud.opponentGuardStamina, 'number');
+  assert.equal(hud.opponentGuardMaxStamina, QUEST_ARENA_RULES.guardCapacity ?? 100);
+  assert.equal(hud.playerStaminaExhausted, false);
+  assert.equal(hud.opponentStaminaExhausted, false);
+  session.dispose();
+
+  // Corrupt preference readers fall back safely to defaults (rounds: 3, fightIndicatorsEnabled: false).
+  const badSession = createQuestArenaSession(mc.clock, undefined, undefined, undefined, {
+    read: () => {
+      throw new Error('bad mode');
+    },
+    write: () => {},
+    readRounds: () => {
+      throw new Error('bad rounds');
+    },
+    readFightIndicators: () => {
+      throw new Error('bad indicators');
+    },
+  });
+  assert.equal(badSession.getSettings().rounds, 3);
+  assert.equal(badSession.getSettings().fightIndicatorsEnabled, false);
+  badSession.dispose();
+});
+
+test('combatHud caps exhausted stamina below 100% and lowering/re-raising hands while staminaExhausted clears physical-release lock', () => {
+  const mc = manualClock(7000);
+  const headState = {
+    calibration: { ...DEFAULT_CALIBRATION, yaw: 180, origin: [0, 1.5, 0] },
+    sample: { t: 7000, position: [0, 1.5, 0], forward: [0, 0, -1], up: [0, 1, 0] },
+    recentering: false,
+    refEpoch: 1,
+    nowMs: 7000,
+    staleMs: 500,
+  };
+  const session = createQuestArenaSession(
+    mc.clock,
+    {
+      getLiveHeadState: () => headState,
+      getSnapshot: () => ({ calibration: headState.calibration }),
+    },
+    { cpuEnabled: false }
+  );
+  assert.equal(session.solo(), true);
+  const s0 = session.getSnapshot();
+  for (const a of ['arena', 'blue', 'red']) session.assetLoaded(s0.lease, s0.token, s0.placementVersion, a);
+  assert.equal(session.ready().started, true);
+  for (let i = 0; i < 280; i++) {
+    mc.advance(20);
+    headState.sample.t += 20;
+    headState.nowMs = headState.sample.t;
+    session.stepExternalFrame(0.02);
+    if (session.getSnapshot().stage === 'fighting' && session.getSnapshot().presentation === 'eyes') break;
+  }
+
+  const match = session.getMatch();
+  const origGetSnapshot = match.getSnapshot;
+  let mockExhausted = true;
+  let mockStamina = 98;
+  let mockGuardState = 'exhausted';
+  match.getSnapshot = () => {
+    const real = origGetSnapshot();
+    return {
+      ...real,
+      blue: {
+        ...real.blue,
+        guardStamina: mockStamina,
+        guardState: mockGuardState,
+        staminaExhausted: mockExhausted,
+        canBlock: !mockExhausted,
+      },
+    };
+  };
+
+  let seq = 1;
+  let nowNs = 10_000_000_000;
+  const pushHands = (leftPos, rightPos, dtMs = 16) => {
+    mc.advance(dtMs);
+    headState.sample.t += dtMs;
+    headState.nowMs = headState.sample.t;
+    nowNs += dtMs * 1_000_000;
+    const base = makeSample(seq++, { capturedNs: nowNs, refEpoch: 1 });
+    base.left.hand = 'left';
+    base.left.grip.position = leftPos;
+    base.left.position = leftPos;
+    base.right.hand = 'right';
+    base.right.grip.position = rightPos;
+    base.right.position = rightPos;
+    session.setInputState(base, 'live', undefined, nowNs + 1_000_000);
+    session.stepExternalFrame(dtMs / 1000);
+  };
+
+  // Raise hands into guard, then exhaust stamina -> exhausted 98% caps at 95 (not 100).
+  mockExhausted = false;
+  mockGuardState = 'off';
+  for (let i = 0; i < 8; i++) pushHands([-0.15, 1.48, -0.3], [0.15, 1.48, -0.3]);
+  mockExhausted = true;
+  mockGuardState = 'exhausted';
+  mockStamina = 98;
+  pushHands([-0.15, 1.48, -0.3], [0.15, 1.48, -0.3]);
+  assert.equal(session.getSnapshot().combatHud.playerStaminaExhausted, true);
+  assert.equal(session.getSnapshot().combatHud.playerGuardStamina, 95);
+
+  // Lower hands physically, then re-raise while staminaExhausted is STILL true (now guardState='off').
+  mockGuardState = 'off';
+  for (let i = 0; i < 8; i++) pushHands([-0.2, 1.15, -0.1], [0.2, 1.15, -0.1]);
+  for (let i = 0; i < 8; i++) pushHands([-0.15, 1.48, -0.3], [0.15, 1.48, -0.3]);
+
+  // Clear exhaustion at 100% -> guard raises automatically without needing another drop!
+  mockExhausted = false;
+  mockStamina = 100;
+  pushHands([-0.15, 1.48, -0.3], [0.15, 1.48, -0.3]);
+  assert.equal(session.getSnapshot().combatHud.playerGuardStamina, 100);
+  assert.equal(session.getSnapshot().combatHud.playerStaminaExhausted, false);
+  assert.equal(origGetSnapshot().blue.guardHeld, true);
+
+  session.dispose();
 });

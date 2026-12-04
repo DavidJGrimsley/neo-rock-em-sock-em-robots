@@ -32,3 +32,6 @@ tools/medical/__pycache__/
 
 # Quest renderer output from tools/quest/build-viro-renderer.mjs
 native/quest-viro-renderer/
+modules/*/native/build/
+modules/*/native/.gradle/
+**/__pycache__/

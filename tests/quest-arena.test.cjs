@@ -16,18 +16,41 @@ const {
   QUEST_TITLE_POSE,
   QUEST_TITLE_SIZE,
   QUEST_TITLE_TEXTURE,
+  QUEST_OPTIONS_POSE,
+  QUEST_OPTIONS_SIZE,
+  QUEST_OPTIONS_TEXTURE,
   buildQuestMenu,
   buildQuestMenuTitle,
+  buildQuestOptionsPanel,
   questMenuButtonFrame,
   questMenuButtons,
   questMenuHit,
+  questOptionsButtonFrame,
+  questOptionsButtons,
+  questOptionsHit,
   wrapMenuLine,
 } = layout;
+const {
+  QUEST_OPTIONS_LAYER_MASK_FRAGMENT,
+  questOptionsPanelPose,
+} = require('../src/features/quest-vr/quest-menu-compositor.ts');
 const {
   questPointerHover,
   questTriggerPress,
 } = require('../src/features/quest-vr/quest-menu-input.ts');
+const { DEFAULT_QUEST_SETTINGS } = require('../src/features/quest-vr/quest-tuning.ts');
 const { ARENA_LAYOUT, ARENA_RULES } = require('../src/features/arena-fighter/arena-controller.ts');
+const {
+  DEFAULT_CALIBRATION,
+  QUEST_WORLD_SCALE,
+  ROBOT_EYE_MODEL,
+  applyRig,
+  eyeRingLocal,
+  menuFrame,
+  questFirstPersonBodyTransform,
+  questRigTransform,
+  stanceMarkerRingLocal,
+} = require('../src/features/quest-vr/quest-head-rig.ts');
 const {
   QUEST_ASSET_TIMEOUT_MS,
   QUEST_LEAVING,
@@ -74,9 +97,9 @@ test('menu pixels and controller frames describe the same buttons', () => {
     rotation: [0, 0, 0],
   });
   assert.deepEqual(QUEST_MENU_SIZE, { widthM: 0.95, heightM: 0.3375 });
-  assert.deepEqual(QUEST_MENU_ALERT_SIZE, { widthM: 0.95, heightM: 0.5625 });
+  assert.deepEqual(QUEST_MENU_ALERT_SIZE, { widthM: 0.95, heightM: 0.525 });
   assert.deepEqual(QUEST_TITLE_POSE.menu, {
-    position: [0, 0.43, -1.5],
+    position: [0, 0.22, -1.5],
     rotation: [0, 0, 0],
   });
   assert.deepEqual(QUEST_TITLE_POSE.ring, {
@@ -84,15 +107,29 @@ test('menu pixels and controller frames describe the same buttons', () => {
     rotation: [0, 0, 0],
   });
   assert.deepEqual(QUEST_TITLE_POSE.pause, {
-    position: [0, 0.43, -1.5],
+    position: [0, 0.22, -1.5],
+    rotation: [0, 0, 0],
+  });
+  assert.deepEqual(QUEST_TITLE_POSE.settings, QUEST_TITLE_POSE.menu);
+  assert.deepEqual(QUEST_TITLE_POSE.result, {
+    position: [0, 0.14, -1.5],
     rotation: [0, 0, 0],
   });
 
   const pages = {
-    menu: ['solo', 'posture', 'exit'],
-    ring: ['ready', 'back', 'posture', 'exit'],
-    pause: ['resume', 'back', 'settings', 'exit'],
-    settings: ['music-volume', 'sfx-volume', 'damage-tint', 'turn-mode', 'pause-done'],
+    menu: ['solo', 'tutorial', 'exit'],
+    ring: ['ready', 'back'],
+    pause: ['resume', 'back', 'settings'],
+    settings: [
+      'music-volume',
+      'sfx-volume',
+      'damage-tint',
+      'turn-mode',
+      'movement-mode',
+      'fight-indicators',
+      'pause-done',
+    ],
+    result: ['ready', 'back'],
   };
   const seen = new Set();
   for (const page of Object.keys(pages)) {
@@ -102,7 +139,10 @@ test('menu pixels and controller frames describe the same buttons', () => {
         buttons.map((button) => button.action),
         pages[page]
       );
-      assert.equal(new Set(buttons.map((button) => button.y)).size, 2);
+      assert.equal(
+        new Set(buttons.map((button) => button.y)).size,
+        page === 'ring' || page === 'result' ? 1 : 2
+      );
       const postureButton = buttons.find((button) => button.action === 'posture');
       if (postureButton) {
         assert.equal(postureButton.label, posture === 'seated' ? 'Seated' : 'Standing');
@@ -149,7 +189,11 @@ test('menu pixels and controller frames describe the same buttons', () => {
       }
     }
   }
-  assert.deepEqual([...seen].sort(), [...QUEST_MENU_ACTIONS].sort());
+  const optionActions = questOptionsButtons().map((button) => button.action);
+  assert.deepEqual(
+    [...new Set([...seen, ...optionActions])].sort(),
+    [...QUEST_MENU_ACTIONS].sort()
+  );
   assert.equal(questMenuHit('menu', 0, 0), null);
   assert.equal(
     questMenuButtons('ring').some((button) => button.action === 'solo'),
@@ -238,21 +282,51 @@ test('menu pixels and controller frames describe the same buttons', () => {
 
   const menu = buildQuestMenu('menu', ['Solo places both robots in the ring.']);
   assert.match(menu.specKey, /Solo/);
+  assert.match(menu.specKey, /Tutorial/);
   assert.match(menu.specKey, /Exit/);
   assert.doesNotMatch(menu.specKey, /Recenter|Quest VR Menu|Solo Ring/);
-  assert.match(menu.specKey, /Standing/);
+  assert.doesNotMatch(menu.specKey, /Standing|Seated/);
   assert.match(menu.specKey, /#60a5fa/);
   assert.match(menu.specKey, /#d99a9a/);
   assert.match(menu.specKey, /#0f172a/);
+  const singleMetrics = layout.questMenuCardMetrics(1);
+  assert.equal(menu.lineCount, 1);
   assert.deepEqual(menu.ops[0], {
     op: 'roundRect',
     x: 0,
     y: 0,
-    width: QUEST_MENU_ALERT_TEXTURE.widthPx,
-    height: QUEST_MENU_ALERT_TEXTURE.heightPx,
+    width: singleMetrics.widthPx,
+    height: singleMetrics.heightPx,
     radius: layout.QUEST_MENU_CARD_RADIUS_PX,
     color: '#0f172a',
   });
+  const oobMenu = buildQuestMenu('menu', ['Outside bounds: return toward the stance ring center.']);
+  assert.equal(oobMenu.lineCount, 2);
+  assert.equal(oobMenu.heightPx, 576);
+  assert.equal(oobMenu.heightM, 0.45);
+  for (let expectedLines = 0; expectedLines <= layout.QUEST_MENU_TEXT_LINES_MAX; expectedLines++) {
+    const sampleLines =
+      expectedLines === 0
+        ? []
+        : Array.from({ length: expectedLines }, (_, idx) => `Line ${idx + 1}`);
+    const built = buildQuestMenu('menu', sampleLines);
+    assert.equal(built.lineCount, expectedLines);
+    if (expectedLines > 0) {
+      const texts = built.ops.filter(
+        (op) => op.op === 'text' && op.align === 'center' && op.size === 36
+      );
+      const divider = built.ops.find((op) => op.op === 'roundRect' && op.color === '#334155');
+      assert.equal(texts.length, expectedLines);
+      assert.ok(divider);
+      const lastBottom = texts.at(-1).y + 40;
+      assert.equal(
+        divider.y - lastBottom,
+        28,
+        `${expectedLines}-line divider clears last line by 28px`
+      );
+      assert.equal(built.buttons[0].y - (divider.y + divider.height), 24);
+    }
+  }
   assert.equal(
     menu.ops.some((op) => op.op === 'roundRect' && op.color === '#09090b'),
     false
@@ -266,13 +340,16 @@ test('menu pixels and controller frames describe the same buttons', () => {
     posture: 'seated',
   });
   assert.equal(set.buttons.find((button) => button.action === 'ready').label, 'Set');
-  assert.equal(set.buttons.find((button) => button.action === 'posture').label, 'Seated');
+  assert.equal(
+    set.buttons.find((button) => button.action === 'posture'),
+    undefined
+  );
   assert.equal(
     questMenuHit(
       'ring',
-      questMenuButtonFrame(set.buttons[0], true).position[0],
-      questMenuButtonFrame(set.buttons[0], true).position[1],
-      { acknowledged: true, hasMessages: true }
+      questMenuButtonFrame(set.buttons[0], set.lineCount).position[0],
+      questMenuButtonFrame(set.buttons[0], set.lineCount).position[1],
+      { acknowledged: true, hasMessages: set.lineCount }
     ),
     'ready'
   );
@@ -283,9 +360,218 @@ test('menu pixels and controller frames describe the same buttons', () => {
   const solo = menu.buttons.find((button) => button.action === 'solo');
   assert.match(hovered.specKey, new RegExp(`"x":${solo.x}`));
   assert.deepEqual(wrapMenuLine('one two three', 7), ['one two', 'three']);
+
+  const longSettings = buildQuestMenu('settings', [], {
+    settings: {
+      ...DEFAULT_QUEST_SETTINGS,
+      musicVolume: 1,
+      sfxVolume: 1,
+      turnMode: 'smooth',
+      movementMode: 'opponent-relative',
+      fightIndicatorsEnabled: false,
+    },
+  });
+  assert.equal(new Set(longSettings.buttons.map((button) => button.y)).size, 2);
+  assert.deepEqual(
+    longSettings.buttons.map((button) => button.action),
+    pages.settings
+  );
+  for (const button of longSettings.buttons) {
+    const text = longSettings.ops.find((op) => op.op === 'text' && op.text === button.label);
+    assert.equal(text.size, 32);
+    assert.ok(text.maxWidth <= button.width - 24);
+    assert.ok(text.y >= button.y && text.y + text.size <= button.y + button.height);
+    assert.ok(text.x - text.maxWidth / 2 >= 0);
+    assert.ok(text.x + text.maxWidth / 2 <= QUEST_MENU_TEXTURE.widthPx);
+  }
+  const opponent = longSettings.ops.find((op) => op.text === 'Opponent-relative');
+  const smooth = longSettings.ops.find((op) => op.text === 'Smooth turn');
+  const indicatorsOff = longSettings.ops.find((op) => op.text === 'Indicators: Off');
+  assert.ok(opponent.maxWidth >= 287);
+  assert.ok(smooth.maxWidth >= 222);
+  assert.ok(indicatorsOff.maxWidth >= 225);
+});
+
+test('the right-hand options window keeps rounds, posture, and indicators clear of the card', () => {
+  assert.deepEqual(QUEST_OPTIONS_TEXTURE, { widthPx: 960, heightPx: 640 });
+  assert.deepEqual(QUEST_OPTIONS_SIZE, { widthM: 0.75, heightM: 0.5 });
+  assert.deepEqual(QUEST_OPTIONS_POSE.menu, {
+    position: [0.94, -0.18, -1.32],
+    rotation: [0, -24, 0],
+  });
+  assert.deepEqual(QUEST_OPTIONS_POSE.ring, {
+    position: [0.92, -0.72, -1.2],
+    rotation: [0, -24, 0],
+  });
+  assert.match(QUEST_OPTIONS_LAYER_MASK_FRAGMENT, /vec2\(0\.75, 0\.5\)/);
+  const radiusM = Math.round((44 / 960) * 0.75 * 1e5) / 1e5;
+  assert.match(QUEST_OPTIONS_LAYER_MASK_FRAGMENT, new RegExp(String(radiusM)));
+
+  for (const page of ['menu', 'ring']) {
+    const posed = questOptionsPanelPose(DEFAULT_CALIBRATION, page);
+    const frame = menuFrame(DEFAULT_CALIBRATION);
+    const yaw = frame.rotationY + QUEST_OPTIONS_POSE[page].rotation[1];
+    const half = (yaw * Math.PI) / 360;
+    assert.equal(posed.pose.length, 7);
+    assert.equal(posed.pose[3], 0);
+    assert.equal(posed.pose[5], 0);
+    assert.ok(Math.abs(posed.pose[4] - Math.sin(half)) < 1e-9);
+    assert.ok(Math.abs(posed.pose[6] - Math.cos(half)) < 1e-9);
+    assert.ok(posed.position[0] > QUEST_MENU_POSE[page].position[0]);
+  }
+
+  const standing = buildQuestOptionsPanel({ posture: 'standing' });
+  assert.equal(standing.widthPx, 960);
+  assert.equal(standing.heightPx, 640);
+  assert.equal(standing.widthM, 0.75);
+  assert.equal(standing.heightM, 0.5);
+  assert.ok(standing.ops.length <= 200);
+  assert.ok(standing.ops.every((op) => op.op === 'roundRect' || op.op === 'text'));
+  assert.deepEqual(
+    standing.buttons.map((button) => button.action),
+    [
+      'posture',
+      'rounds-1',
+      'rounds-3',
+      'rounds-5',
+      'cpu-easy',
+      'cpu-normal',
+      'cpu-hard',
+      'fight-indicators',
+    ]
+  );
+  assert.equal(standing.buttons[0].label, 'Mode: Standing');
+  assert.equal(standing.buttons.at(-1).label, 'Indicators: Off');
+  assert.match(standing.specKey, /Options/);
+  assert.match(standing.specKey, /Rounds/);
+  const roundsText = standing.ops.find((op) => op.op === 'text' && op.text === 'Rounds');
+  assert.equal(roundsText.align, 'left');
+  assert.ok(roundsText.maxWidth <= 168);
+  for (const button of standing.buttons) {
+    assert.ok(button.x >= 0 && button.y >= 0);
+    assert.ok(button.x + button.width <= QUEST_OPTIONS_TEXTURE.widthPx);
+    assert.ok(button.y + button.height <= QUEST_OPTIONS_TEXTURE.heightPx);
+    const frame = questOptionsButtonFrame(button);
+    assert.ok(
+      Math.abs(frame.position[0]) + frame.width / 2 <= QUEST_OPTIONS_SIZE.widthM / 2 + 1e-9
+    );
+    assert.ok(
+      Math.abs(frame.position[1]) + frame.height / 2 <= QUEST_OPTIONS_SIZE.heightM / 2 + 1e-9
+    );
+    assert.equal(questOptionsHit(frame.position[0], frame.position[1]), button.action);
+    const label = standing.ops.find((op) => op.op === 'text' && op.text === button.label);
+    assert.ok(label.y >= button.y && label.y + label.size <= button.y + button.height);
+    assert.ok(label.maxWidth <= button.width - 32);
+  }
+  for (let index = 0; index < standing.buttons.length; index++) {
+    for (let other = index + 1; other < standing.buttons.length; other++) {
+      assert.equal(rectanglesOverlap(standing.buttons[index], standing.buttons[other]), false);
+    }
+    const roundsBox = {
+      x: roundsText.x,
+      y: roundsText.y,
+      width: roundsText.maxWidth,
+      height: roundsText.size,
+    };
+    assert.equal(rectanglesOverlap(roundsBox, standing.buttons[index]), false);
+  }
+  const selectedRound = standing.buttons.find((button) => button.action === 'rounds-3');
+  const selectedFill = standing.ops.find(
+    (op) => op.op === 'roundRect' && op.x === selectedRound.x && op.y === selectedRound.y
+  );
+  assert.equal(selectedFill.color, '#075985');
+  for (const action of ['rounds-1', 'rounds-5']) {
+    const button = standing.buttons.find((item) => item.action === action);
+    const fill = standing.ops.find(
+      (op) => op.op === 'roundRect' && op.x === button.x && op.y === button.y
+    );
+    assert.equal(fill.color, '#1e293b');
+  }
+
+  const seated = buildQuestOptionsPanel({
+    posture: 'seated',
+    settings: { ...DEFAULT_QUEST_SETTINGS, rounds: 1, fightIndicatorsEnabled: true },
+    hover: 'rounds-5',
+  });
+  assert.equal(seated.buttons.find((button) => button.action === 'posture').label, 'Mode: Seated');
+  assert.equal(
+    seated.buttons.find((button) => button.action === 'fight-indicators').label,
+    'Indicators: On'
+  );
+  const seatedRound = seated.buttons.find((button) => button.action === 'rounds-1');
+  assert.equal(
+    seated.ops.find(
+      (op) => op.op === 'roundRect' && op.x === seatedRound.x && op.y === seatedRound.y
+    ).color,
+    '#075985'
+  );
+  const hoveredRound = seated.buttons.find((button) => button.action === 'rounds-5');
+  assert.equal(
+    seated.ops.find(
+      (op) => op.op === 'roundRect' && op.x === hoveredRound.x && op.y === hoveredRound.y
+    ).color,
+    '#334155'
+  );
+  const indicatorsOn = seated.buttons.find((button) => button.action === 'fight-indicators');
+  assert.equal(
+    seated.ops.find(
+      (op) => op.op === 'roundRect' && op.x === indicatorsOn.x && op.y === indicatorsOn.y
+    ).color,
+    '#075985'
+  );
 });
 
 const degrees = (radians) => (radians * 180) / Math.PI;
+
+test('uppercut lift raises the wearer eye and keeps the stance marker on the floor', () => {
+  const anchor = { x: -0.04, z: 0.06, yaw: 90 };
+  const lifted = { ...anchor, lift: 0.18 };
+  const eye = eyeRingLocal(anchor);
+  const liftedEye = eyeRingLocal(lifted);
+  assert.deepEqual([liftedEye[0], liftedEye[2]], [eye[0], eye[2]]);
+  assert.ok(Math.abs(liftedEye[1] - eye[1] - lifted.lift) < 1e-9);
+  const marker = stanceMarkerRingLocal(lifted);
+  assert.deepEqual(marker, [eye[0], ARENA_LAYOUT.floorHeight, eye[2]]);
+  const baseline = applyRig(questRigTransform(DEFAULT_CALIBRATION, anchor), marker);
+  const launched = applyRig(questRigTransform(DEFAULT_CALIBRATION, lifted), marker);
+  assert.ok(Math.abs(baseline[1] - launched[1] - lifted.lift * QUEST_WORLD_SCALE) < 1e-9);
+  for (const lift of [undefined, NaN, Infinity, -Infinity]) {
+    assert.deepEqual(eyeRingLocal({ ...anchor, lift }), eye);
+    assert.deepEqual(
+      questFirstPersonBodyTransform({ ...anchor, lift }, DEFAULT_CALIBRATION, 90),
+      questFirstPersonBodyTransform(anchor, DEFAULT_CALIBRATION, 90)
+    );
+  }
+});
+
+test('first-person body follows head yaw around the same scaled eye point', () => {
+  const anchor = { x: -0.04, z: 0.06, yaw: 155, lift: 0.18 };
+  const cal = { ...DEFAULT_CALIBRATION, yaw: 170 };
+  const eye = eyeRingLocal(anchor);
+  const eyeForward = ROBOT_EYE_MODEL[2] * ARENA_LAYOUT.fighterScale;
+  const eyeHeight = ROBOT_EYE_MODEL[1] * ARENA_LAYOUT.fighterScale;
+  const baseY = ARENA_LAYOUT.floorHeight + ARENA_LAYOUT.footOffset + anchor.lift;
+  const neutral = questFirstPersonBodyTransform(anchor, cal, cal.yaw);
+  assert.deepEqual(neutral.position, [anchor.x, baseY, anchor.z]);
+
+  for (const [liveYaw, expectedBodyYaw] of [
+    [170, 155],
+    [-150, -165],
+    [100, 85],
+  ]) {
+    const { position, rotation } = questFirstPersonBodyTransform(anchor, cal, liveYaw);
+    assert.deepEqual(rotation, [0, expectedBodyYaw, 0]);
+    assert.equal(position[1], baseY);
+    const r = (rotation[1] * Math.PI) / 180;
+    const reconstructedEye = [
+      position[0] + eyeForward * Math.sin(r),
+      position[1] + eyeHeight,
+      position[2] + eyeForward * Math.cos(r),
+    ];
+    assert.ok(reconstructedEye.every((coordinate, i) => Math.abs(coordinate - eye[i]) < 1e-9));
+    if (liveYaw !== cal.yaw) assert.notDeepEqual(position, neutral.position);
+  }
+});
 
 function panelView(pose, size = QUEST_MENU_SIZE) {
   const [x, y, z] = pose.position;
@@ -570,6 +856,16 @@ test('the Quest scene stays on the existing virtual navigator and stock assets',
   assert.doesNotMatch(scene, /ViroARScene|ViroXRSceneNavigator|setTracking|setPlacement/);
   assert.match(scene, /ViroGameLoop/);
   assert.match(scene, /ViroGameLoopUtils/);
+  assert.doesNotMatch(scene, /delay:\s*1/);
+  assert.match(
+    scene,
+    /name: applied\.name,\s*loop: applied\.loop,\s*run: true,\s*interruptible: false/
+  );
+  assert.match(scene, /name: clip,\s*loop,\s*run: true,\s*interruptible: true/);
+  assert.match(scene, /scheduleAnimationFrame\(\(\) =>/);
+  assert.doesNotMatch(scene, /interruptible:\s*true,\s*delay/);
+  assert.match(scene, /wrap180\(cal\.yaw - cache\.calYaw\)\) >= 12/);
+  assert.match(scene, /view\.stage === 'countdown'/);
   assert.match(navigator, /passthroughEnabled=\{false\}/);
   assert.doesNotMatch(navigator, /hdrEnabled=\{false\}/);
   assert.match(navigator, /\bhdrEnabled\b/);
@@ -594,4 +890,294 @@ test('the Quest scene stays on the existing virtual navigator and stock assets',
   assert.equal(fs.existsSync(path.join(__dirname, '../modules/quest-menu-texture')), false);
   // The renderer plugin already wires the patched AAR; no extra compositor plugin.
   assert.doesNotMatch(source('app.config.ts'), /QUEST_COMPOSITOR|quest-compositor/);
+});
+
+test('QuestArenaScene mounts immersive before syncRuntimeActive and keeps the three menu layers drawn', () => {
+  const ts = require('typescript');
+  const vm = require('node:vm');
+  const { createQuestRuntime } = require('../src/features/quest-vr/quest-runtime-store.ts');
+  const sessionMod = require('../src/features/quest-vr/quest-arena-session.ts');
+  const compositorMod = require('../src/features/quest-vr/quest-menu-compositor.ts');
+
+  const runtime = createQuestRuntime(fakeClock());
+  runtime.sceneMounted();
+  runtime.vrActivityStateChanged('paused');
+  runtime.vrActivityStateChanged('stopped');
+  runtime.appStateChanged(false);
+  runtime.sceneUnmounted();
+  assert.equal(runtime.getSnapshot().status, 'returned');
+  assert.equal(runtime.getSnapshot().vrActivityState, 'stopped');
+  assert.equal(runtime.getSnapshot().appActive, false);
+
+  const order = [];
+  const sceneMounted = runtime.sceneMounted.bind(runtime);
+  runtime.sceneMounted = () => {
+    order.push('sceneMounted');
+    return sceneMounted();
+  };
+  const readSnapshot = runtime.getSnapshot.bind(runtime);
+  runtime.getSnapshot = () => {
+    const snap = readSnapshot();
+    order.push(`snapshot:${snap.status}:${snap.vrActivityState}:${snap.appActive}`);
+    return snap;
+  };
+
+  const hides = { menu: 0, title: 0, options: 0 };
+  const draws = { menu: 0, title: 0, options: 0 };
+  const replays = { menu: 0, title: 0, options: 0 };
+  const appActiveCalls = [];
+  const sampleHandlers = new Set();
+  let liveGeneration = 0;
+  let compositorCreates = 0;
+  let states = [];
+  let stateIndex = 0;
+  let effects = [];
+  let effectIndex = 0;
+  let refs = [];
+  let refIndex = 0;
+  let memos = [];
+  let memoIndex = 0;
+
+  const trackerSnapshot = {
+    status: 'tracking',
+    message: null,
+    pose: null,
+    raw: null,
+    outOfBounds: false,
+    anchor: null,
+    sampleHz: 72,
+    referenceResets: 0,
+    calibration: { origin: [0, 0, 0], yaw: 0, posture: 'standing', source: 'default', entry: 1 },
+  };
+  const layerNative = (slot) => ({
+    open: () => 1,
+    draw: () => {
+      draws[slot] += 1;
+    },
+    invalidate: () => {},
+    status: () => 1,
+    hide: () => {},
+  });
+  const menuNative = layerNative('menu');
+  const titleNative = {
+    openTitle: () => 1,
+    drawTitle: () => {
+      draws.title += 1;
+    },
+    invalidateTitle: () => {},
+    statusTitle: () => 1,
+    hideTitle: () => {},
+    refSpaceEpoch: () => 0,
+    exitApp: () => {},
+  };
+  const manualClock = {
+    now: () => 0,
+    schedule: () => 0,
+    cancel: () => {},
+  };
+
+  const mocks = {
+    react: {
+      memo: (component) => component,
+      useCallback: (fn) => fn,
+      useState: (initial) => {
+        const idx = stateIndex++;
+        if (!(idx in states)) states[idx] = typeof initial === 'function' ? initial() : initial;
+        return [states[idx], () => {}];
+      },
+      useEffect: (effect) => {
+        const idx = effectIndex++;
+        if (!effects[idx]) effects[idx] = { cleanup: effect() };
+      },
+      useMemo: (fn, deps) => {
+        const idx = memoIndex++;
+        const prev = memos[idx];
+        const changed = !prev || !deps || deps.some((dep, i) => !Object.is(dep, prev.deps[i]));
+        if (changed) memos[idx] = { deps, value: fn() };
+        return memos[idx].value;
+      },
+      useRef: (initial) => {
+        const idx = refIndex++;
+        if (!(idx in refs)) refs[idx] = { current: initial };
+        return refs[idx];
+      },
+      useSyncExternalStore: (_subscribe, get) => get(),
+    },
+    'react/jsx-runtime': {
+      jsx: (type, props, key) => ({ type, props: props ?? {}, key }),
+      jsxs: (type, props, key) => ({ type, props: props ?? {}, key }),
+      Fragment: 'Fragment',
+    },
+    'expo-asset': {
+      Asset: {
+        fromModule: (id) => ({ uri: `file:///${id}`, localUri: `file:///${id}` }),
+      },
+    },
+    '@reactvision/react-viro': new Proxy(
+      { ViroMaterials: { createMaterials: () => {} } },
+      { get: (target, prop) => (prop in target ? target[prop] : String(prop)) }
+    ),
+    '../arena-fighter/arena-controller.ts': require('../src/features/arena-fighter/arena-controller.ts'),
+    '../../../assets/arena/Fight_Arena.glb': 'arena.glb',
+    '../../../assets/arena/Mike_Player1_Blue_Combat_AR.glb': 'blue.glb',
+    '../../../assets/arena/Mike_Player2_RedOrange_Combat_AR.glb': 'red.glb',
+    '../../../assets/arena/quest/quest-blue-body.glb': 'body.glb',
+    '../../../assets/arena/quest/quest-blue-upper-left.glb': 'upper-left.glb',
+    '../../../assets/arena/quest/quest-blue-upper-right.glb': 'upper-right.glb',
+    '../../../assets/arena/quest/quest-blue-forearm-left.glb': 'forearm-left.glb',
+    '../../../assets/arena/quest/quest-blue-forearm-right.glb': 'forearm-right.glb',
+    '../../../assets/arena/quest/quest-blue-hand-left.glb': 'hand-left.glb',
+    '../../../assets/arena/quest/quest-blue-hand-right.glb': 'hand-right.glb',
+    '../../../assets/arena/quest/quest-damage-vignette.png': 'vignette.png',
+    '../../../assets/arena/ui/ArenaNotoSans.ttf': 'sans.ttf',
+    '../../../assets/arena/ui/ArenaNotoSansSemibold.ttf': 'sans-semibold.ttf',
+    '../../../assets/arena/ui/quest-lettering/neo.png': 'neo.png',
+    '../../../assets/arena/ui/quest-lettering/rock.png': 'rock.png',
+    '../../../assets/arena/ui/quest-lettering/robots.png': 'robots.png',
+    '../../../modules/quest-panel/src/index.ts': {
+      questPanelAvailable: () => true,
+      questPanelNative: { ...menuNative, ...titleNative },
+    },
+    '../../../modules/quest-input/src/index.ts': {
+      questRigSyncAvailable: () => false,
+      questInputNative: {
+        openDiagnostics: () => 1,
+        drawDiagnostics: () => {
+          draws.options += 1;
+        },
+        invalidateDiagnostics: () => {},
+        statusDiagnostics: () => 1,
+        hideDiagnostics: () => {},
+        readMovementMode: () => null,
+        writeMovementMode: () => true,
+        readMatchRounds: () => 3,
+        writeMatchRounds: () => {},
+        readFightIndicators: () => true,
+        writeFightIndicators: () => {},
+        setPointersVisible: () => true,
+        triggerHaptic: () => false,
+      },
+    },
+    './quest-first-person-arms.ts': require('../src/features/quest-vr/quest-first-person-arms.ts'),
+    './quest-head-rig.ts': require('../src/features/quest-vr/quest-head-rig.ts'),
+    './quest-head-tracker.ts': {
+      questHeadTracker: {
+        subscribe: () => () => {},
+        getSnapshot: () => trackerSnapshot,
+        setRefSpaceEpochSource: () => {},
+        dispose: () => {},
+        onCameraTransform: () => {},
+        calibrateForSolo: () => {},
+        cyclePosture: () => {},
+        subscribeLive: () => () => {},
+      },
+    },
+    './quest-combat-hud.ts': require('../src/features/quest-vr/quest-combat-hud.ts'),
+    './quest-menu-asset-uri.ts': require('../src/features/quest-vr/quest-menu-asset-uri.ts'),
+    './quest-menu-compositor.ts': {
+      ...compositorMod,
+      createQuestMenuCompositor: (backend, options) => {
+        const slot = ['menu', 'title', 'options'][compositorCreates++] ?? 'extra';
+        const compositor = compositorMod.createQuestMenuCompositor(backend, {
+          ...options,
+          clock: manualClock,
+        });
+        const hide = compositor.hide.bind(compositor);
+        const replay = compositor.replay.bind(compositor);
+        return {
+          ...compositor,
+          hide() {
+            hides[slot] += 1;
+            return hide();
+          },
+          replay() {
+            replays[slot] += 1;
+            return replay();
+          },
+        };
+      },
+    },
+    './quest-menu-input.ts': require('../src/features/quest-vr/quest-menu-input.ts'),
+    './quest-menu-layer.ts': require('../src/features/quest-vr/quest-menu-layer.ts'),
+    './quest-menu-layout.ts': require('../src/features/quest-vr/quest-menu-layout.ts'),
+    './quest-arena-audio.native.ts': { useQuestArenaAudio: () => {} },
+    './quest-tuning.ts': require('../src/features/quest-vr/quest-tuning.ts'),
+    './quest-diagnostics-layout.ts': require('../src/features/quest-vr/quest-diagnostics-layout.ts'),
+    './quest-arena-session.ts': {
+      ...sessionMod,
+      createQuestArenaSession: (...args) => {
+        const session = sessionMod.createQuestArenaSession(...args);
+        const setAppActive = session.setAppActive.bind(session);
+        session.setAppActive = (active) => {
+          appActiveCalls.push(active);
+          return setAppActive(active);
+        };
+        return session;
+      },
+    },
+    './quest-runtime-store.ts': { questRuntime: runtime },
+    './quest-input-visualizer.native.tsx': {
+      createSceneQuestInputSource: () => ({
+        start: () => {},
+        stop: () => {},
+        subscribe: () => () => {},
+        getSnapshot: () => ({ status: 'waiting', latest: null }),
+        onSample: (cb) => {
+          sampleHandlers.add(cb);
+          return () => sampleHandlers.delete(cb);
+        },
+        getLiveState: () => ({ generation: liveGeneration, nowNs: null, latest: null }),
+      }),
+      QuestDiagnosticsPanel: 'QuestDiagnosticsPanel',
+      QuestInputMarkers: 'QuestInputMarkers',
+    },
+  };
+
+  const output = ts.transpileModule(source('src/features/quest-vr/quest-arena-scene.native.tsx'), {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      jsx: ts.JsxEmit.ReactJSX,
+      target: ts.ScriptTarget.ES2022,
+    },
+  }).outputText;
+  const mod = { exports: {} };
+  vm.runInNewContext(output, {
+    module: mod,
+    exports: mod.exports,
+    console,
+    Date,
+    setTimeout,
+    clearTimeout,
+    require: (name) => {
+      if (!(name in mocks)) throw new Error('Missing mock: ' + name);
+      return mocks[name];
+    },
+  });
+
+  mod.exports.default();
+  const mountedAt = order.indexOf('sceneMounted');
+  const snapshotAt = order.findIndex((entry) => entry.startsWith('snapshot:'));
+  assert.ok(mountedAt >= 0 && snapshotAt > mountedAt, order.join(' | '));
+  assert.equal(order[snapshotAt], 'snapshot:immersive:unknown:true');
+  assert.equal(readSnapshot().status, 'immersive');
+  assert.equal(readSnapshot().vrActivityState, 'unknown');
+  assert.equal(readSnapshot().appActive, true);
+  assert.equal(hides.menu, 0);
+  assert.equal(hides.title, 0);
+  assert.equal(hides.options, 0);
+  assert.ok(draws.menu > 0, 'menu compositor drawn');
+  assert.ok(draws.title > 0, 'title compositor drawn');
+  assert.ok(draws.options > 0, 'options compositor drawn');
+  assert.equal(appActiveCalls.includes(false), false);
+
+  liveGeneration = 1;
+  for (const handler of sampleHandlers) handler(null, 'live', undefined);
+  assert.equal(replays.menu, 0);
+  liveGeneration = 2;
+  for (const handler of sampleHandlers) handler(null, 'live', undefined);
+  assert.equal(replays.menu, 1);
+  assert.equal(replays.title, 1);
+  assert.equal(replays.options, 1);
+
+  for (const effect of effects) effect.cleanup?.();
 });

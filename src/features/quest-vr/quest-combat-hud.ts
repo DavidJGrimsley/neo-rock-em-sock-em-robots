@@ -1,10 +1,11 @@
 import { menuFrame, type Calibration, type Vec3 } from './quest-head-rig.ts';
 import type { QuestPanelPose } from './quest-menu-compositor.ts';
 import type { QuestMenuDrawOp, QuestMenuFonts } from './quest-menu-layout.ts';
-import { QUEST_TUNING } from './quest-tuning.ts';
+import type { QuestHudIconKey } from './quest-hud-icons.ts';
+import type { QuestTutorialStepId } from './quest-tutorial.ts';
 
-export const QUEST_COMBAT_HUD_TEXTURE = { widthPx: 1280, heightPx: 360 } as const;
-export const QUEST_COMBAT_HUD_SIZE = { widthM: 1.28, heightM: 0.36 } as const;
+export const QUEST_COMBAT_HUD_TEXTURE = { widthPx: 1600, heightPx: 260 } as const;
+export const QUEST_COMBAT_HUD_SIZE = { widthM: 1.44, heightM: 0.234 } as const;
 export const QUEST_COMBAT_HUD_DISTANCE_M = 2.2;
 export const QUEST_COMBAT_HUD_HEIGHT_M = 0.72;
 
@@ -33,6 +34,7 @@ export type QuestEvadeHudStatus =
   'armed' | 'active' | 'cooldown' | 'recenter-to-rearm' | 'oob' | 'unavailable';
 
 export interface QuestCombatHudState {
+  finisherRemaining?: number;
   stage: string;
   outcome: 'blue' | 'red' | 'draw' | null;
   playerHealth: number;
@@ -60,34 +62,21 @@ export interface QuestCombatHudState {
   incomingAttack: { kind: 'punch' | 'uppercut'; hand: 'L' | 'R' } | null;
   telegraphAttack?: { kind: 'punch' | 'uppercut'; hand: 'L' | 'R'; remaining: number } | null;
   event: QuestCombatHudEvent | null;
-}
-
-const COLORS = {
-  panelBg: '#d9090d16',
-  cardBg: '#e6111827',
-  track: '#ff1e293b',
-  blueFill: '#ff38bdf8',
-  redFill: '#fff97316',
-  goldFill: '#fffacc15',
-  amberFill: '#fff59e0b',
-  greenFill: '#ff22c55e',
-  dangerFill: '#ffef4444',
-  mutedText: '#cbd5e1',
-  paper: '#f8fafc',
-  eventPositive: '#e614532d',
-  eventWarning: '#e678350f',
-  eventDanger: '#e67f1d1d',
-  eventInfo: '#e60c4a6e',
-  eventNeutral: '#cc0f172a',
-  pillBorderBlue: '#ff0284c7',
-  pillBorderAmber: '#ffd97706',
-  pillBorderRed: '#ffdc2626',
-  pillBorderMuted: '#ff334155',
-} as const;
-
-function clamp01(value: number) {
-  if (!Number.isFinite(value)) return 0;
-  return Math.max(0, Math.min(1, value));
+  announcement?: { id: string; key: string } | null;
+  countdown?: number;
+  roundNumber?: number;
+  wins?: { blue: number; red: number };
+  countdownActive?: boolean;
+  playerStaminaExhausted?: boolean;
+  opponentGuardStamina?: number;
+  opponentGuardMaxStamina?: number;
+  opponentStaminaExhausted?: boolean;
+  totalRounds?: 1 | 3 | 5;
+  fightIndicatorsEnabled?: boolean;
+  isTutorial?: boolean;
+  tutorialPrompt?: string | null;
+  tutorialStepLabel?: string | null;
+  tutorialStep?: QuestTutorialStepId | null;
 }
 
 function quantizeStep(deg: number, step = 5) {
@@ -143,364 +132,233 @@ export function questCombatHudPose(
   return { position, yaw, pose };
 }
 
-/**
- * Returns the fixed top-of-view OpenXR VIEW-space pose and physical size for
- * the sticky combat HUD. Independent of opponent bearing, yaw turns, room
- * translation, and Horizon system recenter.
- */
-export function questCombatHudViewPose(): {
-  position: Vec3;
-  rotation: [number, number, number];
-  pose: QuestPanelPose;
-  widthM: number;
-  heightM: number;
-} {
-  const [x, y, z] = QUEST_TUNING.hud.position;
-  const pitchDeg = QUEST_TUNING.hud.pitchDeg;
-  const halfX = (pitchDeg * Math.PI) / 360;
-  return {
-    position: [x, y, z],
-    rotation: [pitchDeg, 0, 0],
-    pose: [x, y, z, Math.sin(halfX), 0, 0, Math.cos(halfX)],
-    widthM: QUEST_TUNING.hud.widthM,
-    heightM: QUEST_TUNING.hud.heightM,
-  };
+export function questCombatHudViewPose(heightM: number = QUEST_COMBAT_HUD_SIZE.heightM) {
+  const pitchDeg = 16;
+  const pitch = (pitchDeg * Math.PI) / 180;
+  const shift = -(heightM - QUEST_COMBAT_HUD_SIZE.heightM) / 2;
+  const position: Vec3 = [0, 0.56 + shift * Math.cos(pitch), -1.8 + shift * Math.sin(pitch)];
+  const rotation: [number, number, number] = [pitchDeg, 0, 0];
+  const pose: QuestPanelPose = [...position, Math.sin(pitch / 2), 0, 0, Math.cos(pitch / 2)];
+  return { position, rotation, pose, widthM: QUEST_COMBAT_HUD_SIZE.widthM, heightM };
 }
 
-function guardLabel(hud: QuestCombatHudState) {
-  if (hud.playerGuardState === 'holding') return 'GUARD ACTIVE';
-  if (hud.playerGuardState === 'raising') return 'RAISING GUARD';
-  if (hud.playerGuardState === 'exhausted') return 'DROP HANDS TO RESET';
-  if (hud.playerGuardState === 'lowering') return 'DROPPING GUARD';
-  return 'GUARD READY';
+export function questCombatHudCueViewPose() {
+  return questCombatHudViewPose(0.972);
 }
 
-function evadeBanner(hud: QuestCombatHudState): { text: string; bg: string } {
-  switch (hud.evadeStatus) {
-    case 'active': {
-      const kind = hud.evadeKind === 'weave' ? 'WEAVE' : 'DUCK';
-      return {
-        text: `EVADING (${kind}) ${hud.evadeRemaining.toFixed(1)}s`,
-        bg: COLORS.pillBorderBlue,
-      };
-    }
-    case 'cooldown':
-      return {
-        text: `DODGE COOLDOWN ${hud.evadeCooldownRemaining.toFixed(1)}s`,
-        bg: COLORS.pillBorderAmber,
-      };
-    case 'recenter-to-rearm':
-      return {
-        text: 'DODGE EXPIRED — STAND & RE-DIP',
-        bg: COLORS.pillBorderAmber,
-      };
-    case 'oob':
-      return {
-        text: 'STEP BACK TO RING CENTER',
-        bg: COLORS.pillBorderRed,
-      };
-    case 'unavailable':
-      return { text: 'DODGE UNAVAILABLE', bg: COLORS.pillBorderMuted };
-    case 'armed':
-    default:
-      return { text: 'DODGE READY (DUCK OR LEAN)', bg: COLORS.pillBorderMuted };
+export function questAnnouncementText(hud: QuestCombatHudState): string | null {
+  if (hud.finisherRemaining && hud.finisherRemaining <= 3) return 'Finish with uppercut';
+  const key = hud.announcement?.key;
+  if (
+    (hud.stage === 'intermission' || hud.stage === 'finished' || key === 'result') &&
+    hud.outcome
+  ) {
+    if (hud.outcome === 'red') return 'You Lost';
+    if (hud.outcome === 'draw') return 'Draw';
+    const score = (value: number | undefined) => Math.max(0, Math.min(3, Math.round(value ?? 0)));
+    return `You Win ${score(hud.wins?.blue)}-${score(hud.wins?.red)}`;
   }
+  if (key && /^round[1-5]$/.test(key)) return `Round ${key.slice(5)}`;
+  if (key === 'ready') return 'Ready';
+  if (key === 'fight') return 'Fight!';
+  if (hud.countdownActive && hud.roundNumber)
+    return `Round ${Math.max(1, Math.min(5, Math.round(hud.roundNumber)))}`;
+  return null;
 }
 
-function bannerSpec(hud: QuestCombatHudState): { text: string; bg: string } {
-  if (hud.stage === 'finished') {
-    if (hud.outcome === 'blue') {
-      return { text: 'VICTORY! KNOCKOUT WIN — SELECT READY FOR REMATCH', bg: COLORS.eventPositive };
-    }
-    if (hud.outcome === 'red') {
-      return { text: 'DEFEAT — SELECT READY FOR REMATCH', bg: COLORS.eventDanger };
-    }
-    return { text: 'DRAW — SELECT READY FOR REMATCH', bg: COLORS.eventInfo };
-  }
-  if (hud.stage === 'presenting') {
-    if (hud.opponentHealth <= 0 && hud.playerHealth > 0) {
-      return { text: 'KNOCKOUT! FINISHER LANDED!', bg: COLORS.eventPositive };
-    }
-    if (hud.playerHealth <= 0 && hud.opponentHealth > 0) {
-      return { text: 'KNOCKED OUT!', bg: COLORS.eventDanger };
-    }
-    return { text: 'DOUBLE KNOCKDOWN!', bg: COLORS.eventInfo };
-  }
-  if (hud.stage === 'intermission') {
-    if (hud.outcome === 'blue') {
-      return { text: 'ROUND WON! PREPARE FOR NEXT ROUND', bg: COLORS.eventPositive };
-    }
-    if (hud.outcome === 'red') {
-      return { text: 'ROUND LOST — PREPARE FOR NEXT ROUND', bg: COLORS.eventWarning };
-    }
-    return { text: 'ROUND OVER — PREPARE FOR NEXT ROUND', bg: COLORS.eventInfo };
-  }
-  if (hud.stage === 'countdown') {
-    return {
-      text: 'GET READY — RAISE HANDS TO BLOCK WHEN ROUND STARTS',
-      bg: COLORS.eventInfo,
-    };
-  }
-  if (hud.stage === 'paused') {
-    return { text: 'MATCH PAUSED — SELECT RESUME', bg: COLORS.eventWarning };
-  }
-  if (hud.event) {
-    const bg =
-      hud.event.tone === 'positive'
-        ? COLORS.eventPositive
-        : hud.event.tone === 'warning'
-          ? COLORS.eventWarning
-          : hud.event.tone === 'danger'
-            ? COLORS.eventDanger
-            : COLORS.eventInfo;
-    return { text: hud.event.label, bg };
-  }
-  if (hud.incomingAttack) {
-    const atk = hud.incomingAttack.kind === 'uppercut' ? 'UPPERCUT' : 'PUNCH';
-    const advice =
-      hud.incomingAttack.kind === 'uppercut'
-        ? 'STEP BACK OR MOVE SIDEWAYS!'
-        : 'RAISE BOTH HANDS TO BLOCK OR DUCK/WEAVE!';
-    return {
-      text: `INCOMING ${atk} (${hud.incomingAttack.hand}) — ${advice}`,
-      bg: COLORS.eventDanger,
-    };
-  }
-  if (hud.telegraphAttack) {
-    const atk = hud.telegraphAttack.kind === 'uppercut' ? 'UPPERCUT' : 'STRIKE';
-    const advice =
-      hud.telegraphAttack.kind === 'uppercut' ? 'MOVE OUT OF REACH!' : 'GUARD OR DODGE!';
-    return {
-      text: `RED WINDUP: ${atk} (${hud.telegraphAttack.hand}) — ${advice}`,
-      bg: COLORS.eventWarning,
-    };
-  }
-  if ((hud.dodgeCounterRemaining ?? 0) > 0) {
-    return {
-      text: `COUNTER OPENING (${hud.dodgeCounterRemaining!.toFixed(1)}s) — STRIKE NOW FOR BONUS DAMAGE!`,
-      bg: COLORS.eventPositive,
-    };
-  }
-  if (hud.playerUppercutReady) {
-    return {
-      text: `UPPERCUT READY (${hud.playerUppercutWindowRemaining.toFixed(1)}s) — SWING STRAIGHT UP!`,
-      bg: COLORS.eventPositive,
-    };
-  }
-  if (!hud.inPunchRange) {
-    return {
-      text: 'OUT OF RANGE — USE LEFT STICK TO STEP CLOSER',
-      bg: COLORS.eventNeutral,
-    };
-  }
-  return {
-    text: 'IN RANGE — THROW PUNCHES • RAISE BOTH HANDS TO BLOCK • DUCK/WEAVE',
-    bg: COLORS.eventNeutral,
-  };
-}
-
-/**
- * Builds an OpenXR QuestPanel draw spec for the immersive combat HUD.
- * Stays compact (< 40 ops vs 160 op cap) with high contrast and transparent framing.
- */
-export function buildQuestCombatHud(hud: QuestCombatHudState, fonts: QuestMenuFonts = {}) {
-  const { widthPx, heightPx } = QUEST_COMBAT_HUD_TEXTURE;
-  const bodyFont = fonts.body ?? '';
-  const boldFont = fonts.button ?? fonts.body ?? '';
-
+export function buildQuestCombatHud(
+  hud: QuestCombatHudState,
+  fonts: QuestMenuFonts = {},
+  art: {
+    cueUri?: string | null;
+    cueAspect?: number | null;
+    icons?: Partial<Record<QuestHudIconKey, string | null>>;
+  } = {}
+) {
+  const widthPx = 1600;
+  const showFightIndicators = Boolean(hud.isTutorial || hud.fightIndicatorsEnabled);
+  const cardHeightPx = showFightIndicators ? 480 : 260;
+  const cueText = questAnnouncementText(hud);
+  const heightPx = cueText !== null ? 1080 : cardHeightPx;
+  const heightM = cueText !== null ? 0.972 : showFightIndicators ? 0.432 : 0.234;
   const ops: QuestMenuDrawOp[] = [];
-  const pushRect = (
-    x: number,
-    y: number,
-    width: number,
-    height: number,
-    color: string,
-    radius = 12
-  ) => ops.push({ op: 'roundRect', x, y, width, height, radius, color });
-  const pushText = (
-    text: string,
+  const rect = (x: number, y: number, width: number, height: number, color: string, radius = 8) =>
+    ops.push({ op: 'roundRect', x, y, width, height, color, radius });
+  const text = (
+    label: string,
     x: number,
     y: number,
     size: number,
-    color: string,
-    opts: { align?: 'left' | 'center'; bold?: boolean; maxWidth?: number; font?: string } = {}
+    color = '#f8fafc',
+    maxWidth = 700
   ) =>
     ops.push({
       op: 'text',
-      text,
+      text: label,
       x,
       y,
       size,
       color,
-      align: opts.align ?? 'left',
-      bold: opts.bold ?? false,
-      maxWidth: opts.maxWidth ?? widthPx,
-      font: opts.font ?? (opts.bold ? boldFont : bodyFont),
-    });
-
-  // Outer transparent shell.
-  pushRect(0, 0, widthPx, heightPx, COLORS.panelBg, 28);
-
-  // Player (Blue) panel — left.
-  pushRect(16, 16, 520, 142, COLORS.cardBg, 18);
-  const playerPct = clamp01(hud.playerHealth / Math.max(1, hud.playerMaxHealth));
-  const staminaPct = clamp01(hud.playerGuardStamina / Math.max(1, hud.playerGuardMaxStamina));
-  pushText('YOU (BLUE)', 34, 26, 26, COLORS.blueFill, { bold: true, maxWidth: 260 });
-  pushText(`${Math.ceil(hud.playerHealth)} / ${hud.playerMaxHealth}`, 420, 26, 26, COLORS.paper, {
-    align: 'center',
-    bold: true,
-    maxWidth: 160,
-  });
-  pushRect(34, 62, 484, 24, COLORS.track, 10);
-  if (playerPct > 0) {
-    pushRect(
-      34,
-      62,
-      Math.max(16, Math.round(484 * playerPct)),
-      24,
-      playerPct > 0.25 ? COLORS.blueFill : COLORS.dangerFill,
-      10
-    );
-  }
-  pushText(
-    `GUARD ${Math.round(staminaPct * 100)}% • ${guardLabel(hud)}`,
-    34,
-    96,
-    20,
-    COLORS.mutedText,
-    {
-      bold: true,
-      maxWidth: 484,
-    }
-  );
-  pushRect(34, 126, 484, 18, COLORS.track, 8);
-  if (staminaPct > 0) {
-    const staminaColor =
-      hud.playerGuardState === 'exhausted'
-        ? COLORS.dangerFill
-        : hud.playerGuardState === 'holding'
-          ? COLORS.greenFill
-          : COLORS.amberFill;
-    pushRect(34, 126, Math.max(12, Math.round(484 * staminaPct)), 18, staminaColor, 8);
-  }
-
-  // Center Uppercut & Range card.
-  pushRect(550, 16, 180, 142, COLORS.cardBg, 18);
-  pushText(
-    hud.inPunchRange ? 'IN RANGE' : 'STEP CLOSER',
-    640,
-    28,
-    22,
-    hud.inPunchRange ? COLORS.greenFill : COLORS.amberFill,
-    { align: 'center', bold: true, maxWidth: 164 }
-  );
-  pushText(
-    hud.playerUppercutReady ? 'UPPERCUT' : 'STREAK',
-    640,
-    64,
-    20,
-    hud.playerUppercutReady ? COLORS.goldFill : COLORS.mutedText,
-    { align: 'center', bold: true, maxWidth: 164 }
-  );
-  const pipY = 98;
-  for (let i = 0; i < 3; i++) {
-    const filled = hud.playerUppercutReady || i < hud.playerPunchProgress;
-    pushRect(
-      582 + i * 42,
-      pipY,
-      32,
-      18,
-      filled ? (hud.playerUppercutReady ? COLORS.goldFill : COLORS.blueFill) : COLORS.track,
-      6
-    );
-  }
-  pushText(
-    hud.playerUppercutReady ? 'READY!' : `${hud.playerPunchProgress} / 3 HITS`,
-    640,
-    124,
-    22,
-    hud.playerUppercutReady ? COLORS.goldFill : COLORS.paper,
-    { align: 'center', bold: true, maxWidth: 164 }
-  );
-
-  // Opponent (Red Mike) panel — right.
-  pushRect(744, 16, 520, 142, COLORS.cardBg, 18);
-  const oppPct = clamp01(hud.opponentHealth / Math.max(1, hud.opponentMaxHealth));
-  pushText('RED MIKE (CPU)', 762, 26, 26, COLORS.redFill, { bold: true, maxWidth: 300 });
-  pushText(
-    `${Math.ceil(hud.opponentHealth)} / ${hud.opponentMaxHealth}`,
-    1168,
-    26,
-    26,
-    COLORS.paper,
-    {
       align: 'center',
       bold: true,
-      maxWidth: 160,
-    }
+      maxWidth,
+      font: fonts.button ?? fonts.body ?? '',
+    });
+  const ratio = (value: number, max: number) =>
+    Number.isFinite(value / max) ? Math.max(0, Math.min(1, value / max)) : 0;
+  const bar = (x: number, y: number, h: number, pct: number, fill: string, track = '#ff1e293b') => {
+    rect(x, y, 562, h, track);
+    if (pct > 0) rect(x, y, 562 * pct, h, fill);
+  };
+  const icon = (key: QuestHudIconKey, x: number, y: number, size: number, color: string) => {
+    const uri = art.icons?.[key];
+    if (uri) ops.push({ op: 'image', uri, x, y, width: size, height: size });
+    else rect(x, y, size, size, color);
+  };
+  const gray = '#ff64748b';
+  const green = '#ff22c55e';
+  const orange = '#fff97316';
+  const red = '#ffef4444';
+  const blue = '#ff38bdf8';
+  const purple = '#ffa855f7';
+  rect(0, 0, widthPx, cardHeightPx, '#d9090d16', 28);
+  rect(20, 18, 610, 224, '#e6111827', 18);
+  rect(646, 18, 308, 224, '#e6111827', 18);
+  rect(970, 18, 610, 224, '#e6111827', 18);
+  text('You', 325, 27, 32, blue, 562);
+  text('CPU', 1275, 27, 32, red, 562);
+  text(
+    `Round ${Math.max(1, Math.min(5, Math.round(hud.roundNumber ?? 1)))}`,
+    800,
+    27,
+    32,
+    '#f8fafc',
+    280
   );
-  pushRect(762, 62, 484, 24, COLORS.track, 10);
-  if (oppPct > 0) {
-    pushRect(762, 62, Math.max(16, Math.round(484 * oppPct)), 24, COLORS.redFill, 10);
+  bar(44, 72, 34, ratio(hud.playerHealth, hud.playerMaxHealth), blue);
+  bar(994, 72, 34, ratio(hud.opponentHealth, hud.opponentMaxHealth), red);
+  const exhausted = Boolean(hud.playerStaminaExhausted || hud.playerGuardState === 'exhausted');
+  bar(
+    44,
+    118,
+    24,
+    ratio(hud.playerGuardStamina, hud.playerGuardMaxStamina),
+    exhausted ? orange : green,
+    exhausted ? '#55f97316' : '#5522c55e'
+  );
+  const cpuExhausted = Boolean(hud.opponentStaminaExhausted);
+  bar(
+    994,
+    118,
+    24,
+    ratio(hud.opponentGuardStamina ?? 0, hud.opponentGuardMaxStamina ?? 1),
+    cpuExhausted ? orange : green,
+    cpuExhausted ? '#55f97316' : '#5522c55e'
+  );
+  icon(
+    hud.inPunchRange ? 'punchGreen' : 'punchGray',
+    136,
+    162,
+    48,
+    hud.inPunchRange ? green : gray
+  );
+  icon(
+    hud.playerUppercutReady ? 'uppercutRed' : 'uppercutGray',
+    303,
+    152,
+    44,
+    hud.playerUppercutReady ? red : gray
+  );
+  for (let i = 0; i < 3; i++)
+    rect(
+      281 + i * 32,
+      204,
+      24,
+      14,
+      hud.playerUppercutReady || i < hud.playerPunchProgress ? red : gray,
+      3
+    );
+  const guarded = hud.playerGuardState === 'holding' || hud.playerGuardState === 'raising';
+  icon(guarded ? 'shieldPurple' : 'shieldGray', 466, 162, 48, guarded ? purple : gray);
+  rect(799, 96, 2, 116, '#ff475569', 0);
+  text('You', 722, 87, 23, blue, 140);
+  text('CPU', 876, 87, 23, red, 140);
+  const rounds = hud.totalRounds ?? 3;
+  for (const [center, wins, color] of [
+    [722, hud.wins?.blue ?? 0, blue],
+    [876, hud.wins?.red ?? 0, red],
+  ] as const) {
+    for (let i = 0; i < rounds; i++) {
+      const top = rounds === 5 && i < 2;
+      const count = rounds === 5 ? (top ? 2 : 3) : rounds;
+      const index = rounds === 5 && !top ? i - 2 : i;
+      const x = center - (count * 24 + (count - 1) * 10) / 2 + index * 34;
+      rect(x, rounds === 5 ? (top ? 136 : 170) : 154, 24, 24, i < wins ? color : '#ff334155', 3);
+    }
   }
-  const oppStatus = hud.incomingAttack
-    ? `SWINGING ${hud.incomingAttack.kind.toUpperCase()} (${hud.incomingAttack.hand})`
-    : hud.opponentGuardState === 'holding'
-      ? 'CPU GUARDING'
-      : hud.opponentGuardState === 'exhausted' || hud.opponentMode === 'guard-break'
-        ? 'CPU GUARD BROKEN!'
-        : hud.opponentMode === 'hit' ||
-            hud.opponentMode === 'launch' ||
-            hud.opponentMode === 'settling'
-          ? 'STAGGERED!'
-          : 'CPU READY';
-  pushText(oppStatus, 762, 104, 22, hud.incomingAttack ? COLORS.goldFill : COLORS.mutedText, {
-    bold: true,
-    maxWidth: 484,
-  });
-
-  // Action & Combat Event Banner.
-  const banner = bannerSpec(hud);
-  pushRect(16, 174, widthPx - 32, 86, banner.bg, 16);
-  pushText(banner.text, widthPx / 2, 198, 30, COLORS.paper, {
-    align: 'center',
-    bold: true,
-    maxWidth: widthPx - 72,
-  });
-
-  // Bottom Dodge & Controls Defense Strip.
-  const evade = evadeBanner(hud);
-  pushRect(16, 276, 610, 68, evade.bg, 14);
-  pushText(evade.text, 321, 294, 24, COLORS.paper, {
-    align: 'center',
-    bold: true,
-    maxWidth: 580,
-  });
-
-  const guardBg =
-    hud.playerGuardState === 'holding' || hud.playerGuardState === 'raising'
-      ? COLORS.greenFill
-      : hud.playerGuardState === 'exhausted' || hud.playerMode === 'guard-break'
-        ? COLORS.pillBorderRed
-        : COLORS.pillBorderMuted;
-  pushRect(642, 276, 622, 68, guardBg, 14);
-  const blockText =
-    hud.playerGuardState === 'holding'
-      ? 'BLOCK ACTIVE (BOTH HANDS AT CHIN/CHEST)'
-      : hud.playerGuardState === 'exhausted'
-        ? 'GUARD BROKEN — LOWER HANDS TO RECOVER'
-        : 'RAISE BOTH HANDS TO BLOCK • L-STICK MOVE • A DASH';
-  pushText(blockText, 953, 294, 22, COLORS.paper, {
-    align: 'center',
-    bold: true,
-    maxWidth: 590,
-  });
-
+  if (showFightIndicators) {
+    rect(20, 272, 1560, 92, '#cc0f172a', 16);
+    const tutorial = [hud.tutorialStepLabel, hud.tutorialPrompt].filter(Boolean).join(' \u2022 ');
+    const cue =
+      hud.isTutorial && tutorial
+        ? tutorial
+        : hud.incomingAttack
+          ? 'INCOMING ATTACK'
+          : hud.telegraphAttack
+            ? 'WATCH THE WINDUP'
+            : hud.playerUppercutReady
+              ? 'UPPERCUT READY'
+              : hud.inPunchRange
+                ? 'IN RANGE'
+                : 'STEP CLOSER';
+    text(cue, 800, 300, 28, '#f8fafc', 1500);
+    rect(20, 380, 770, 82, '#ff334155', 14);
+    rect(810, 380, 770, 82, '#ff334155', 14);
+    const dodge =
+      hud.evadeStatus === 'active'
+        ? 'EVADING'
+        : hud.evadeStatus === 'cooldown'
+          ? 'DODGE COOLDOWN'
+          : hud.evadeStatus === 'oob'
+            ? 'RETURN TO CENTER'
+            : hud.evadeStatus === 'recenter-to-rearm'
+              ? 'RESET DODGE'
+              : hud.evadeStatus === 'unavailable'
+                ? 'DODGE UNAVAILABLE'
+                : 'DODGE READY';
+    text(dodge, 405, 405, 26, '#f8fafc', 730);
+    text(
+      exhausted ? 'STAMINA RECHARGING' : guarded ? 'GUARD UP' : 'DASH READY (A)',
+      1195,
+      405,
+      26,
+      '#f8fafc',
+      730
+    );
+  }
+  if (cueText !== null) {
+    const top = cardHeightPx;
+    if (art.cueUri) {
+      const aspect = art.cueAspect && art.cueAspect > 0 ? art.cueAspect : 4;
+      const h = Math.min(heightPx - top - 48, (widthPx - 80) / aspect);
+      const w = h * aspect;
+      ops.push({
+        op: 'image',
+        uri: art.cueUri,
+        x: (widthPx - w) / 2,
+        y: top + (heightPx - top - h) / 2,
+        width: w,
+        height: h,
+        text: cueText,
+      });
+    } else text(cueText, 800, top + (heightPx - top) / 2 - 48, 96, '#f8fafc', 1500);
+  }
   return {
     widthPx,
     heightPx,
     widthM: QUEST_COMBAT_HUD_SIZE.widthM,
-    heightM: QUEST_COMBAT_HUD_SIZE.heightM,
+    heightM,
+    expanded: cueText !== null,
     ops,
   };
 }

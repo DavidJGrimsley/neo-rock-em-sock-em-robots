@@ -15,6 +15,7 @@ import {
   type RigAnchor,
   type Vec3,
 } from './quest-head-rig.ts';
+import { QUEST_HEAD_SAMPLE_STALE_MS } from './quest-locomotion.ts';
 import { questRuntime } from './quest-runtime-store.ts';
 
 const SAMPLE_BUFFER_CAPACITY = 64;
@@ -106,6 +107,9 @@ export function createQuestHeadTracker(deps: {
   let jumpCooldown = 0;
   let referenceResets = 0;
   let lastValidYaw: number | null = null;
+  // The camera callback that first observes a new refSpaceEpoch still carries the
+  // pre-recenter LOCAL sample. Anchor on the next fresh sample in that epoch.
+  let pendingEpochRecenter = false;
 
   let snapshot: QuestHeadTrackerSnapshot = buildSnapshot();
 
@@ -119,7 +123,7 @@ export function createQuestHeadTracker(deps: {
       sample: latestSample,
       calibration,
       status,
-      recentering: pendingJump !== null,
+      recentering: pendingJump !== null || pendingEpochRecenter,
       referenceResets,
       lastValidYaw,
       refEpoch: hasRefSource ? lastRefSpaceEpoch : null,
@@ -193,8 +197,15 @@ export function createQuestHeadTracker(deps: {
   // content already follows LOCAL at DEFAULT_CALIBRATION; calibrated Solo rigs
   // re-anchor at the wearer's current eye pose in the new LOCAL frame.
   function acceptSystemRecenter(sample: HeadSample, reason: 'openxr-event' | 'sample-jump') {
+    // Pre-Solo menus follow LOCAL at the default calibration. Do not bake a combat
+    // origin, but still count the recenter so onCameraTransform emits 'recenter'.
     if (calibration.source === 'default' || calibratedEntry === null) {
-      log(`system recenter noted reason=${reason} action=none default-frame-follows-local`);
+      referenceResets += 1;
+      const notedYaw = yawFromForward(sample.forward);
+      if (notedYaw !== null) lastValidYaw = notedYaw;
+      log(
+        `system recenter noted reason=${reason} action=menu-recenter-only default-frame-follows-local`
+      );
       return;
     }
     const yaw = yawFromForward(sample.forward);
@@ -310,13 +321,22 @@ export function createQuestHeadTracker(deps: {
       lastRefSpaceEpoch = epoch;
       pendingJump = null;
       jumpCooldown = 0;
-      acceptSystemRecenter(sample, 'openxr-event');
+      pendingEpochRecenter = true;
+    } else if (pendingEpochRecenter) {
+      if (yawFromForward(sample.forward) !== null) {
+        pendingEpochRecenter = false;
+        acceptSystemRecenter(sample, 'openxr-event');
+      }
     } else {
       trackReferenceFrame(previous, sample);
     }
 
     emitLive(
-      referenceResets !== prevResets ? 'recenter' : pendingJump !== null ? 'jump-pending' : 'sample'
+      referenceResets !== prevResets
+        ? 'recenter'
+        : pendingJump !== null || pendingEpochRecenter
+          ? 'jump-pending'
+          : 'sample'
     );
     schedulePublish(t);
   };
@@ -399,6 +419,43 @@ export function createQuestHeadTracker(deps: {
     return nextPosture;
   }
 
+  function reanchorForRound(nextAnchor: RigAnchor): boolean {
+    if (pendingEpochRecenter) return false;
+    if (
+      !latestSample ||
+      !Number.isFinite(latestSample.t) ||
+      !Number.isFinite(nextAnchor.x) ||
+      !Number.isFinite(nextAnchor.z) ||
+      !Number.isFinite(nextAnchor.yaw)
+    ) {
+      return false;
+    }
+    const now = deps.now();
+    const age = now - latestSample.t;
+    if (!Number.isFinite(now) || age < 0 || age > QUEST_HEAD_SAMPLE_STALE_MS) return false;
+    const yaw = yawFromForward(latestSample.forward);
+    if (yaw === null) return false;
+
+    calibration = {
+      ...calibration,
+      origin: [...latestSample.position],
+      yaw,
+    };
+    anchor = { x: nextAnchor.x, z: nextAnchor.z, yaw: nextAnchor.yaw };
+    calibrationVersion += 1;
+    pendingJump = null;
+    jumpCooldown = 0;
+    lastValidYaw = yaw;
+    status = 'ready';
+    message = null;
+    log(
+      `round reanchor origin=${fmt(calibration.origin)} yaw=${calibration.yaw.toFixed(1)} anchor=${nextAnchor.x.toFixed(3)},${nextAnchor.z.toFixed(3)}@${nextAnchor.yaw.toFixed(1)}`
+    );
+    publishNow();
+    emitLive('calibrate');
+    return true;
+  }
+
   function applyTurnDelta(deltaYawDeg: number): Calibration {
     if (!Number.isFinite(deltaYawDeg) || deltaYawDeg === 0) return calibration;
     calibration = applyYawTurnToCalibration(calibration, latestSample?.position, deltaYawDeg);
@@ -420,6 +477,7 @@ export function createQuestHeadTracker(deps: {
     lastRefSpaceEpoch = null;
     pendingJump = null;
     jumpCooldown = 0;
+    pendingEpochRecenter = false;
     referenceResets = 0;
     lastValidYaw = null;
     calibrationVersion += 1;
@@ -463,6 +521,7 @@ export function createQuestHeadTracker(deps: {
     getLiveHeadState,
     onCameraTransform,
     calibrateForSolo,
+    reanchorForRound,
     cyclePosture,
     applyTurnDelta,
     setRefSpaceEpochSource,

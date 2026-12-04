@@ -67,6 +67,7 @@ export function contactBoxes(pose: ContactPose): Box[] {
   if (!clip) throw new Error(`Missing collision pose: ${pose.clip}`);
   const loops = [
     'IdleAggro',
+    'HitFrontDazed',
     'WalkForward',
     'WalkBackward',
     'StrafeLeft',
@@ -124,6 +125,38 @@ function poseBetween(a: ContactPose, b: ContactPose, t: number): ContactPose {
     elapsed: same ? a.elapsed + (b.elapsed - a.elapsed) * t : b.elapsed * t,
   };
 }
+function sweepGloveAgainstDefender(
+  a0: Box,
+  a1: Box,
+  b0: Box[],
+  b1: Box[],
+  tolerance: number
+): { x: number; y: number; z: number } | null {
+  for (let j = 0; j < b1.length; j++) {
+    if (data.groups[j].startsWith('glove_')) continue;
+    const initial = sub(a0.center, b0[j].center),
+      delta = sub(sub(a1.center, b1[j].center), initial);
+    const denom = dot(delta, delta),
+      t = denom > 0 ? Math.max(0, Math.min(1, -dot(initial, delta) / denom)) : 0;
+    const radius =
+      Math.max(Math.hypot(...a0.half), Math.hypot(...a1.half)) +
+      Math.max(Math.hypot(...b0[j].half), Math.hypot(...b1[j].half)) +
+      tolerance;
+    if (Math.hypot(...initial.map((v, k) => v + delta[k] * t)) > radius) continue;
+    const hit = sweep(a0, a1, b0[j], b1[j], tolerance);
+    if (hit !== null) {
+      const glove = a0.center.map((v, k) => v + (a1.center[k] - v) * hit),
+        body = b0[j].center.map((v, k) => v + (b1[j].center[k] - v) * hit);
+      return {
+        x: (glove[0] + body[0]) / 2,
+        y: (glove[1] + body[1]) / 2,
+        z: (glove[2] + body[2]) / 2,
+      };
+    }
+  }
+  return null;
+}
+
 /** Glove/body sweeps never use an opponent-center reach or cone as a damage veto.
  * Slices follow a global 240 Hz attack clock, independent of the display rate.
  */
@@ -158,31 +191,51 @@ export function sweptContact(
       a1 = indices.map((index) => actor[index]),
       b1 = contactBoxes(bp);
     // Volume-derived broad phase, including both endpoints of each relative sweep.
-    for (let g = 0; g < a1.length; g++)
-      for (let j = 0; j < b1.length; j++) {
-        if (data.groups[j].startsWith('glove_')) continue;
-        const initial = sub(a0[g].center, b0[j].center),
-          delta = sub(sub(a1[g].center, b1[j].center), initial);
-        const denom = dot(delta, delta),
-          t = denom > 0 ? Math.max(0, Math.min(1, -dot(initial, delta) / denom)) : 0;
-        const radius =
-          Math.max(Math.hypot(...a0[g].half), Math.hypot(...a1[g].half)) +
-          Math.max(Math.hypot(...b0[j].half), Math.hypot(...b1[j].half)) +
-          tolerance;
-        if (Math.hypot(...initial.map((v, k) => v + delta[k] * t)) > radius) continue;
-        const hit = sweep(a0[g], a1[g], b0[j], b1[j], tolerance);
-        if (hit !== null) {
-          const glove = a0[g].center.map((v, k) => v + (a1[g].center[k] - v) * hit),
-            body = b0[j].center.map((v, k) => v + (b1[j].center[k] - v) * hit);
-          return {
-            x: (glove[0] + body[0]) / 2,
-            y: (glove[1] + body[1]) / 2,
-            z: (glove[2] + body[2]) / 2,
-          };
-        }
-      }
+    for (let g = 0; g < a1.length; g++) {
+      const point = sweepGloveAgainstDefender(a0[g], a1[g], b0, b1, tolerance);
+      if (point) return point;
+    }
     a0 = a1;
     b0 = b1;
+  }
+  return null;
+}
+
+const IDENTITY_AXES: [Vec, Vec, Vec] = [
+  [1, 0, 0],
+  [0, 1, 0],
+  [0, 0, 1],
+];
+
+/** Sweeps a tracked physical glove trajectory [fromPos..toPos] in arena space against defender body boxes. */
+export function sweptPointContact(
+  fromPos: Vec,
+  toPos: Vec,
+  defenderBefore: ContactPose,
+  defenderAfter: ContactPose,
+  gloveHalf: Vec,
+  tolerance = data.toleranceMeters
+): { x: number; y: number; z: number } | null {
+  const b0 = contactBoxes(defenderBefore);
+  const b1 = contactBoxes(defenderAfter);
+  const dist = Math.hypot(toPos[0] - fromPos[0], toPos[1] - fromPos[1], toPos[2] - fromPos[2]);
+  const steps = Math.min(8, Math.max(1, Math.ceil(dist / 0.012)));
+  let prevCenter = fromPos;
+  let prevDef = b0;
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    const nextCenter: Vec = [
+      fromPos[0] + (toPos[0] - fromPos[0]) * t,
+      fromPos[1] + (toPos[1] - fromPos[1]) * t,
+      fromPos[2] + (toPos[2] - fromPos[2]) * t,
+    ];
+    const nextDef = steps === 1 ? b1 : contactBoxes(poseBetween(defenderBefore, defenderAfter, t));
+    const a0: Box = { center: prevCenter, half: gloveHalf, axes: IDENTITY_AXES };
+    const a1: Box = { center: nextCenter, half: gloveHalf, axes: IDENTITY_AXES };
+    const point = sweepGloveAgainstDefender(a0, a1, prevDef, nextDef, tolerance);
+    if (point) return point;
+    prevCenter = nextCenter;
+    prevDef = nextDef;
   }
   return null;
 }

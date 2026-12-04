@@ -38,6 +38,12 @@ export interface QuestGestureThresholds {
   startSpeedMps: number;
   settleSpeedMps: number;
   peakReversalM?: number;
+  /** Live punch settle. Absent on the provisional corpus, which keeps the legacy gate. */
+  punchFastForwardMps?: number;
+  punchFastCaptures?: number;
+  punchReleaseSpeedMps?: number;
+  punchReleaseReversalM?: number;
+  punchTravelHoldNs?: number;
   discontinuityM: number;
   maxCaptureGapNs: number;
   maxSampleAgeNs: number;
@@ -82,15 +88,22 @@ export const PROVISIONAL_QUEST_GESTURE_THRESHOLDS: QuestGestureThresholds = {
 /** Responsive Quest headset combat thresholds used by live play sessions. */
 export const QUEST_COMBAT_GESTURE_THRESHOLDS: QuestGestureThresholds = {
   ...PROVISIONAL_QUEST_GESTURE_THRESHOLDS,
-  punchForwardM: 0.16,
+  punchForwardM: 0.12,
   punchMaxUpRatio: 0.6,
   punchMaxLateralM: 0.28,
-  uppercutUpM: 0.12,
-  uppercutMinUpRatio: 1.0,
-  uppercutMaxLateralM: 0.22,
-  startSpeedMps: 0.45,
+  // A headset uppercut scoops forward as it rises. 0.08 m and 0.6x forward
+  // accept that arc. Two upward-dominant samples can still win below the ratio.
+  uppercutUpM: 0.08,
+  uppercutMinUpRatio: 0.6,
+  uppercutMaxLateralM: 0.3,
+  startSpeedMps: 0.4,
   settleSpeedMps: 0.32,
   peakReversalM: 0.035,
+  punchFastForwardMps: 0.55,
+  punchFastCaptures: 2,
+  punchReleaseSpeedMps: 0.5,
+  punchReleaseReversalM: 0.02,
+  punchTravelHoldNs: 80_000_000,
   rearmRetreatRatio: 0.45,
   guardHoldNs: 55_000_000,
   guardExitGraceNs: 75_000_000,
@@ -166,15 +179,27 @@ export interface QuestGestureSnapshot {
 }
 
 interface HandMemory {
-  prev: { capturedNs: number; position: Vec3; body: BodyPoint } | null;
+  prev: { capturedNs: number; position: Vec3; body: BodyPoint; stance: BodyPoint } | null;
   excursion: {
     start: BodyPoint;
+    /** `start` measured in the stance frame, for the guard test. */
+    startStance: BodyPoint;
     startWorld: Vec3;
     yaw: number;
     maxForward: BodyPoint;
     maxForwardWorld: Vec3;
     maxUp: BodyPoint;
     maxUpWorld: Vec3;
+    travelCrossedNs: number | null;
+    fastForwardStreak: number;
+    maxFastForwardStreak: number;
+    prevDeltaForward: number;
+    prevDeltaUp: number;
+    upDominantStreak: number;
+    /** Samples that set a new height while upward speed beat forward speed. */
+    upDominantSamplesAtPeak: number;
+    /** Metres of that upward-dominant climb. */
+    upDominantRise: number;
   } | null;
   usable: boolean;
   speed: number;
@@ -186,6 +211,13 @@ interface HandMemory {
   strikePeakWorld: Vec3 | null;
   rearmDistance: number;
   rearmRetreatM: number;
+  /** Excursion that just produced a strike. Read before the next hand sample. */
+  completedStrike: {
+    type: 'punch' | 'uppercut';
+    maxFastForwardStreak: number;
+    maxForward: number;
+    startedInGuard: boolean;
+  } | null;
 }
 
 const NS_PER_S = 1_000_000_000;
@@ -223,6 +255,7 @@ function blankHand(): HandMemory {
     strikePeakWorld: null,
     rearmDistance: 0,
     rearmRetreatM: 0,
+    completedStrike: null,
   };
 }
 
@@ -233,6 +266,75 @@ function yawFromForward(fwd: readonly number[] | null | undefined): number | nul
   if (!Number.isFinite(x) || !Number.isFinite(z)) return null;
   if (Math.hypot(x, z) < 0.25) return null;
   return (Math.atan2(x, z) * 180) / Math.PI;
+}
+
+const GAZE_ALIGN_FULL_RAD = (45 * Math.PI) / 180;
+const GAZE_ALIGN_NONE_RAD = (70 * Math.PI) / 180;
+
+/**
+ * Body forward follows the gaze, but a fist travels wherever the player aims.
+ * Turning the head off the punch line shortens the measured forward travel by
+ * the cosine of that angle, and hands that converge toward the centre line
+ * shorten it more for the hand on the side the head turned toward. That made
+ * compact jabs register for one hand and not the other.
+ * Travel inside 45 degrees of the gaze counts by its full horizontal length,
+ * fading to the plain forward component at 70 degrees. Lateral and up stay as
+ * measured, so the lateral gate, the uppercut ratio and sideways sweeps beyond
+ * the cone are unchanged. Live head-following play only.
+ */
+function gazeAlignedTravel(delta: BodyPoint): BodyPoint {
+  if (delta.forward <= 0) return delta;
+  const angle = Math.atan2(Math.abs(delta.lateral), delta.forward);
+  if (angle >= GAZE_ALIGN_NONE_RAD) return delta;
+  const weight =
+    angle <= GAZE_ALIGN_FULL_RAD
+      ? 1
+      : (GAZE_ALIGN_NONE_RAD - angle) / (GAZE_ALIGN_NONE_RAD - GAZE_ALIGN_FULL_RAD);
+  const horizontal = Math.hypot(delta.forward, delta.lateral);
+  return {
+    forward: delta.forward + (horizontal - delta.forward) * weight,
+    lateral: delta.lateral,
+    up: delta.up,
+  };
+}
+
+const STANCE_MIN_SEPARATION_M = 0.12;
+const STANCE_MAX_SEPARATION_M = 0.7;
+const STANCE_MAX_OFFSET_DEG = 55;
+
+/**
+ * Guard is "both hands up in front of the chin", but the body frame follows the
+ * gaze. Looking even 10 degrees off the hands pushes one resting hand across the
+ * forward and lateral limits, so raising into guard threw a spurious strike for
+ * that hand only and the guard never latched past about 20 degrees. The side
+ * flipped with the head turn, so one hand punched and the other did not.
+ * With both hands tracked side by side, the line between them is the torso
+ * heading: forward is its right-handed perpendicular. The guard region
+ * is also measured in that frame. The live guard box accepts a hand that either
+ * frame places in guard. A few centimetres of stagger between the hands tilts
+ * the line by about 10 degrees, so the gaze frame stays in that vote and the
+ * box can only be more tolerant than gaze alone. "Started in guard", which keeps
+ * a strike thrown from rest, uses the stance frame alone: a wide open stance
+ * can look like guard from a turned head, and it is not one. Gaze is the
+ * fallback when the hands are together, far apart, or more than 55 degrees from
+ * the gaze.
+ */
+function stanceFrameFor(
+  sample: QuestInputSample,
+  gaze: QuestBodyFrame,
+  poseSource: QuestGesturePoseSource
+): QuestBodyFrame {
+  const left = extractHandPosition('left', sample.left, poseSource);
+  const right = extractHandPosition('right', sample.right, poseSource);
+  if (!left || !right) return gaze;
+  const vx = right[0] - left[0];
+  const vz = right[2] - left[2];
+  const separation = Math.hypot(vx, vz);
+  if (separation < STANCE_MIN_SEPARATION_M || separation > STANCE_MAX_SEPARATION_M) return gaze;
+  const handsYaw = (Math.atan2(vz, -vx) * 180) / Math.PI;
+  const offset = ((((handsYaw - gaze.yaw) % 360) + 540) % 360) - 180;
+  if (Math.abs(offset) > STANCE_MAX_OFFSET_DEG) return gaze;
+  return { yaw: gaze.yaw + offset, origin: gaze.origin };
 }
 
 function blankPeak(): BodyPoint {
@@ -285,6 +387,8 @@ export function createQuestGestureClassifier(options?: {
   let thresholds = resolveThresholds(options?.thresholds);
   let frame = resolveFrame(options?.frame);
   let activeFrame = frame;
+  /** Same origin as `activeFrame`, yaw follows the hands. Guard tests only. */
+  let stanceFrame = frame;
   const hands = options?.hands ?? 'both';
   const poseSource: QuestGesturePoseSource = options?.poseSource ?? 'aim';
   const followLiveHead = options?.followLiveHead === true;
@@ -334,11 +438,18 @@ export function createQuestGestureClassifier(options?: {
   ) {
     const up = excursion.maxUp;
     const fwd = excursion.maxForward;
-    if (
-      up.up >= thresholds.uppercutUpM &&
-      up.up >= thresholds.uppercutMinUpRatio * Math.max(up.forward, 0) &&
-      Math.abs(up.lateral) <= thresholds.uppercutMaxLateralM
-    ) {
+    const upTravelOk = up.up >= thresholds.uppercutUpM;
+    const lateralOk = Math.abs(up.lateral) <= thresholds.uppercutMaxLateralM;
+    const ratioOk = up.up >= thresholds.uppercutMinUpRatio * Math.max(up.forward, 0);
+    // Net forward can exceed the ratio after a scoop. A two-sample climb whose
+    // upward speed beat its forward speed still wins, short of a flat punch.
+    const riseWins =
+      upTravelOk &&
+      lateralOk &&
+      excursion.upDominantSamplesAtPeak >= 2 &&
+      excursion.upDominantRise + 1e-6 >= thresholds.uppercutUpM * 0.5 &&
+      up.up + 1e-6 >= 0.45 * Math.max(up.forward, 0);
+    if (upTravelOk && lateralOk && (ratioOk || riseWins)) {
       return { type: 'uppercut' as const, hand, capturedNs };
     }
     if (
@@ -367,8 +478,9 @@ export function createQuestGestureClassifier(options?: {
       return;
     }
     const body = questGestureBodyPoint(position, activeFrame);
+    const stance = questGestureBodyPoint(position, stanceFrame);
     const prev = state.prev;
-    state.prev = { capturedNs, position, body };
+    state.prev = { capturedNs, position, body, stance };
     if (!prev) {
       state.usable = true;
       state.speed = 0;
@@ -411,25 +523,93 @@ export function createQuestGestureClassifier(options?: {
       if (speed < thresholds.startSpeedMps) return;
       state.excursion = {
         start: prev.body,
+        startStance: prev.stance,
         startWorld: prev.position,
         yaw: activeFrame.yaw,
         maxForward: blankPeak(),
         maxForwardWorld: prev.position,
         maxUp: blankPeak(),
         maxUpWorld: prev.position,
+        travelCrossedNs: null,
+        fastForwardStreak: 0,
+        maxFastForwardStreak: 0,
+        prevDeltaForward: 0,
+        prevDeltaUp: 0,
+        upDominantStreak: 0,
+        upDominantSamplesAtPeak: 0,
+        upDominantRise: 0,
       };
     }
     const excursion = state.excursion;
-    const delta = followLiveHead
-      ? questGestureBodyPoint(position, { yaw: excursion.yaw, origin: excursion.startWorld })
+    let delta = followLiveHead
+      ? gazeAlignedTravel(
+          questGestureBodyPoint(position, { yaw: excursion.yaw, origin: excursion.startWorld })
+        )
       : sub(body, excursion.start);
+    // Pulling the fist backward before extending (cock/hitch) must re-anchor the strike
+    // start rather than stealing forward travel or stalling on turnaround.
+    if (
+      delta.forward < -0.012 &&
+      delta.up <= 0.01 &&
+      excursion.maxForward.forward < 0.02 &&
+      excursion.maxUp.up < 0.02
+    ) {
+      excursion.start = body;
+      excursion.startStance = stance;
+      excursion.startWorld = position;
+      excursion.maxForward = blankPeak();
+      excursion.maxForwardWorld = position;
+      excursion.maxUp = blankPeak();
+      excursion.maxUpWorld = position;
+      excursion.prevDeltaForward = 0;
+      excursion.prevDeltaUp = 0;
+      excursion.fastForwardStreak = 0;
+      excursion.upDominantStreak = 0;
+      delta = { forward: 0, lateral: 0, up: 0 };
+    }
+    const dtSeconds = dtNs / NS_PER_S;
+    const upVelocity = dtSeconds > 0 ? (delta.up - excursion.prevDeltaUp) / dtSeconds : 0;
+    const forwardVelocity =
+      dtSeconds > 0 ? (delta.forward - excursion.prevDeltaForward) / dtSeconds : 0;
+    const upDominant = upVelocity > 0 && upVelocity >= Math.abs(forwardVelocity);
+    excursion.upDominantStreak = upDominant ? excursion.upDominantStreak + 1 : 0;
     if (delta.forward > excursion.maxForward.forward) {
       excursion.maxForward = delta;
       excursion.maxForwardWorld = position;
     }
     if (delta.up > excursion.maxUp.up) {
+      const gained =
+        excursion.maxUp.up === Number.NEGATIVE_INFINITY
+          ? Math.max(0, delta.up)
+          : delta.up - excursion.maxUp.up;
+      if (upDominant && gained > 0) {
+        excursion.upDominantRise += gained;
+        excursion.upDominantSamplesAtPeak = excursion.upDominantStreak;
+      }
       excursion.maxUp = delta;
       excursion.maxUpWorld = position;
+    }
+    excursion.prevDeltaUp = delta.up;
+    excursion.prevDeltaForward = delta.forward;
+    const punchEase =
+      thresholds.punchFastForwardMps !== undefined ||
+      thresholds.punchReleaseSpeedMps !== undefined ||
+      thresholds.punchReleaseReversalM !== undefined ||
+      thresholds.punchTravelHoldNs !== undefined;
+    if (punchEase) {
+      const fastMps = thresholds.punchFastForwardMps ?? Number.POSITIVE_INFINITY;
+      excursion.fastForwardStreak =
+        forwardVelocity >= fastMps ? excursion.fastForwardStreak + 1 : 0;
+      excursion.maxFastForwardStreak = Math.max(
+        excursion.maxFastForwardStreak,
+        excursion.fastForwardStreak
+      );
+      if (
+        excursion.travelCrossedNs === null &&
+        excursion.maxForward.forward >= thresholds.punchForwardM
+      ) {
+        excursion.travelCrossedNs = capturedNs;
+      }
     }
     const reversalM = thresholds.peakReversalM ?? 0;
     const reversedFromPeak =
@@ -438,32 +618,76 @@ export function createQuestGestureClassifier(options?: {
         delta.forward <= excursion.maxForward.forward - reversalM) ||
         (excursion.maxUp.up >= thresholds.uppercutUpM &&
           delta.up <= excursion.maxUp.up - reversalM));
-    if (speed >= thresholds.settleSpeedMps && !reversedFromPeak) return;
-    const intent = classify(hand, excursion, capturedNs);
-    state.excursion = null;
-    if (!intent) return;
-    state.armed = false;
-    state.strikeStart = excursion.start;
-    state.strikeStartWorld = excursion.startWorld;
-    state.strikeYaw = excursion.yaw;
-    const peakDelta = intent.type === 'uppercut' ? excursion.maxUp : excursion.maxForward;
-    state.strikePeakWorld =
-      intent.type === 'uppercut' ? excursion.maxUpWorld : excursion.maxForwardWorld;
-    state.strikePeak = {
-      forward: excursion.start.forward + peakDelta.forward,
-      lateral: excursion.start.lateral + peakDelta.lateral,
-      up: excursion.start.up + peakDelta.up,
+    const legacyHold = speed >= thresholds.settleSpeedMps && !reversedFromPeak;
+    const travelCrossed = excursion.maxForward.forward >= thresholds.punchForwardM;
+    const releaseReversal = thresholds.punchReleaseReversalM ?? Number.POSITIVE_INFINITY;
+    const punchReversal =
+      punchEase && travelCrossed && delta.forward <= excursion.maxForward.forward - releaseReversal;
+    const heldNs = excursion.travelCrossedNs === null ? 0 : capturedNs - excursion.travelCrossedNs;
+    // Fast completion needs a full jab (threshold + 2 cm). A 0.12 m gate still
+    // accepts a short punch once it slows, reverses, or holds, but it must not
+    // close a forward chamber before an uppercut scoop starts to rise.
+    const fastTravel = excursion.maxForward.forward >= thresholds.punchForwardM + 0.02;
+    const punchReady =
+      punchEase &&
+      travelCrossed &&
+      ((excursion.fastForwardStreak >= (thresholds.punchFastCaptures ?? 2) && fastTravel) ||
+        speed < (thresholds.punchReleaseSpeedMps ?? Number.NEGATIVE_INFINITY) ||
+        punchReversal ||
+        heldNs >= (thresholds.punchTravelHoldNs ?? Number.POSITIVE_INFINITY));
+    const finish = (intent: ReturnType<typeof classify>) => {
+      const done = state.excursion;
+      state.excursion = null;
+      if (!intent || !done) return;
+      state.armed = false;
+      state.strikeStart = done.start;
+      state.strikeStartWorld = done.startWorld;
+      state.strikeYaw = done.yaw;
+      const peakDelta = intent.type === 'uppercut' ? done.maxUp : done.maxForward;
+      state.strikePeakWorld = intent.type === 'uppercut' ? done.maxUpWorld : done.maxForwardWorld;
+      state.strikePeak = {
+        forward: done.start.forward + peakDelta.forward,
+        lateral: done.start.lateral + peakDelta.lateral,
+        up: done.start.up + peakDelta.up,
+      };
+      const travel = bodyDistance(peakDelta, { forward: 0, lateral: 0, up: 0 });
+      state.rearmDistance = travel * (1 - thresholds.rearmRetreatRatio);
+      state.rearmRetreatM = Math.min(0.11, Math.max(0.06, travel * thresholds.rearmRetreatRatio));
+      state.completedStrike = {
+        type: intent.type,
+        maxFastForwardStreak: done.maxFastForwardStreak,
+        maxForward: done.maxForward.forward,
+        startedInGuard: inGuardRegion(done.startStance),
+      };
+      if (allows(hand)) strikes.push(intent);
     };
-    const travel = bodyDistance(peakDelta, { forward: 0, lateral: 0, up: 0 });
-    state.rearmDistance = travel * (1 - thresholds.rearmRetreatRatio);
-    state.rearmRetreatM = Math.max(0.06, travel * thresholds.rearmRetreatRatio);
-    if (allows(hand)) strikes.push(intent);
+    if (!punchEase) {
+      if (legacyHold) return;
+      finish(classify(hand, excursion, capturedNs));
+      return;
+    }
+    const intent = classify(hand, excursion, capturedNs);
+    if (intent?.type === 'uppercut') {
+      if (legacyHold) return;
+      finish(intent);
+      return;
+    }
+    if (intent?.type === 'punch') {
+      // Keep the excursion open while the hand is still climbing into an uppercut.
+      const climbing =
+        excursion.upDominantStreak > 0 &&
+        excursion.maxUp.up < thresholds.uppercutUpM &&
+        Math.abs(excursion.maxUp.lateral) <= thresholds.uppercutMaxLateralM;
+      if (climbing && legacyHold) return;
+      if (!punchReady && legacyHold) return;
+      finish(intent);
+      return;
+    }
+    if (legacyHold) return;
+    state.excursion = null;
   }
 
-  function inGuardBox(hand: QuestHand): boolean {
-    const state = memory[hand];
-    if (!state.usable || !state.prev) return false;
-    const { forward, lateral, up } = state.prev.body;
+  function inGuardRegion({ forward, lateral, up }: BodyPoint): boolean {
     return (
       forward >= thresholds.guardForwardMinM &&
       forward <= thresholds.guardForwardMaxM &&
@@ -471,6 +695,12 @@ export function createQuestGestureClassifier(options?: {
       up <= thresholds.guardUpMaxM &&
       Math.abs(lateral) <= thresholds.guardLateralMaxM
     );
+  }
+
+  function inGuardBox(hand: QuestHand): boolean {
+    const state = memory[hand];
+    if (!state.usable || !state.prev) return false;
+    return inGuardRegion(state.prev.body) || inGuardRegion(state.prev.stance);
   }
 
   function inGuardVolume(hand: QuestHand): boolean {
@@ -568,6 +798,7 @@ export function createQuestGestureClassifier(options?: {
       } else {
         activeFrame = frame;
       }
+      stanceFrame = activeFrame;
       const sample = observation.sample;
       const validCapturedNs = sample ? Number.isFinite(sample.capturedNs) : false;
       const monotonicNs =
@@ -621,6 +852,7 @@ export function createQuestGestureClassifier(options?: {
       generation = sample.generation;
       refEpoch = sample.refEpoch;
       lastCapturedNs = sample.capturedNs;
+      if (followLiveHead) stanceFrame = stanceFrameFor(sample, activeFrame, poseSource);
       const wasGuarding = guard;
       const strikes: Extract<QuestGestureIntent, { hand: QuestHand }>[] = [];
       consumeHand('left', sample.left, sample.capturedNs, strikes);
@@ -630,14 +862,36 @@ export function createQuestGestureClassifier(options?: {
         const keptStrikes: Extract<QuestGestureIntent, { hand: QuestHand }>[] = [];
         for (const strike of strikes) {
           const otherHand: QuestHand = strike.hand === 'left' ? 'right' : 'left';
-          const settledForward = memory[strike.hand].prev?.body.forward ?? Number.POSITIVE_INFINITY;
+          const settledPrev = memory[strike.hand].prev;
+          const settledForward = settledPrev
+            ? Math.max(settledPrev.body.forward, settledPrev.stance.forward)
+            : Number.POSITIVE_INFINITY;
           const settledIntoGuard =
             !wasGuarding &&
             memory[strike.hand].speed <= thresholds.settleSpeedMps &&
             inGuardVolume(strike.hand) &&
             inGuardBox(otherHand) &&
             settledForward <= Math.min(thresholds.guardForwardMaxM, 0.36);
-          if (settledIntoGuard) {
+          const completed = memory[strike.hand].completedStrike;
+          // A punch thrown from a resting guard is a jab, not a guard raise, so
+          // it lands for either hand even when it is short or slow and settles
+          // back inside the guard box. The suppression keys off the other
+          // hand resting in guard, which is true far more often for the hand
+          // the player holds steady, so it must never veto a strike that began
+          // in the box. A punch that began outside the box is only kept when
+          // it was fast or a full-length jab.
+          const fastOrFullPunch =
+            strike.type === 'punch' &&
+            !!completed &&
+            (completed.startedInGuard ||
+              completed.maxFastForwardStreak >= (thresholds.punchFastCaptures ?? 2) ||
+              completed.maxForward >= thresholds.punchForwardM + 0.02);
+          // Completed uppercuts that began in guard land. A chin raise that
+          // classifies as an uppercut still starts outside the guard box, so it
+          // is not a completed strike thrown from guard.
+          const keepRealStrike =
+            strike.type === 'uppercut' ? completed?.startedInGuard === true : fastOrFullPunch;
+          if (settledIntoGuard && !keepRealStrike) {
             const mem = memory[strike.hand];
             mem.armed = true;
             mem.strikeStart = null;
@@ -660,6 +914,7 @@ export function createQuestGestureClassifier(options?: {
       releaseGuard(out, lastCapturedNs);
       frame = resolveFrame(next);
       activeFrame = frame;
+      stanceFrame = frame;
       resetHands();
       return out;
     },
@@ -667,6 +922,7 @@ export function createQuestGestureClassifier(options?: {
     updateFrame(next: QuestBodyFrame) {
       frame = resolveFrame(next);
       activeFrame = frame;
+      stanceFrame = frame;
     },
     setThresholds(next: Partial<QuestGestureThresholds>) {
       thresholds = { ...thresholds, ...next };

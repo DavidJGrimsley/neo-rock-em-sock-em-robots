@@ -561,3 +561,134 @@ test('speech waits for locally cached assets to load before seeking and plays on
   assert.equal(title.seeks, 1);
   audio.dispose();
 });
+
+function cueVoiceKey(snapshot) {
+  const cue = snapshot.announcement;
+  if (!cue) return null;
+  if (cue.key !== 'result') return cue.key;
+  if (!snapshot.outcome || snapshot.outcome === 'draw') return null;
+  return snapshot.outcome === snapshot.localFighter ? 'win' : 'lose';
+}
+
+async function finishAnnouncement(h, audio, p) {
+  const snapshot = h.match.getSnapshot();
+  const cue = snapshot.announcement;
+  assert.ok(cue, 'expected an announcement to finish');
+  const key = cueVoiceKey(snapshot);
+  await flush();
+  h.step(cue.duration);
+  if (key) p.instances.get(key)?.finish();
+  h.step(0.25);
+  audio.tick(0.25);
+  await flush();
+}
+
+test('STATE_ENDED replay seeks and plays again when isLoaded is false', async () => {
+  const h = fighter('solo', 'host', 3);
+  const p = players();
+  const audio = new ArenaAudio(p.create);
+  audio.connect(h.match);
+  audio.environment(true, true, false);
+  h.match.ready();
+  h.step(0.02);
+  await flush();
+  const ready = p.instances.get('ready');
+  let guard = 0;
+  while (ready.plays < 1) {
+    assert.ok(guard++ < 8, 'ready cue did not start');
+    await finishAnnouncement(h, audio, p);
+  }
+  assert.equal(ready.seeks, 1);
+  ready.isLoaded = false;
+  ready.emit({ playbackState: 'ended' });
+  guard = 0;
+  while (ready.plays < 2) {
+    assert.ok(guard++ < 24, 'ready did not replay after STATE_ENDED');
+    const snapshot = h.match.getSnapshot();
+    if (snapshot.announcement) await finishAnnouncement(h, audio, p);
+    else if (snapshot.stage === 'fighting') {
+      assert.equal(h.match.attack('punch'), true);
+      h.step(0.5);
+      audio.tick(0.1);
+      await flush();
+    } else {
+      h.step(0.5);
+      audio.tick(0.1);
+      await flush();
+    }
+  }
+  assert.equal(ready.seeks, 2);
+  assert.equal(ready.plays, 2);
+  assert.equal(ready.isLoaded, false);
+  audio.dispose();
+});
+
+test('serialized voiceMode keeps menu and battle and one announcer player', async () => {
+  const h = fighter();
+  const p = players();
+  const created = [];
+  const notes = [];
+  const create = (key) => {
+    created.push(key);
+    return p.create(key);
+  };
+  const audio = new ArenaAudio(create, 0.45, {
+    voiceMode: 'serialized',
+    onDiagnostic: (message) => notes.push(message),
+  });
+  assert.deepEqual([...created].sort(), ['battle', 'menu']);
+  audio.environment(true, true, false);
+  audio.connect(h.match);
+  assert.equal(p.instances.get('menu').playing, true);
+  h.match.ready();
+  h.step(0.02);
+  await flush();
+  assert.deepEqual(
+    created.filter((key) => key !== 'menu' && key !== 'battle'),
+    ['round1']
+  );
+  assert.equal(p.instances.get('round1').plays, 1);
+  assert.equal(p.instances.get('round1').releases, 0);
+  await finishAnnouncement(h, audio, p);
+  assert.equal(h.match.getSnapshot().announcement.key, 'ready');
+  assert.equal(p.instances.get('round1').releases, 1);
+  assert.equal(p.instances.get('ready').plays, 1);
+  assert.equal(p.instances.get('ready').releases, 0);
+  assert.equal(created.includes('fight'), false);
+  assert.equal(p.instances.get('menu').releases, 0);
+  assert.equal(p.instances.get('battle').releases, 0);
+  assert.equal(p.instances.get('battle').playing, true);
+  p.instances.get('ready').emit({ error: 'decoder failure' });
+  assert.ok(notes.some((message) => message.includes('decoder failure')));
+  audio.dispose();
+  assert.equal(p.instances.get('menu').releases, 1);
+  assert.equal(p.instances.get('battle').releases, 1);
+  assert.equal(p.instances.get('ready').releases, 1);
+  assert.equal(p.instances.get('round1').releases, 1);
+});
+
+test('serialized voice create failure is diagnosed and leaves music playing', async () => {
+  const p = players();
+  const notes = [];
+  const audio = new ArenaAudio(
+    (key) => {
+      if (key === 'title') throw new Error('no title device');
+      return p.create(key);
+    },
+    0.45,
+    {
+      voiceMode: 'serialized',
+      onDiagnostic: (message) => notes.push(message),
+    }
+  );
+  audio.environment(true, true, true);
+  await flush();
+  assert.equal(p.instances.get('menu').playing, true);
+  assert.equal(p.instances.has('title'), false);
+  assert.ok(
+    notes.some((message) => message.includes('title') && message.includes('no title device'))
+  );
+  audio.dispose();
+  assert.equal(p.instances.get('menu').releases, 1);
+  assert.equal(p.instances.get('battle').releases, 1);
+});

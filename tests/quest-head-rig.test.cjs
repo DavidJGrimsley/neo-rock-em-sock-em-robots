@@ -156,7 +156,7 @@ test('both robot GLBs rest-pose eye_l/eye_r midpoint matches ROBOT_EYE_MODEL wit
   }
 });
 
-test('questRigTransform and applyRig align eye anchor, forward direction, default opponent, and ignore lift', () => {
+test('questRigTransform and applyRig align eye anchor, forward direction, default opponent, and raise the eye by lift', () => {
   const rand = makePrng(0x51e303);
   for (let i = 0; i < 64; i += 1) {
     const anchor = {
@@ -205,11 +205,23 @@ test('questRigTransform and applyRig align eye anchor, forward direction, defaul
 
   const liftedA = { ...blue, lift: 0 };
   const liftedB = { ...blue, lift: 0.18 };
-  assert.deepEqual(eyeRingLocal(liftedA), eyeRingLocal(liftedB));
-  assert.deepEqual(
-    questRigTransform(DEFAULT_CALIBRATION, liftedA),
-    questRigTransform(DEFAULT_CALIBRATION, liftedB)
-  );
+  const eyeA = eyeRingLocal(liftedA);
+  const eyeB = eyeRingLocal(liftedB);
+  assert.equal(eyeB[0], eyeA[0]);
+  assert.equal(eyeB[2], eyeA[2]);
+  assert.equal(eyeB[1], eyeA[1] + 0.18);
+  const markerA = stanceMarkerRingLocal(liftedA);
+  const markerB = stanceMarkerRingLocal(liftedB);
+  assert.equal(markerA[1], ARENA_LAYOUT.floorHeight);
+  assert.equal(markerB[1], ARENA_LAYOUT.floorHeight);
+  const rigA = questRigTransform(DEFAULT_CALIBRATION, liftedA);
+  const rigB = questRigTransform(DEFAULT_CALIBRATION, liftedB);
+  assert.deepEqual(rigB.position, rigA.position);
+  assert.equal(rigB.rotationY, rigA.rotationY);
+  assert.equal(rigB.scale, rigA.scale);
+  assert.equal(rigB.contentOffset[0], rigA.contentOffset[0]);
+  assert.equal(rigB.contentOffset[1], rigA.contentOffset[1] - 0.18);
+  assert.equal(rigB.contentOffset[2], rigA.contentOffset[2]);
 
   assert.deepEqual(menuFrame(DEFAULT_CALIBRATION), { position: [0, 0, 0], rotationY: 0 });
   assert.deepEqual(menuFrame({ ...DEFAULT_CALIBRATION, origin: [1, 0.2, -0.5], yaw: 90 }), {

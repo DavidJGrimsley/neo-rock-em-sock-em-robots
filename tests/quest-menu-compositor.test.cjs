@@ -7,6 +7,7 @@ const {
   QUEST_MENU_LAYER_FIRST_SHOW_MS,
   QUEST_MENU_LAYER_MASK_FRAGMENT,
   createQuestMenuCompositor,
+  questMenuLayerMaskMaterial,
   questMenuLayerMaterials,
   questMenuLayerNotice,
   questMenuLayerVisible,
@@ -17,12 +18,17 @@ const {
 const { questMenuLayer } = require('../src/features/quest-vr/quest-menu-layer.ts');
 const { DEFAULT_CALIBRATION, menuFrame } = require('../src/features/quest-vr/quest-head-rig.ts');
 const {
+  QUEST_MENU_ALERT_SHIFT_M,
   QUEST_MENU_POSE,
   QUEST_MENU_SIZE,
   QUEST_MENU_TEXTURE,
   QUEST_TITLE_POSE,
+  QUEST_TITLE_SIZE,
   buildQuestMenu,
   buildQuestMenuTitle,
+  questMenuCardMetrics,
+  questMenuCardShiftM,
+  questMenuTitleShiftM,
 } = require('../src/features/quest-vr/quest-menu-layout.ts');
 
 const repo = path.join(__dirname, '..');
@@ -98,6 +104,56 @@ test('the layer pose is the panel node the scene builds, for any calibration', (
   const ringTitle = questMenuTitlePose(DEFAULT_CALIBRATION, 'ring');
   assert.ok(close(ringTitle.position, QUEST_TITLE_POSE.ring.position));
   assert.ok(close(ringTitle.pose.slice(3), [0, 0, 0, 1]));
+});
+
+test('titles above non-ring cards rise by full upward card growth across 0..4 lines with constant clearance', () => {
+  const cal = { ...DEFAULT_CALIBRATION, origin: [0.4, 1.62, -0.3], yaw: 90 };
+  const frame = menuFrame(cal);
+  const materials = questMenuLayerMaterials();
+  for (const page of ['menu', 'pause', 'settings', 'ring', 'result']) {
+    const compactTitle = questMenuTitlePose(cal, page);
+    const localTitle = rotateY(QUEST_TITLE_POSE[page].position, frame.rotationY);
+    assert.ok(close(compactTitle.position, localTitle.map((value, i) => value + frame.position[i])));
+    const baseCard = questMenuPanelPose(cal, page, 0);
+    const baseGap =
+      compactTitle.position[1] -
+      QUEST_TITLE_SIZE[page].heightM / 2 -
+      (baseCard.position[1] + questMenuCardMetrics(0).heightM / 2);
+
+    for (const lines of [0, 1, 2, 3, 4, true]) {
+      const card = questMenuPanelPose(cal, page, lines);
+      const alert = questMenuTitlePose(cal, page, lines);
+      const expectedCardShift = questMenuCardShiftM(lines);
+      const expectedTitleShift = questMenuTitleShiftM(page, lines);
+      assert.ok(
+        close(card.position, [
+          baseCard.position[0],
+          baseCard.position[1] + expectedCardShift,
+          baseCard.position[2],
+        ]),
+        `${page} card shift lines=${lines}`
+      );
+      assert.ok(
+        close(alert.position, [
+          compactTitle.position[0],
+          compactTitle.position[1] + expectedTitleShift,
+          compactTitle.position[2],
+        ]),
+        `${page} title shift lines=${lines}`
+      );
+      if (page !== 'ring') {
+        const cardTop = card.position[1] + questMenuCardMetrics(lines).heightM / 2;
+        const titleBottom = alert.position[1] - QUEST_TITLE_SIZE[page].heightM / 2;
+        assert.ok(titleBottom > cardTop + 0.035, `${page} title clears card at lines=${lines}`);
+        assert.ok(Math.abs(titleBottom - cardTop - baseGap) < 1e-9, `${page} constant gap`);
+      }
+      assert.deepEqual(alert.pose.slice(0, 3), alert.position);
+      assert.deepEqual(alert.pose.slice(3), compactTitle.pose.slice(3));
+      assert.equal(alert.yaw, compactTitle.yaw);
+      const maskName = questMenuLayerMaskMaterial(lines);
+      assert.ok(maskName in materials, `mask material ${maskName} registered`);
+    }
+  }
 });
 
 test('every screen fits the native panel limits and hover is never part of the image', () => {
@@ -383,6 +439,10 @@ test('QuestPanelModule and the renderer patch agree on the JNI contract', () => 
     '0006-openxr-skeletal-crossfade.patch',
     '0007-openxr-quest-haptics.patch',
     '0008-openxr-menu-pause-view-hud.patch',
+    '0009-openxr-near-plane.patch',
+    '0010-openxr-pointer-visibility.patch',
+    '0011-openxr-allow-headset-sleep.patch',
+    '0012-openxr-render-thread-blank-texture.patch',
   ]);
   assert.match(kotlin, /^package expo\.modules\.questpanel$/m);
   assert.match(kotlin, /class QuestPanelModule : Module\(\)/);

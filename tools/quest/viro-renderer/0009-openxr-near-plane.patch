@@ -1,0 +1,36 @@
+diff --git a/android/sharedCode/src/main/cpp/VROSceneRendererOpenXR.cpp b/android/sharedCode/src/main/cpp/VROSceneRendererOpenXR.cpp
+index eaa3a1c..034c338 100644
+--- a/android/sharedCode/src/main/cpp/VROSceneRendererOpenXR.cpp
++++ b/android/sharedCode/src/main/cpp/VROSceneRendererOpenXR.cpp
+@@ -147,9 +147,12 @@ static VROMatrix4f xrPoseToMatrix(const XrPosef &pose) {
+     return rot;
+ }
+ 
++// Keep close first-person geometry visible in both frame and eye projections.
++static constexpr float kOpenXRNearPlane = 0.05f;
++
+ // Compute a projection matrix from OpenXR FoV angles (tangent half-angles).
+ static VROMatrix4f xrFovToProjection(const XrFovf &fov,
+-                                      float nearZ = 0.1f,
++                                      float nearZ,
+                                       float farZ  = 1000.0f) {
+     const float left   = tanf(fov.angleLeft);
+     const float right  = tanf(fov.angleRight);
+@@ -1383,7 +1386,7 @@ void VROSceneRendererOpenXR::renderFrame() {
+             headPoseMatrix[12] = 0.0f;
+             headPoseMatrix[13] = 0.0f;
+             headPoseMatrix[14] = 0.0f;
+-            VROMatrix4f leftProjMatrix  = xrFovToProjection(fov0);
++            VROMatrix4f leftProjMatrix  = xrFovToProjection(fov0, kOpenXRNearPlane);
+ 
+             // The head position stripped above reaches the camera through the
+             // point-of-view node. Use the mid-eye point.
+@@ -1547,7 +1550,7 @@ void VROSceneRendererOpenXR::renderEye(int eyeIndex,
+     // ── Compute view + projection matrices ───────────────────────────────────
+     // viewMatrix = inverted pose (world→eye transform for rendering)
+     VROMatrix4f viewMatrix = xrPoseToMatrix(view.pose).invert();
+-    VROMatrix4f projMatrix = xrFovToProjection(view.fov);
++    VROMatrix4f projMatrix = xrFovToProjection(view.fov, kOpenXRNearPlane);
+ 
+     // ── Render the Viro scene for this eye ───────────────────────────────────
+     if (_renderer && _renderer->hasRenderContext()) {

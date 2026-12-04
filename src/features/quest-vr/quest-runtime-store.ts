@@ -119,12 +119,13 @@ export function createQuestRuntime(
         state.status === 'launching' ||
         state.status === 'error' ||
         state.vrActivityState === 'destroyed';
+      // A fresh surface is a new VRActivity. Paused, stopped, finishing, and
+      // destroyed — and appActive left false by the previous instance — are
+      // stale. A resumed event already delivered by the persistent listener is kept.
       set({
         status: 'immersive',
-        vrActivityState:
-          state.vrActivityState === 'finishing' || state.vrActivityState === 'destroyed'
-            ? 'unknown'
-            : state.vrActivityState,
+        vrActivityState: state.vrActivityState === 'resumed' ? 'resumed' : 'unknown',
+        appActive: true,
         sceneMounts,
         entries: state.entries + (launched ? 1 : 0),
         exitRequest: null,

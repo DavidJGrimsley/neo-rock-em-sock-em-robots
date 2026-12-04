@@ -38,9 +38,9 @@ export const QUEST_BODY_MOVE_START_SPEED = 0.012;
 export const QUEST_BODY_MOVE_STOP_SPEED = 0.006;
 /** Half-width of each 8-way locomotion sector and angular hysteresis band (degrees) to prevent boundary chatter. */
 export const QUEST_BODY_SECTOR_HALF_WIDTH_DEG = 22.5;
-export const QUEST_BODY_DIRECTION_HYSTERESIS_DEG = 6;
-/** Brief dwell before swapping between active walk/strafe/diagonal clips; start/focus-loss are immediate. */
-export const QUEST_BODY_CLIP_SWITCH_DWELL_S = 0.06;
+export const QUEST_BODY_DIRECTION_HYSTERESIS_DEG = 18;
+/** Dwell before swapping between active walk/strafe/diagonal clips; start/focus-loss are immediate. */
+export const QUEST_BODY_CLIP_SWITCH_DWELL_S = 0.15;
 /** Brief dwell before dropping walk->idle on zero-crossing stick reversals; release settles in 45ms. */
 export const QUEST_BODY_STOP_DWELL_S = 0.045;
 

@@ -11,6 +11,7 @@ import {
   type CombatCommand,
   type FighterTransform,
   type ArenaImpact,
+  type ArenaAttackOutcome,
 } from './arena-controller.ts';
 import { ArenaPresentation, type Knockout } from './arena-presentation.ts';
 import { interpolateYaw } from './arena-combat-motion.ts';
@@ -43,7 +44,10 @@ import {
   type ArenaPlacement,
 } from './arena-protocol.ts';
 
+type RoundCue = Extract<AnnouncementKey, `round${number}`>;
+
 export interface MatchSnapshot extends ArenaSnapshot {
+  finisherRemaining: number;
   mainAudioSource: MainAudioSource;
   announcement: ArenaAnnouncement | null;
   audioAvailable: boolean;
@@ -55,6 +59,8 @@ export interface MatchSnapshot extends ArenaSnapshot {
   stage: MatchPhase;
   rounds: MatchLength;
   wins: Record<FighterId, number>;
+  /** Round index inside the current match. Rematch resets it. `roundId` stays the lifetime id. */
+  matchRound: number;
   countdown: number;
   localReady: boolean;
   peerReady: boolean;
@@ -94,9 +100,18 @@ export class ArenaMatch {
   private matchId = 1;
   private epoch = 0;
   private wins = { blue: 0, red: 0 };
+  private matchRound = 1;
   private countdown = 0;
+  private readonly combatRules: typeof ARENA_RULES & {
+    victoryFinisher?: boolean;
+    hiddenVictor?: FighterId;
+    koHoldSeconds?: number;
+    resultUnlockSeconds?: number;
+    victoryRevealSeconds?: number;
+  };
   private mainAudioSource: MainAudioSource;
   private announcement: ArenaAnnouncement | null = null;
+  private pendingRoundCue: RoundCue | null = null;
   private audioAvailable = false;
   private audioActive = true;
   private announcementDone: string | null = null;
@@ -105,6 +120,8 @@ export class ArenaMatch {
   private cueSequence = 0;
   private battleMusicStarted = false;
   private knockout: Knockout | null = null;
+  private finisherUsed = false;
+  private readonly questVictoryFinisher: boolean;
   private presentation: ArenaPresentation | null = null;
   private localReady = false;
   private peer: PeerInput | null = null;
@@ -146,11 +163,20 @@ export class ArenaMatch {
     now = () => Date.now(),
     rules: ConstructorParameters<typeof ArenaController>[0] = {},
     mainAudioSource: MainAudioSource = 'host',
-    space: ArenaSpace = 'same-space'
+    space: ArenaSpace = 'same-space',
+    questVictoryFinisher = false
   ) {
+    this.questVictoryFinisher = questVictoryFinisher;
     this.mode = mode;
     this.space = space;
-    this.prediction = new ArenaPrediction({ ...ARENA_RULES, ...rules });
+    this.combatRules = { ...ARENA_RULES, ...rules } as typeof ARENA_RULES & {
+      victoryFinisher?: boolean;
+      hiddenVictor?: FighterId;
+      koHoldSeconds?: number;
+      resultUnlockSeconds?: number;
+      victoryRevealSeconds?: number;
+    };
+    this.prediction = new ArenaPrediction(this.combatRules);
     this.localFighter = mode === 'guest' ? 'red' : 'blue';
     this.rounds = rounds;
     this.mainAudioSource = space === 'remote' ? 'both' : mainAudioSource;
@@ -243,6 +269,22 @@ export class ArenaMatch {
   }
   takeEvadedHits() {
     return this.round.takeEvadedHits(this.localFighter);
+  }
+  getAttackOutcomes(sinceId = 0): ArenaAttackOutcome[] {
+    return this.round.getAttackOutcomes(sinceId);
+  }
+  recordQuestGlovePose(
+    hand: 'L' | 'R',
+    point: readonly [number, number, number],
+    capturedNs: number,
+    roundId = this.snapshot.roundId,
+    epoch: number | null = null
+  ) {
+    if (this.mode !== 'solo' || roundId !== this.snapshot.roundId) return;
+    this.round.recordQuestGlovePose(hand, point, capturedNs, roundId, epoch);
+  }
+  clearQuestGlovePoses() {
+    this.round.clearQuestGlovePoses();
   }
   getQuestCombatTelemetry() {
     return this.round.getQuestCombatTelemetry();
@@ -575,6 +617,7 @@ export class ArenaMatch {
     this.round.setHeadEvasion(input, roundId, this.localFighter);
   };
   private command(kind: CombatCommand, roundId: number, preferredHand?: 'L' | 'R') {
+    if (this.round.getFinisherRemaining() > 0 && kind !== 'uppercut') return false;
     if (
       roundId !== this.snapshot.roundId ||
       this.snapshot.phase !== 'fighting' ||
@@ -608,15 +651,45 @@ export class ArenaMatch {
     if (
       (kind === 'punch' || kind === 'uppercut') &&
       ((!(kind === 'punch' ? f.canPunch : f.canUppercut) && !lowering) || projectedHeld)
-    )
+    ) {
+      this.round.recordDroppedAttack(this.localFighter, kind, preferredHand);
       return false;
-    if (kind === 'uppercut' && (!f.uppercutReady || queued.some((c) => c.kind === 'uppercut')))
+    }
+    if (kind === 'uppercut' && (!f.uppercutReady || queued.some((c) => c.kind === 'uppercut'))) {
+      this.round.recordDroppedAttack(
+        this.localFighter,
+        kind,
+        preferredHand,
+        !f.uppercutReady ? 'uppercut-locked' : 'buffer-full'
+      );
       return false;
-    if (kind === 'punch' && f.punchRecoveryRemaining > 0 && queued.some((c) => c.kind === 'punch'))
+    }
+    const queuedAttacks = queued.filter((c) => c.kind === 'punch' || c.kind === 'uppercut');
+    if (
+      kind === 'punch' &&
+      f.punchRecoveryRemaining > 0 &&
+      queued.some((c) => c.kind === 'punch')
+    ) {
+      this.round.recordDroppedAttack(this.localFighter, kind, preferredHand, 'buffer-full');
       return false;
+    }
+    if (
+      kind === 'punch' &&
+      queuedAttacks.length >= (f.mode === 'attack' || f.mode === 'guard-exit' || lowering ? 1 : 2)
+    ) {
+      this.round.recordDroppedAttack(this.localFighter, kind, preferredHand, 'buffer-full');
+      return false;
+    }
     // Lowering projection must still respect independent recovery and string rest.
-    if (kind === 'punch' && (f.punchRestRemaining > 0 || f.punchRecoveryRemaining > 0.15))
+    if (kind === 'punch' && (f.punchRestRemaining > 0 || f.punchRecoveryRemaining > 0.15)) {
+      this.round.recordDroppedAttack(
+        this.localFighter,
+        kind,
+        preferredHand,
+        f.punchRestRemaining > 0 ? 'rest' : 'recovery'
+      );
       return false;
+    }
     if (this.pending.length >= 32 || this.localCommands.length >= 32) {
       this.interrupt();
       return false;
@@ -695,29 +768,25 @@ export class ArenaMatch {
   abandon(message = 'The other player left. No winner awarded.') {
     this.stage = 'abandoned';
     this.localReady = false;
+    this.pendingRoundCue = null;
     this.networkMessage = message;
     this.clearInput();
     this.round.pauseRound();
     this.publish();
   }
-  private startCountdown() {
+  private startCountdown(holdRoundCue: boolean) {
+    this.finisherUsed = false;
     this.localReady = false;
     this.clearInput();
     this.epoch++;
-    this.countdown =
-      voiceDuration(
-        `round${Math.min(5, this.wins.blue + this.wins.red + 1)}` as Exclude<
-          AnnouncementKey,
-          'result'
-        >
-      ) +
-      voiceDuration('ready') +
-      AUDIO_BUFFER * 2;
+    this.matchRound = Math.min(5, this.wins.blue + this.wins.red + 1);
+    const cue = `round${this.matchRound}` as RoundCue;
+    this.countdown = voiceDuration(cue) + voiceDuration('ready') + AUDIO_BUFFER * 2;
     this.stage = 'countdown';
     this.battleMusicStarted = true;
-    this.beginAnnouncement(
-      `round${Math.min(5, this.wins.blue + this.wins.red + 1)}` as AnnouncementKey
-    );
+    this.pendingRoundCue = holdRoundCue ? cue : null;
+    if (holdRoundCue) this.announcement = null;
+    else this.beginAnnouncement(cue);
   }
   private acceptCommand(command: ArenaCommand, fighter: FighterId) {
     if (
@@ -732,7 +801,7 @@ export class ArenaMatch {
       fighter === this.localFighter && (rawHand === 'L' || rawHand === 'R') ? rawHand : undefined;
     this.round.command(command.kind, fighter, command.roundId, safeHand);
   }
-  tick = (token: number, dt: number) => {
+  tick = (token: number, dt: number, options?: { holdRoundCue?: boolean }) => {
     if (!this.isCurrent(token) || !Number.isFinite(dt) || dt <= 0 || dt > 0.1) return;
     this.checkReadiness();
     const simulate = !this.orientationPause() && this.capable() && this.peerCapable();
@@ -776,17 +845,21 @@ export class ArenaMatch {
       this.analog = null;
       this.round.clearHeldMovement();
     }
-    if (this.mode !== 'guest' && simulate) this.advanceMatch(dt);
+    if (this.mode !== 'guest' && simulate) this.advanceMatch(dt, options?.holdRoundCue ?? false);
+    // A capped celebration keeps playing behind the result card until its clip ends.
+    const settlingCelebration =
+      this.combatRules.victoryRevealSeconds !== undefined &&
+      (this.stage === 'intermission' || this.stage === 'finished');
     if (
       this.presentation &&
-      this.stage === 'presenting' &&
+      (this.stage === 'presenting' || settlingCelebration) &&
       simulate &&
       this.round.getSnapshot().impactPauseRemaining === 0
     )
       this.presentation.tick(combatDt);
     this.publish();
   };
-  private advanceMatch(dt: number) {
+  private advanceMatch(dt: number, holdRoundCue: boolean) {
     const round = this.round.getSnapshot();
     const cueAtStart = this.announcement;
     if (this.stage === 'paused' && this.capable() && this.peerCapable() && this.bothReady()) {
@@ -797,15 +870,22 @@ export class ArenaMatch {
       this.clearInput();
       if (this.stage === 'fighting' || this.stage === 'presenting') this.round.resume();
     }
-    if (this.stage === 'lobby' && this.bothReady()) this.startCountdown();
+    if (this.stage === 'lobby' && this.bothReady()) this.startCountdown(holdRoundCue);
     else if (this.stage === 'finished' && this.bothReady() && this.resultsUnlocked()) {
       this.matchId++;
       this.wins = { blue: 0, red: 0 };
       this.knockout = null;
       this.presentation = null;
       this.round.prepareRound();
-      this.startCountdown();
+      this.startCountdown(holdRoundCue);
     } else if (this.stage === 'countdown') {
+      if (this.pendingRoundCue) {
+        if (!holdRoundCue) {
+          this.beginAnnouncement(this.pendingRoundCue);
+          this.pendingRoundCue = null;
+        }
+        return;
+      }
       this.countdown =
         Math.max(
           0,
@@ -821,6 +901,18 @@ export class ArenaMatch {
         }
       }
     } else if (this.stage === 'fighting' && round.outcome) {
+      if (
+        this.questVictoryFinisher &&
+        this.mode === 'solo' &&
+        !this.finisherUsed &&
+        round.outcome === 'blue' &&
+        this.wins.blue + 1 >= Math.ceil(this.rounds / 2) &&
+        this.round.getKnockoutAttackKind() !== 'uppercut'
+      ) {
+        this.finisherUsed = true;
+        this.clearInput();
+        if (this.round.startVictoryFinisher()) return;
+      }
       this.knockout = {
         id: this.matchId + ':' + round.roundId,
         outcome: round.outcome,
@@ -845,7 +937,7 @@ export class ArenaMatch {
         ) as NonNullable<Knockout['motion']>,
       };
       this.round.setVictoryCelebration(this.knockout.matchVictory);
-      this.presentation = new ArenaPresentation(this.knockout, round);
+      this.presentation = new ArenaPresentation(this.knockout, round, this.combatRules);
       for (const id of ['blue', 'red'] as const)
         if (this.appliedAnimations[id] !== undefined)
           this.presentation.applied(id, this.appliedAnimations[id]!);
@@ -862,7 +954,7 @@ export class ArenaMatch {
         Math.max(this.wins.blue, this.wins.red) >= Math.ceil(this.rounds / 2)
           ? 'finished'
           : 'intermission';
-      this.countdown = 2;
+      this.countdown = this.combatRules.resultUnlockSeconds ?? 2;
       this.localReady = false;
       this.epoch++;
       this.announcement = null;
@@ -877,7 +969,7 @@ export class ArenaMatch {
       if (nextRoundReady && this.round.prepareRound()) {
         this.knockout = null;
         this.presentation = null;
-        this.startCountdown();
+        this.startCountdown(holdRoundCue);
       }
     }
     if (
@@ -1119,6 +1211,7 @@ export class ArenaMatch {
   };
   dispose = () => {
     this.disposed = true;
+    this.pendingRoundCue = null;
     this.clearInput();
     this.round.dispose();
   };
@@ -1167,6 +1260,7 @@ export class ArenaMatch {
                 ? 'Match complete'
                 : '';
     const next: MatchSnapshot = {
+      finisherRemaining: this.round.getFinisherRemaining(),
       mainAudioSource: this.mainAudioSource,
       announcement: this.announcement ? { ...this.announcement } : null,
       audioAvailable: this.audioAvailable,
@@ -1238,6 +1332,10 @@ export class ArenaMatch {
       stage: this.stage,
       rounds: this.rounds,
       wins: { ...this.wins },
+      matchRound:
+        this.mode === 'guest'
+          ? Math.min(5, Math.max(1, this.wins.blue + this.wins.red + 1))
+          : this.matchRound,
       countdown: Math.ceil(this.countdown),
       localReady: this.localReady,
       peerReady:

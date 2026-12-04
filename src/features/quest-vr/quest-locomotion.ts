@@ -8,7 +8,7 @@ import {
 } from './quest-head-rig.ts';
 import type { QuestInputSample } from './quest-input.ts';
 import type { QuestInputStatus } from './quest-input-source.ts';
-import { QUEST_TUNING, type QuestTurnMode } from './quest-tuning.ts';
+import { QUEST_TUNING, type QuestMovementMode, type QuestTurnMode } from './quest-tuning.ts';
 
 /** Radial deadzone rejecting Oculus Touch rest jitter while keeping smooth analog response. */
 export const QUEST_STICK_DEADZONE = 0.15;
@@ -196,8 +196,27 @@ export function mapViewRelativeThumbstick(
   };
 }
 
+export interface QuestMovementReference {
+  mode?: QuestMovementMode;
+  /** Opponent bearing minus the simulation body's yaw, in ring space. */
+  opponentYawRelative?: number;
+}
+
+function mapMovementReference(
+  x: number,
+  y: number,
+  heading: QuestResolvedHeadHeading,
+  reference: QuestMovementReference,
+  deadzone: number
+): QuestLocomotionCommand {
+  const yaw =
+    reference.mode === 'opponent-relative' ? reference.opponentYawRelative : heading.yawRelative;
+  if (typeof yaw !== 'number' || !Number.isFinite(yaw)) return NEUTRAL;
+  return mapViewRelativeThumbstick(x, y, yaw, deadzone);
+}
+
 /**
- * Derives view-relative horizontal locomotion from the left controller thumbstick,
+ * Derives horizontal locomotion from the left controller thumbstick,
  * live unthrottled headset heading, and safety/recenter gates.
  */
 export function questLocomotionFromInput(
@@ -207,7 +226,7 @@ export function questLocomotionFromInput(
     menuFocused?: boolean;
     appActive?: boolean;
     head?: QuestHeadLocomotionState | null;
-  },
+  } & QuestMovementReference,
   deadzone = QUEST_STICK_DEADZONE
 ): QuestLocomotionCommand {
   if (input.appActive === false || input.menuFocused === true) return NEUTRAL;
@@ -224,16 +243,22 @@ export function questLocomotionFromInput(
   }
   const heading = resolveQuestHeadHeading(input.head);
   if (!heading.ok) return NEUTRAL;
-  return mapViewRelativeThumbstick(
+  return mapMovementReference(
     sample.left.thumbstick.x,
     sample.left.thumbstick.y,
-    heading.yawRelative,
+    heading,
+    input,
     deadzone
   );
 }
 
 export interface QuestDashTriggerState {
   armed: boolean;
+  /**
+   * Capture time (`sample.capturedNs`) of the A press that is still waiting to dash, or absent.
+   * A press stays live for `QUEST_TUNING.dash.pressWindowMs` and produces at most one dash.
+   */
+  pressNs?: number | null;
 }
 
 export interface QuestDashInputEvaluation {
@@ -246,8 +271,18 @@ export interface QuestDashInputEvaluation {
 /**
  * Evaluates a rising-edge A-button (`/user/hand/right/input/a/click` -> `right.buttons.primary`)
  * dash trigger against continuous controller state, live head heading, active fight state, and
- * safety gates. Never reads left-hand primary (X), never fires on held startup/reconnect/focus
- * recovery, and never buffers a neutral-stick press into later movement.
+ * safety gates. Never reads left-hand primary (X) and never fires on held startup/reconnect/focus
+ * recovery.
+ *
+ * A rising edge opens one press window of `pressWindowMs` on the sample capture clock. Inside
+ * it, every sample with a stick outside the deadzone asks `tryDash` (the controller, which still
+ * enforces stamina, cooldown, attack/guard state and collision). The first accepted request ends
+ * the press. A stick that leaves the deadzone a frame after A, or a cooldown/guard-exit that ends
+ * just after the press, therefore still dashes; holding A never repeats a dash and a press never
+ * outlives its window. Without `tryDash` the first request counts as accepted.
+ *
+ * `observeOnly` (a late sample inside a live catch-up batch) tracks A releases and presses but
+ * neither requests a dash nor neutralizes one in flight.
  */
 export function evaluateQuestDashInput(
   prevState: QuestDashTriggerState,
@@ -259,13 +294,22 @@ export function evaluateQuestDashInput(
     appActive?: boolean;
     recenterNeutral?: boolean;
     head?: QuestHeadLocomotionState | null;
-  },
+    observeOnly?: boolean;
+    tryDash?: (direction: AnalogMovement) => boolean;
+    pressWindowMs?: number;
+  } & QuestMovementReference,
   deadzone = QUEST_STICK_DEADZONE
 ): QuestDashInputEvaluation {
   const neutralResult = (neutralized: boolean): QuestDashInputEvaluation => ({
-    nextState: { armed: false },
+    nextState: { armed: false, pressNs: null },
     triggered: false,
     neutralized,
+    direction: null,
+  });
+  const idle = (state: QuestDashTriggerState): QuestDashInputEvaluation => ({
+    nextState: state,
+    triggered: false,
+    neutralized: false,
     direction: null,
   });
 
@@ -301,40 +345,40 @@ export function evaluateQuestDashInput(
     return neutralResult(true);
   }
 
+  const nowNs = Number.isFinite(sample.capturedNs) ? sample.capturedNs : null;
+  const windowNs = Math.max(0, input.pressWindowMs ?? QUEST_TUNING.dash.pressWindowMs) * 1_000_000;
   const aDown = sample.right.buttons.primary;
-  if (aDown === false) {
-    return { nextState: { armed: true }, triggered: false, neutralized: false, direction: null };
-  }
 
   // Rising edge requires an observed false in the same valid, active-fight state.
-  // Neutral or rejected presses still consume arming so holding A never buffers.
-  if (!prevState.armed) {
-    return neutralResult(false);
+  // Without a capture time the press can only act on its own edge sample.
+  const edge = aDown === true && prevState.armed;
+  let pressNs = edge ? nowNs : (prevState.pressNs ?? null);
+  if (pressNs !== null && (nowNs === null || nowNs < pressNs || nowNs - pressNs > windowNs)) {
+    pressNs = null;
   }
-  if (!sample.left.thumbstick.active) {
-    return neutralResult(false);
-  }
-  const move = mapViewRelativeThumbstick(
+  const state: QuestDashTriggerState = { armed: aDown === false, pressNs };
+  if ((!edge && pressNs === null) || input.observeOnly === true) return idle(state);
+
+  if (!sample.left.thumbstick.active) return idle(state);
+  const move = mapMovementReference(
     sample.left.thumbstick.x,
     sample.left.thumbstick.y,
-    heading.yawRelative,
+    heading,
+    input,
     deadzone
   );
-  if (!move.active || move.magnitude <= 0) {
-    return neutralResult(false);
-  }
   const len = Math.hypot(move.advance, move.strafe);
-  if (len <= 0) {
-    return neutralResult(false);
-  }
+  if (!move.active || move.magnitude <= 0 || len <= 0) return idle(state);
+  const direction = {
+    advance: cleanZero(move.advance / len),
+    strafe: cleanZero(move.strafe / len),
+  };
+  if (input.tryDash && !input.tryDash(direction)) return idle(state);
   return {
-    nextState: { armed: false },
+    nextState: { armed: state.armed, pressNs: null },
     triggered: true,
     neutralized: false,
-    direction: {
-      advance: cleanZero(move.advance / len),
-      strafe: cleanZero(move.strafe / len),
-    },
+    direction,
   };
 }
 
@@ -466,7 +510,6 @@ export function evaluateQuestTurnInput(
   if (input.status !== 'live' || !input.sample) return disarm();
   const { sample } = input;
   if (!sample.focused || !sample.actionsReady || sample.right.tracking === 'lost') return disarm();
-  if (!sample.right.thumbstick.active) return disarm();
   if (
     typeof sample.refEpoch === 'number' &&
     typeof input.head?.refEpoch === 'number' &&
@@ -476,20 +519,22 @@ export function evaluateQuestTurnInput(
   }
   if (input.head?.recentering) return disarm();
 
-  const x = sample.right.thumbstick.x;
-  if (!Number.isFinite(x)) return disarm();
-
   const mode = input.turnMode ?? 'snap';
+  const hold = (): QuestTurnInputEvaluation => ({ nextState: prevState, deltaYawDeg: 0 });
+  // Smooth yaw is continuous: an inactive stick yields no delta and keeps the latch.
+  // Snap still disarms when the stick goes inactive so the next deflection can re-arm.
+  if (!sample.right.thumbstick.active) return mode === 'smooth' ? hold() : disarm();
+
+  const x = sample.right.thumbstick.x;
+  if (!Number.isFinite(x)) return mode === 'smooth' ? hold() : disarm();
+
   const deadzone = QUEST_TUNING.turn.deadzone;
   if (mode === 'smooth') {
     const dt =
       typeof input.dtSeconds === 'number' && Number.isFinite(input.dtSeconds) && input.dtSeconds > 0
         ? Math.min(0.1, input.dtSeconds)
         : 0;
-    if (Math.abs(x) <= deadzone) {
-      return { nextState: { snapArmed: true }, deltaYawDeg: 0 };
-    }
-    if (!prevState.snapArmed || dt <= 0) return { nextState: prevState, deltaYawDeg: 0 };
+    if (Math.abs(x) <= deadzone || dt <= 0) return hold();
     const mag = (Math.min(1, Math.abs(x)) - deadzone) / (1 - deadzone);
     const rate = input.smoothDegPerSec ?? 120;
     return {

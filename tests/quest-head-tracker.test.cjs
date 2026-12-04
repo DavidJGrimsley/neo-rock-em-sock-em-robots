@@ -7,6 +7,7 @@ const {
   headSampleFromViro,
   wrap180,
 } = require('../src/features/quest-vr/quest-head-rig.ts');
+const { QUEST_HEAD_SAMPLE_STALE_MS } = require('../src/features/quest-vr/quest-locomotion.ts');
 const {
   createQuestHeadTracker,
 } = require('../src/features/quest-vr/quest-head-tracker.ts');
@@ -294,7 +295,10 @@ test('Horizon system recenter (refSpaceEpoch) re-anchors Solo to the new LOCAL p
   epoch = 2;
   feed(tracker, clock, [0, 1.48, 0], 180, 10);
   assert.deepEqual(tracker.getSnapshot().calibration, DEFAULT_CALIBRATION);
-  assert.ok(logs.some((line) => /action=none default-frame-follows-local/.test(line)));
+  assert.equal(tracker.getSnapshot().calibration.source, 'default');
+  assert.equal(tracker.getLiveHeadState().referenceResets, 1);
+  assert.ok(logs.some((line) => /action=menu-recenter-only/.test(line)));
+  assert.ok(!logs.some((line) => /system recenter applied/.test(line)));
 
   // Calibrate Solo in the current LOCAL space.
   feed(tracker, clock, [0.4, 1.52, -0.2], 145, 20);
@@ -310,7 +314,7 @@ test('Horizon system recenter (refSpaceEpoch) re-anchors Solo to the new LOCAL p
   assert.equal(afterSmall.calibration.entry, soloCal.entry);
   assert.deepEqual(afterSmall.calibration.origin, [0.05, 1.51, 0.02]);
   assert.ok(Math.abs(afterSmall.calibration.yaw - 155) < 1e-9);
-  assert.equal(afterSmall.referenceResets, 1);
+  assert.equal(afterSmall.referenceResets, 2);
   assert.equal(afterSmall.pose.clamped, false);
   assert.ok(Math.abs(afterSmall.pose.lateral) < 1e-9);
   assert.ok(Math.abs(afterSmall.pose.forward) < 1e-9);
@@ -323,7 +327,7 @@ test('Horizon system recenter (refSpaceEpoch) re-anchors Solo to the new LOCAL p
   assert.equal(afterLarge.calibration.source, 'system');
   assert.deepEqual(afterLarge.calibration.origin, [-0.15, 1.49, 0.1]);
   assert.ok(Math.abs(afterLarge.calibration.yaw - -40) < 1e-9);
-  assert.equal(afterLarge.referenceResets, 2);
+  assert.equal(afterLarge.referenceResets, 3);
   tracker.dispose();
 });
 
@@ -602,13 +606,21 @@ test('getLiveHeadState and subscribeLive deliver unthrottled samples, lastValidY
   assert.equal(tracker.getLiveHeadState().referenceResets, 1);
   assert.equal(events.at(-1), 'recenter');
 
-  // OpenXR refSpaceEpoch recenter emits 'recenter' immediately.
+  // OpenXR refSpaceEpoch recenter ignores the same-callback pre-recenter sample.
   clock.advance(14);
   epoch = 6;
   tracker.onCameraTransform(viroPose([0.1, 1.5, 0.1], 0));
   assert.equal(tracker.getLiveHeadState().refEpoch, 6);
+  assert.equal(tracker.getLiveHeadState().recentering, true);
+  assert.equal(tracker.getLiveHeadState().referenceResets, 1);
+  assert.equal(events.at(-1), 'jump-pending');
+  clock.advance(14);
+  tracker.onCameraTransform(viroPose([0.2, 1.45, -0.2], 15));
+  assert.equal(tracker.getLiveHeadState().recentering, false);
   assert.equal(tracker.getLiveHeadState().referenceResets, 2);
   assert.equal(events.at(-1), 'recenter');
+  assert.deepEqual(tracker.getSnapshot().calibration.origin, [0.2, 1.45, -0.2]);
+  assert.ok(Math.abs(tracker.getSnapshot().calibration.yaw - 15) < 1e-6);
 
   tracker.dispose();
   assert.equal(events.at(-1), 'dispose');
@@ -616,4 +628,118 @@ test('getLiveHeadState and subscribeLive deliver unthrottled samples, lastValidY
   assert.equal(tracker.getLiveHeadState().lastValidYaw, null);
   assert.equal(tracker.getLiveHeadState().recentering, false);
   unsub();
+});
+
+test('reanchorForRound uses a fresh horizontal sample and is not gated by the Solo entry', () => {
+  let epoch = 1;
+  const clock = makeClock(5000);
+  const events = [];
+  const tracker = createQuestHeadTracker({
+    now: clock.now,
+    schedule: clock.schedule,
+    cancel: clock.cancel,
+    entries: () => 1,
+    refSpaceEpoch: () => epoch,
+  });
+  tracker.subscribeLive((event) => events.push(event));
+
+  assert.equal(tracker.reanchorForRound(blueAnchor), false);
+  feed(tracker, clock, [0.2, 1.5, -0.4], 30, 3);
+  clock.advance(QUEST_HEAD_SAMPLE_STALE_MS + 5);
+  assert.equal(tracker.reanchorForRound({ x: 1, z: 2, yaw: 3 }), false);
+
+  tracker.onCameraTransform({ position: [0.2, 1.5, -0.4], forward: [0, -1, 0], up: [0, 0, 1] });
+  assert.equal(tracker.reanchorForRound(blueAnchor), false);
+
+  feed(tracker, clock, [0.4, 1.42, 0.15], -25, 1);
+  tracker.calibrateForSolo(blueAnchor);
+  const soloOrigin = tracker.getSnapshot().calibration.origin.slice();
+  const soloYaw = tracker.getSnapshot().calibration.yaw;
+  feed(tracker, clock, [0.1, 1.2, 0.3], 10, 4);
+  assert.deepEqual(tracker.calibrateForSolo({ x: 9, z: 9, yaw: 9 }).origin, soloOrigin);
+  assert.equal(tracker.getSnapshot().calibration.yaw, soloYaw);
+
+  events.length = 0;
+  const roundAnchor = { x: -0.2, z: 0.05, yaw: 80 };
+  assert.equal(tracker.reanchorForRound(roundAnchor), true);
+  assert.deepEqual(tracker.getSnapshot().calibration.origin, [0.1, 1.2, 0.3]);
+  assert.ok(Math.abs(tracker.getSnapshot().calibration.yaw - 10) < 1e-6);
+  assert.deepEqual(tracker.getSnapshot().anchor, roundAnchor);
+  assert.equal(tracker.getSnapshot().status, 'ready');
+  assert.equal(events.at(-1), 'calibrate');
+
+  epoch = 2;
+  tracker.onCameraTransform(viroPose([9, 1.5, 9], 0));
+  assert.equal(tracker.getLiveHeadState().recentering, true);
+  assert.equal(tracker.reanchorForRound(blueAnchor), false);
+  assert.deepEqual(tracker.getSnapshot().calibration.origin, [0.1, 1.2, 0.3]);
+  tracker.onCameraTransform(viroPose([0.5, 1.3, -0.2], 70));
+  assert.equal(tracker.getLiveHeadState().recentering, false);
+  assert.equal(tracker.getLiveHeadState().referenceResets, 1);
+  assert.equal(tracker.reanchorForRound({ x: 3, z: 4, yaw: 5 }), true);
+  assert.deepEqual(tracker.getSnapshot().anchor, { x: 3, z: 4, yaw: 5 });
+  assert.deepEqual(tracker.getSnapshot().calibration.origin, [0.5, 1.3, -0.2]);
+  assert.ok(Math.abs(tracker.getSnapshot().calibration.yaw - 70) < 1e-6);
+  tracker.dispose();
+});
+
+test('default-source system recenter increments referenceResets and emits recenter without replacing calibration', () => {
+  let epoch = 1;
+  const logs = [];
+  const events = [];
+  const clock = makeClock(1000);
+  const tracker = createQuestHeadTracker({
+    now: clock.now,
+    schedule: clock.schedule,
+    cancel: clock.cancel,
+    entries: () => 1,
+    refSpaceEpoch: () => epoch,
+    log: (line) => logs.push(line),
+  });
+  tracker.subscribeLive((event) => events.push(event));
+
+  feed(tracker, clock, [0.2, 1.5, -0.3], 120, 8);
+  clock.advance(250);
+  events.length = 0;
+  logs.length = 0;
+  const before = tracker.getSnapshot().calibration;
+
+  epoch = 2;
+  tracker.onCameraTransform(viroPose([0.2, 1.5, -0.3], 120));
+  assert.equal(events.at(-1), 'jump-pending');
+  assert.equal(tracker.getLiveHeadState().referenceResets, 0);
+  assert.equal(tracker.getLiveHeadState().calibration.source, 'default');
+
+  tracker.onCameraTransform(viroPose([0.5, 1.4, 0.2], 40));
+  assert.equal(events.at(-1), 'recenter');
+  assert.equal(tracker.getLiveHeadState().referenceResets, 1);
+  assert.equal(tracker.getLiveHeadState().calibration, before);
+  assert.equal(tracker.getLiveHeadState().calibration.source, 'default');
+  assert.deepEqual(tracker.getLiveHeadState().calibration.origin, DEFAULT_CALIBRATION.origin);
+  assert.equal(tracker.getLiveHeadState().calibration.yaw, DEFAULT_CALIBRATION.yaw);
+  assert.ok(Math.abs(tracker.getLiveHeadState().lastValidYaw - 40) < 1e-6);
+  assert.ok(
+    logs.some((line) =>
+      /system recenter noted reason=openxr-event action=menu-recenter-only/.test(line)
+    )
+  );
+  assert.ok(!logs.some((line) => /system recenter applied/.test(line)));
+
+  clock.advance(250);
+  assert.equal(tracker.getSnapshot().referenceResets, 1);
+  assert.equal(tracker.getSnapshot().calibration.source, 'default');
+
+  events.length = 0;
+  epoch = 3;
+  tracker.onCameraTransform(viroPose([0.5, 1.4, 0.2], 40));
+  tracker.onCameraTransform(viroPose([-0.2, 1.45, 0.1], -15));
+  assert.equal(events.at(-1), 'recenter');
+  assert.equal(tracker.getLiveHeadState().referenceResets, 2);
+  assert.equal(tracker.getLiveHeadState().calibration.source, 'default');
+  assert.deepEqual(tracker.getLiveHeadState().calibration.origin, DEFAULT_CALIBRATION.origin);
+  assert.ok(Math.abs(tracker.getLiveHeadState().lastValidYaw - -15) < 1e-6);
+
+  tracker.dispose();
+  assert.equal(tracker.getLiveHeadState().referenceResets, 0);
+  assert.equal(tracker.getSnapshot().calibration.source, 'default');
 });

@@ -5,6 +5,7 @@ const { AndroidConfig, withFinalizedMod } = require('@expo/config-plugins');
 const PATCH_MARKER = 'supersededByOtherActivity';
 const EXIT_TASK_PATCH_MARKER = 'questAppTaskCleanup';
 const MAIN_ACTIVITY_PATCH_MARKER = 'questLauncherReopen';
+const BACK_NO_EXIT_PATCH_MARKER = 'questBackButtonNoExit';
 const QUEST_SPLASH_SOURCE_REL = path.join(
   'assets',
   'arena',
@@ -22,6 +23,22 @@ const DELEGATE_ANCHOR =
 const ON_RESUME_ANCHOR = '    override fun onResume() {';
 const ON_CREATE_ANCHOR = '    override fun onCreate(savedInstanceState: Bundle?) {';
 const ON_CREATE_SUPER_ANCHOR = '        super.onCreate(savedInstanceState)';
+const ON_PAUSE_ANCHOR = '    override fun onPause() {\n        expectingForeignPause = false';
+const WINDOW_MANAGER_IMPORT = 'import android.view.WindowManager';
+// Viro's OpenXR renderer calls Activity.onBackPressed() on the right controller B button.
+// ReactActivity would forward it to JS BackHandler, whose default (or a JS handler) can
+// finish VRActivity and close the app. Back is consumed here so B never exits; the menu
+// Exit button (QuestPanel exitApp) is the only way out of VR.
+const BACK_NO_EXIT_BLOCK = [
+  `    // ${BACK_NO_EXIT_PATCH_MARKER}: Quest B and Android Back never finish VRActivity.`,
+  '    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")',
+  '    override fun onBackPressed() {',
+  '        android.util.Log.i("QuestVRActivity", "Back/B consumed; use the menu Exit button to leave")',
+  '    }',
+  '',
+].join('\n');
+const CLEAR_KEEP_SCREEN_ON =
+  '        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)';
 const DESTROY_CLEANUP_ANCHOR = [
   '        lifecycleCallbacks?.let { application.unregisterActivityLifecycleCallbacks(it) }',
   '        lifecycleCallbacks = null',
@@ -150,16 +167,13 @@ function patchQuestAndroidManifest(manifest) {
  * - VRActivity tracks active instances, handles singleTask onNewIntent, avoids restoring stale Fragments,
  *   reports native lifecycle state to JS, and removes stray app tasks on terminal finish/System Quit.
  */
-function patchVRActivitySource(source) {
-  const lineEnding = source.includes('\r\n') ? '\r\n' : '\n';
-  const normalized = source.replace(/\r\n/g, '\n');
-
-  if (normalized.includes(PATCH_MARKER) && normalized.includes(EXIT_TASK_PATCH_MARKER)) {
+function patchVRActivityLifecycle(source) {
+  if (source.includes(PATCH_MARKER) && source.includes(EXIT_TASK_PATCH_MARKER)) {
     return source;
   }
 
   let patched = replaceOnce(
-    normalized,
+    source,
     IMPORT_ANCHOR,
     [
       IMPORT_ANCHOR,
@@ -247,8 +261,7 @@ function patchVRActivitySource(source) {
       '        setIntent(intent)',
       '    }',
       '',
-      '    override fun onPause() {',
-      '        expectingForeignPause = false',
+      ON_PAUSE_ANCHOR,
       '        emitVRActivityState(if (isFinishing || isDestroyed) "finishing" else "paused")',
       '        super.onPause()',
       '    }',
@@ -318,6 +331,37 @@ function patchVRActivitySource(source) {
     'onDestroy cleanup'
   );
 
+  return patched;
+}
+
+function patchVRActivitySource(source) {
+  const lineEnding = source.includes('\r\n') ? '\r\n' : '\n';
+  let patched = patchVRActivityLifecycle(source.replace(/\r\n/g, '\n'));
+  if (!patched.includes(WINDOW_MANAGER_IMPORT)) {
+    patched = replaceOnce(
+      patched,
+      `${IMPORT_ANCHOR}\n`,
+      `${IMPORT_ANCHOR}\n${WINDOW_MANAGER_IMPORT}\n`,
+      'Activity import'
+    );
+  }
+  if (!patched.includes(BACK_NO_EXIT_PATCH_MARKER)) {
+    patched = replaceOnce(
+      patched,
+      ON_RESUME_ANCHOR,
+      `${BACK_NO_EXIT_BLOCK}\n${ON_RESUME_ANCHOR}`,
+      'onResume override'
+    );
+  }
+  for (const [anchor, label] of [
+    ['        super.onCreate(null)', 'onCreate super call'],
+    [ON_PAUSE_ANCHOR, 'onPause override'],
+  ]) {
+    const replacement = anchor + '\n' + CLEAR_KEEP_SCREEN_ON;
+    if (!patched.includes(replacement)) {
+      patched = replaceOnce(patched, anchor, replacement, label);
+    }
+  }
   return lineEnding === '\r\n' ? patched.replace(/\n/g, '\r\n') : patched;
 }
 
@@ -474,6 +518,7 @@ function withQuestVRActivity(config) {
 withQuestVRActivity.PATCH_MARKER = PATCH_MARKER;
 withQuestVRActivity.EXIT_TASK_PATCH_MARKER = EXIT_TASK_PATCH_MARKER;
 withQuestVRActivity.MAIN_ACTIVITY_PATCH_MARKER = MAIN_ACTIVITY_PATCH_MARKER;
+withQuestVRActivity.BACK_NO_EXIT_PATCH_MARKER = BACK_NO_EXIT_PATCH_MARKER;
 withQuestVRActivity.patchQuestAndroidManifest = patchQuestAndroidManifest;
 withQuestVRActivity.applyQuestManifestPatch = applyQuestManifestPatch;
 withQuestVRActivity.patchVRActivitySource = patchVRActivitySource;

@@ -416,8 +416,8 @@ test('the classifier stays pure while Stage 06 QuestArenaSession wires grip comb
   assert.equal(session.includes('quest-gesture.ts'), true);
   assert.equal(session.includes("poseSource: 'grip'"), true);
   assert.equal(session.includes('QUEST_STAGE_05_IDLE_OPPONENT_RULES'), false);
-  assert.equal(QUEST_ARENA_RULES.separation, 0.065);
-  assert.equal(QUEST_ARENA_RULES.reach, 0.095);
+  assert.equal(QUEST_ARENA_RULES.separation, 0.09);
+  assert.equal(QUEST_ARENA_RULES.reach, 0.114);
   assert.equal(QUEST_ARENA_RULES.boundary, 0.205);
   assert.equal(QUEST_ARENA_RULES.uppercutActiveEnd, 0.68);
   assert.equal(QUEST_ARENA_RULES.headEvasionEnabled, true);
@@ -1011,11 +1011,23 @@ test('Stage 06 QuestArenaSession executes grip punches, preserves uppercut eligi
       duckCtx.fc.stepFrame(20);
     }
   };
-  // Crouch smoothly to verticalM = -0.25 m as CPU throws its first punch -> evaded!
+  // Easy's punch tell is 0.48s. Duck once that windup is visible so the 0.75s evade covers contact.
+  let sawTelegraph = false;
+  for (let i = 0; i < 80; i++) {
+    duckCtx.feedHead([0, 1.5, 0], 180);
+    duckCtx.pushGrip({});
+    duckCtx.fc.stepFrame(20);
+    const telegraph = duckCtx.session.getMatch().getQuestCombatTelemetry().redTelegraph;
+    if (telegraph?.kind === 'punch') {
+      sawTelegraph = true;
+      break;
+    }
+  }
+  assert.equal(sawTelegraph, true, 'CPU shows a punch windup before the duck');
   moveHeadSmooth([0, 1.5, 0], [0, 1.25, 0], 6);
   assert.equal(duckCtx.session.isEvading(), true);
   let sawCpuPunch = false;
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 50; i++) {
     duckCtx.feedHead([0, 1.25, 0], 180);
     duckCtx.pushGrip({});
     duckCtx.fc.stepFrame(20);
@@ -1197,6 +1209,20 @@ test('Stage 06 QuestArenaSession neutralizes open swings, guard, and evasion on 
           }
         }
       }
+      if (mode === 'unfocused' && session.getSnapshot().paused) {
+        pushGrip({});
+        assert.equal(session.ready().reason, 'resumed');
+        for (let i = 0; i < 180; i++) {
+          feedHead(headPos, 180);
+          fc.stepFrame(25);
+          if (
+            session.getSnapshot().stage === 'fighting' &&
+            session.getSnapshot().presentation === 'eyes'
+          ) {
+            break;
+          }
+        }
+      }
       feedHead(headPos, 180);
       pushGrip({});
       fc.stepFrame(20);
@@ -1239,6 +1265,20 @@ test('Stage 06 QuestArenaSession neutralizes open swings, guard, and evasion on 
     if (mode === 'pause') {
       session.setAppActive(true);
       session.ready();
+      for (let i = 0; i < 180; i++) {
+        feedHead([0, 1.5, 0], 180);
+        fc.stepFrame(25);
+        if (
+          session.getSnapshot().stage === 'fighting' &&
+          session.getSnapshot().presentation === 'eyes'
+        ) {
+          break;
+        }
+      }
+    }
+    if (mode === 'unfocused' && session.getSnapshot().paused) {
+      pushGrip({});
+      assert.equal(session.ready().reason, 'resumed');
       for (let i = 0; i < 180; i++) {
         feedHead([0, 1.5, 0], 180);
         fc.stepFrame(25);
@@ -1461,6 +1501,8 @@ test('Stage 06 QuestArenaSession requires physical hand exit after guard-exhaust
     cpuFirstDelay: 0.05,
     cpuRecovery: 1.5,
     guardPunchCost: 95,
+    punchDamage: 2,
+    uppercutDamage: 4,
     punchHitstop: 0,
     uppercutHitstop: 0,
     blockHitstop: 0,
@@ -1480,9 +1522,11 @@ test('Stage 06 QuestArenaSession requires physical hand exit after guard-exhaust
   }
   assert.equal(sawExhausted, true, 'CPU punches break guard into exhausted state');
 
-  // Keep hands stationary inside guard volume past guardRecovery (0.65s) + regen > guardMinimum -> must NOT auto-re-raise!
+  // Hands stay inside the guard volume through the 3.0s recharge delay and refill to 100.
+  // That is ~5.86s, up to 360 frames at 20ms. Guard must not auto-re-raise.
+  const fullGuardStamina = QUEST_ARENA_RULES.guardCapacity ?? ARENA_RULES.guardCapacity;
   let sawRecoveredStamina = false;
-  for (let i = 0; i < 120; i++) {
+  for (let i = 0; i < 360; i++) {
     ctx.feedHead([0, 1.5, 0], 180);
     pushGrip({ leftGripPos: [-0.15, 1.48, -0.3], rightGripPos: [0.15, 1.48, -0.3] });
     fc.stepFrame(20);
@@ -1490,7 +1534,8 @@ test('Stage 06 QuestArenaSession requires physical hand exit after guard-exhaust
     assert.equal(blue.guardHeld, false);
     if (
       blue.guardState === 'off' &&
-      blue.guardStamina >= ARENA_RULES.guardMinimum &&
+      blue.guardStamina === fullGuardStamina &&
+      !blue.staminaExhausted &&
       blue.guardRecoveryRemaining === 0
     ) {
       sawRecoveredStamina = true;
@@ -1500,12 +1545,22 @@ test('Stage 06 QuestArenaSession requires physical hand exit after guard-exhaust
   assert.equal(sawRecoveredStamina, true, 'guard stamina recovered while hands remained up');
   assert.equal(session.getMatchSnapshot().blue.guardHeld, false);
 
-  // Drop hands physically out of guard volume, wait for idle if hit, then re-enter -> guard re-raises cleanly.
-  for (let i = 0; i < 20; i++) {
+  // Easy solo keeps swinging on its own cadence. This check is the physical
+  // hand release, so stop further CPU actions and let any swing already in
+  // the air finish before the hands come back up.
+  session.getMatch().round.setCpuEnabled(false);
+  let released = false;
+  for (let i = 0; i < 90; i++) {
     ctx.feedHead([0, 1.5, 0], 180);
     pushGrip({ leftGripPos: [-0.2, 1.15, -0.1], rightGripPos: [0.2, 1.15, -0.1] });
     fc.stepFrame(20);
+    const blue = session.getMatchSnapshot().blue;
+    if (!blue.guardHeld && (blue.mode === 'idle' || blue.mode === 'walk') && blue.canBlock) {
+      released = true;
+      break;
+    }
   }
+  assert.equal(released, true, 'hands left the guard volume and the fighter can block again');
   for (let i = 0; i < 30; i++) {
     ctx.feedHead([0, 1.5, 0], 180);
     pushGrip({ leftGripPos: [-0.15, 1.48, -0.3], rightGripPos: [0.15, 1.48, -0.3] });
@@ -1628,7 +1683,12 @@ test('QUEST_COMBAT_GESTURE_THRESHOLDS with followLiveHead detects snap-punches, 
   const rgPush = (n, l, rg, hPos = [0, 1.5, 0]) => {
     const ns = (n + 1) * 14 * 1_000_000;
     return raiseGuardClassifier.push({
-      sample: makeGripCombatSample({ seq: 8000 + n, capturedNs: ns, leftGripPos: l, rightGripPos: rg }),
+      sample: makeGripCombatSample({
+        seq: 8000 + n,
+        capturedNs: ns,
+        leftGripPos: l,
+        rightGripPos: rg,
+      }),
       status: 'live',
       head: { t: n * 14, position: hPos, forward: [0, 0, -1], up: [0, 1, 0] },
       nowNs: ns + 1_000_000,
@@ -1638,8 +1698,14 @@ test('QUEST_COMBAT_GESTURE_THRESHOLDS with followLiveHead detects snap-punches, 
   // 1-frame async settle: left arrives inside guard 1 frame before right.
   const async1 = rgPush(1, [-0.14, 1.38, -0.26], [0.14, 1.34, -0.22]);
   const async2 = rgPush(2, [-0.14, 1.38, -0.26], [0.14, 1.38, -0.26]);
-  assert.equal(async1.some((x) => x.type === 'punch' || x.type === 'uppercut'), false);
-  assert.equal(async2.some((x) => x.type === 'punch' || x.type === 'uppercut'), false);
+  assert.equal(
+    async1.some((x) => x.type === 'punch' || x.type === 'uppercut'),
+    false
+  );
+  assert.equal(
+    async2.some((x) => x.type === 'punch' || x.type === 'uppercut'),
+    false
+  );
   for (let k = 3; k <= 7; k++) rgPush(k, [-0.14, 1.38, -0.26], [0.14, 1.38, -0.26]);
   assert.equal(raiseGuardClassifier.snapshot().guard, true);
   // Fast snap-punch straight out of held guard (<75ms) immediately drops guard and fires punch (H1+M2).
@@ -1648,20 +1714,35 @@ test('QUEST_COMBAT_GESTURE_THRESHOLDS with followLiveHead detects snap-punches, 
   for (const z of [-0.36, -0.46, -0.39, -0.26]) {
     outFromGuard.push(...rgPush(rgStep++, [-0.14, 1.38, -0.26], [0.14, 1.38, z]));
   }
-  assert.equal(outFromGuard.some((x) => x.type === 'guard' && !x.held), true);
-  assert.equal(outFromGuard.some((x) => x.type === 'punch' && x.hand === 'right'), true);
+  assert.equal(
+    outFromGuard.some((x) => x.type === 'guard' && !x.held),
+    true
+  );
+  assert.equal(
+    outFromGuard.some((x) => x.type === 'punch' && x.hand === 'right'),
+    true
+  );
 
   // 5. M3: Leaning forward 12cm at full extension must NOT falsely rearm while hand stays extended in world space.
+  // The eased gate dispatches on the second fast capture, before the zero-speed duplicate.
   rgPush(20, [-0.14, 1.38, -0.26], [0.14, 1.38, -0.26], [0, 1.5, 0]);
-  rgPush(21, [-0.14, 1.38, -0.26], [0.14, 1.38, -0.4], [0, 1.5, 0]);
-  rgPush(22, [-0.14, 1.38, -0.26], [0.14, 1.38, -0.48], [0, 1.5, 0]);
-  const firstPunch = rgPush(23, [-0.14, 1.38, -0.26], [0.14, 1.38, -0.48], [0, 1.5, 0]);
-  assert.equal(firstPunch.some((x) => x.type === 'punch'), true);
+  const extensionPunch = [
+    ...rgPush(21, [-0.14, 1.38, -0.26], [0.14, 1.38, -0.4], [0, 1.5, 0]),
+    ...rgPush(22, [-0.14, 1.38, -0.26], [0.14, 1.38, -0.48], [0, 1.5, 0]),
+    ...rgPush(23, [-0.14, 1.38, -0.26], [0.14, 1.38, -0.48], [0, 1.5, 0]),
+  ];
+  assert.equal(
+    extensionPunch.some((x) => x.type === 'punch'),
+    true
+  );
   // Lean forward 12cm without retracting right fist, then shift forward slightly: must stay disarmed until fist retracts.
   const leanNoRetract = rgPush(24, [-0.14, 1.38, -0.26], [0.14, 1.38, -0.48], [0, 1.5, -0.12]);
   const afterLean = rgPush(25, [-0.14, 1.38, -0.26], [0.14, 1.38, -0.58], [0, 1.5, -0.12]);
   const stopAfterLean = rgPush(26, [-0.14, 1.38, -0.26], [0.14, 1.38, -0.58], [0, 1.5, -0.12]);
-  assert.equal([...leanNoRetract, ...afterLean, ...stopAfterLean].some((x) => x.type === 'punch'), false);
+  assert.equal(
+    [...leanNoRetract, ...afterLean, ...stopAfterLean].some((x) => x.type === 'punch'),
+    false
+  );
 
   // 6. Medium #2: Non-reversing uppercut settled within close guard bounds out of an active guard must NOT be suppressed.
   const guardUpp = createQuestGestureClassifier({
@@ -1695,8 +1776,396 @@ test('QUEST_COMBAT_GESTURE_THRESHOLDS with followLiveHead detects snap-punches, 
   ]) {
     uppOut.push(...guPush(k, [0.14, y, -0.22]));
   }
-  assert.equal(uppOut.some((x) => x.type === 'guard' && !x.held), true);
-  assert.equal(uppOut.some((x) => x.type === 'uppercut' && x.hand === 'right'), true);
+  assert.equal(
+    uppOut.some((x) => x.type === 'guard' && !x.held),
+    true
+  );
+  assert.equal(
+    uppOut.some((x) => x.type === 'uppercut' && x.hand === 'right'),
+    true
+  );
+});
+
+test('combat punch settle dispatches a fast follow-through without stealing uppercuts', () => {
+  const { QUEST_COMBAT_GESTURE_THRESHOLDS } = require('../src/features/quest-vr/quest-gesture.ts');
+  const frame = { yaw: 180, origin: [0, 1.5, 0] };
+  const drive = (thresholds, forwards, dtMs) => {
+    const classifier = createQuestGestureClassifier({
+      poseSource: 'grip',
+      thresholds,
+      frame,
+    });
+    const intents = [];
+    forwards.forEach((forward, index) => {
+      const ns = (index + 1) * dtMs * 1_000_000;
+      intents.push(
+        ...classifier.push({
+          sample: makeGripCombatSample({
+            seq: 9000 + index,
+            capturedNs: ns,
+            rightGripPos: [0.16, 1.35, -forward],
+          }),
+          status: 'live',
+          nowNs: ns + 1_000_000,
+        })
+      );
+    });
+    return intents;
+  };
+
+  const fast = [];
+  for (let i = 0; i < 16; i++) fast.push(0.05 + i * 0.012);
+  const combatPunch = drive(QUEST_COMBAT_GESTURE_THRESHOLDS, fast, 10);
+  assert.equal(
+    combatPunch.some((intent) => intent.type === 'punch' && intent.hand === 'right'),
+    true,
+    'two fast captures dispatch once forward travel crosses 0.12 m'
+  );
+  assert.equal(
+    drive(PROVISIONAL_QUEST_GESTURE_THRESHOLDS, fast, 10).some((intent) => intent.type === 'punch'),
+    false,
+    'provisional corpus keeps the legacy settle gate'
+  );
+
+  const held = [0, 0.15];
+  for (let i = 1; i <= 6; i++) held.push(0.15 + i * 0.0104);
+  const timed = drive(QUEST_COMBAT_GESTURE_THRESHOLDS, held, 20);
+  assert.equal(
+    timed.some((intent) => intent.type === 'punch'),
+    true,
+    '80 ms after the travel threshold dispatches without slowing under 0.32 m/s'
+  );
+
+  const upper = createQuestGestureClassifier({
+    poseSource: 'grip',
+    thresholds: QUEST_COMBAT_GESTURE_THRESHOLDS,
+    frame,
+  });
+  const upperIntents = [];
+  for (let i = 0; i < 8; i++) {
+    const ns = (i + 1) * 12 * 1_000_000;
+    upperIntents.push(
+      ...upper.push({
+        sample: makeGripCombatSample({
+          seq: 9100 + i,
+          capturedNs: ns,
+          rightGripPos: [0.12, 1.2 + i * 0.035, -0.08],
+        }),
+        status: 'live',
+        nowNs: ns + 1_000_000,
+      })
+    );
+  }
+  const ns = 9 * 12 * 1_000_000;
+  upperIntents.push(
+    ...upper.push({
+      sample: makeGripCombatSample({
+        seq: 9108,
+        capturedNs: ns,
+        rightGripPos: [0.12, 1.2 + 7 * 0.035, -0.08],
+      }),
+      status: 'live',
+      nowNs: ns + 1_000_000,
+    })
+  );
+  assert.equal(
+    upperIntents.some((intent) => intent.type === 'punch'),
+    false
+  );
+  assert.equal(
+    upperIntents.some((intent) => intent.type === 'uppercut' && intent.hand === 'right'),
+    true
+  );
+
+  const jumped = createQuestGestureClassifier({
+    poseSource: 'grip',
+    thresholds: QUEST_COMBAT_GESTURE_THRESHOLDS,
+    frame,
+  });
+  const jumpNs = [10, 20, 30].map((ms) => ms * 1_000_000);
+  jumped.push({
+    sample: makeGripCombatSample({
+      seq: 9200,
+      capturedNs: jumpNs[0],
+      rightGripPos: [0.16, 1.35, -0.05],
+    }),
+    status: 'live',
+    nowNs: jumpNs[0] + 1_000_000,
+  });
+  jumped.push({
+    sample: makeGripCombatSample({
+      seq: 9201,
+      capturedNs: jumpNs[1],
+      rightGripPos: [0.16, 1.35, -0.12],
+    }),
+    status: 'live',
+    nowNs: jumpNs[1] + 1_000_000,
+  });
+  const rejected = jumped.push({
+    sample: makeGripCombatSample({
+      seq: 9202,
+      capturedNs: jumpNs[2],
+      rightGripPos: [0.16, 1.35, -0.7],
+    }),
+    status: 'live',
+    nowNs: jumpNs[2] + 1_000_000,
+  });
+  assert.equal(
+    rejected.some((intent) => intent.type === 'punch' || intent.type === 'uppercut'),
+    false
+  );
+});
+
+test('combat thresholds register scooping uppercuts without turning punches, guard raises, or ducks into uppercuts', () => {
+  const { QUEST_COMBAT_GESTURE_THRESHOLDS } = require('../src/features/quest-vr/quest-gesture.ts');
+  assert.equal(QUEST_COMBAT_GESTURE_THRESHOLDS.uppercutUpM, 0.08);
+  assert.equal(QUEST_COMBAT_GESTURE_THRESHOLDS.uppercutMinUpRatio, 0.6);
+  assert.equal(QUEST_COMBAT_GESTURE_THRESHOLDS.uppercutMaxLateralM, 0.3);
+  assert.equal(PROVISIONAL_QUEST_GESTURE_THRESHOLDS.uppercutUpM, 0.12);
+  assert.equal(PROVISIONAL_QUEST_GESTURE_THRESHOLDS.uppercutMinUpRatio, 1.2);
+  assert.equal(PROVISIONAL_QUEST_GESTURE_THRESHOLDS.uppercutMaxLateralM, 0.1);
+  assert.equal(QUEST_COMBAT_GESTURE_THRESHOLDS.punchForwardM, 0.12);
+  assert.equal(QUEST_COMBAT_GESTURE_THRESHOLDS.punchMaxUpRatio, 0.6);
+  assert.equal(QUEST_COMBAT_GESTURE_THRESHOLDS.punchMaxLateralM, 0.28);
+  assert.equal(ARENA_RULES.uppercutWindow, 0.45);
+  assert.equal(QUEST_ARENA_RULES.uppercutWindow, 2);
+
+  const head = { t: 0, position: [0, 1.5, 0], forward: [0, 0, -1], up: [0, 1, 0] };
+  const calibration = {
+    origin: [0, 1.5, 0],
+    yaw: 180,
+    posture: 'standing',
+    source: 'solo',
+    entry: 1,
+  };
+  const strikesOf = (rights, lefts) => {
+    const classifier = createQuestGestureClassifier({
+      poseSource: 'grip',
+      thresholds: QUEST_COMBAT_GESTURE_THRESHOLDS,
+      followLiveHead: true,
+      frame: { yaw: 180, origin: [0, 1.5, 0] },
+    });
+    const intents = [];
+    rights.forEach((right, index) => {
+      const ns = (index + 1) * 14 * 1_000_000;
+      intents.push(
+        ...classifier.push({
+          sample: makeGripCombatSample({
+            seq: 12000 + index,
+            capturedNs: ns,
+            leftGripPos: lefts?.[index] ?? [-0.24, 1.15, -0.04],
+            rightGripPos: right,
+          }),
+          status: 'live',
+          head: { ...head, t: index },
+          calibration,
+          nowNs: ns + 1_000_000,
+        })
+      );
+    });
+    return intents.filter((intent) => intent.type === 'punch' || intent.type === 'uppercut');
+  };
+  const line = (from, to, steps, hold = 2) => {
+    const points = [];
+    for (let i = 0; i <= steps; i += 1) points.push(lerp(from, to, i / steps));
+    for (let i = 0; i < hold; i += 1) points.push(to);
+    return points;
+  };
+
+  // 0.14 m up and 0.18 m forward. The old 1.0 ratio rejected this, and the punch gate rejected it too.
+  const scoop = strikesOf(line([0.16, 1.22, -0.12], [0.16, 1.36, -0.3], 5));
+  assert.equal(
+    scoop.some((intent) => intent.type === 'uppercut' && intent.hand === 'right'),
+    true
+  );
+  assert.equal(
+    scoop.some((intent) => intent.type === 'punch'),
+    false
+  );
+
+  // 0.09 m up is under the old 0.12 m bar and under punch travel.
+  const shortScoop = strikesOf(line([0.16, 1.22, -0.12], [0.16, 1.31, -0.17], 4));
+  assert.equal(
+    shortScoop.some((intent) => intent.type === 'uppercut' && intent.hand === 'right'),
+    true
+  );
+  assert.equal(
+    shortScoop.some((intent) => intent.type === 'punch'),
+    false
+  );
+
+  // Peak reversal of 0.04 m ends the excursion without a zero-speed hold.
+  const reversed = strikesOf([
+    [0.16, 1.2, -0.12],
+    [0.16, 1.24, -0.15],
+    [0.16, 1.28, -0.18],
+    [0.16, 1.3, -0.2],
+    [0.16, 1.26, -0.2],
+  ]);
+  assert.equal(
+    reversed.some((intent) => intent.type === 'uppercut' && intent.hand === 'right'),
+    true
+  );
+  assert.equal(
+    reversed.some((intent) => intent.type === 'punch'),
+    false
+  );
+
+  // Forward chamber, then two upward-dominant samples. Ratio at the crest stays under 0.6.
+  const velocityScoop = strikesOf([
+    [0.16, 1.2, -0.08],
+    [0.16, 1.2, -0.18],
+    [0.16, 1.2, -0.21],
+    [0.16, 1.255, -0.24],
+    [0.16, 1.31, -0.27],
+    [0.16, 1.315, -0.3],
+    [0.16, 1.315, -0.3],
+  ]);
+  assert.equal(
+    velocityScoop.some((intent) => intent.type === 'uppercut' && intent.hand === 'right'),
+    true,
+    'upward-dominant crest still uppercuts when forward travel wins the ratio'
+  );
+  assert.equal(
+    velocityScoop.some((intent) => intent.type === 'punch'),
+    false
+  );
+
+  const straight = strikesOf(line([0.16, 1.3, -0.08], [0.16, 1.32, -0.32], 4));
+  assert.equal(
+    straight.some((intent) => intent.type === 'punch' && intent.hand === 'right'),
+    true
+  );
+  assert.equal(
+    straight.some((intent) => intent.type === 'uppercut'),
+    false
+  );
+
+  // 0.09 m up against 0.24 m forward is a rising punch, not an uppercut.
+  const risingPunch = strikesOf(line([0.16, 1.22, -0.08], [0.16, 1.31, -0.32], 5));
+  assert.equal(
+    risingPunch.some((intent) => intent.type === 'punch' && intent.hand === 'right'),
+    true
+  );
+  assert.equal(
+    risingPunch.some((intent) => intent.type === 'uppercut'),
+    false
+  );
+
+  const guardClassifier = createQuestGestureClassifier({
+    poseSource: 'grip',
+    thresholds: QUEST_COMBAT_GESTURE_THRESHOLDS,
+    followLiveHead: true,
+    frame: { yaw: 180, origin: [0, 1.5, 0] },
+  });
+  const guardIntents = [];
+  const guardKeys = [
+    [
+      [-0.14, 1.15, -0.05],
+      [0.14, 1.15, -0.05],
+    ],
+    [
+      [-0.14, 1.28, -0.16],
+      [0.14, 1.28, -0.16],
+    ],
+    [
+      [-0.14, 1.38, -0.26],
+      [0.14, 1.38, -0.26],
+    ],
+    [
+      [-0.14, 1.38, -0.26],
+      [0.14, 1.38, -0.26],
+    ],
+    [
+      [-0.14, 1.38, -0.26],
+      [0.14, 1.38, -0.26],
+    ],
+    [
+      [-0.14, 1.38, -0.26],
+      [0.14, 1.38, -0.26],
+    ],
+    [
+      [-0.14, 1.38, -0.26],
+      [0.14, 1.38, -0.26],
+    ],
+    [
+      [-0.14, 1.38, -0.26],
+      [0.14, 1.38, -0.26],
+    ],
+  ];
+  guardKeys.forEach(([left, right], index) => {
+    const ns = (index + 1) * 14 * 1_000_000;
+    guardIntents.push(
+      ...guardClassifier.push({
+        sample: makeGripCombatSample({
+          seq: 13000 + index,
+          capturedNs: ns,
+          leftGripPos: left,
+          rightGripPos: right,
+        }),
+        status: 'live',
+        head: { ...head, t: index },
+        calibration,
+        nowNs: ns + 1_000_000,
+      })
+    );
+  });
+  assert.equal(
+    guardIntents.some((intent) => intent.type === 'punch' || intent.type === 'uppercut'),
+    false,
+    'chin-level guard raise does not strike'
+  );
+  assert.equal(guardClassifier.snapshot().guard, true);
+
+  const duckClassifier = createQuestGestureClassifier({
+    poseSource: 'grip',
+    thresholds: QUEST_COMBAT_GESTURE_THRESHOLDS,
+    followLiveHead: true,
+    frame: { yaw: 180, origin: [0, 1.5, 0] },
+  });
+  const duckIntents = [];
+  for (let index = 0; index < 4; index += 1) {
+    const ns = (index + 1) * 14 * 1_000_000;
+    duckIntents.push(
+      ...duckClassifier.push({
+        sample: makeGripCombatSample({
+          seq: 14000 + index,
+          capturedNs: ns,
+          leftGripPos: [-0.24, 1.15, -0.04],
+          rightGripPos: [0.16, 1.22, -0.12],
+        }),
+        status: 'live',
+        head: {
+          t: index,
+          position: [0, index === 0 ? 1.5 : 1.3, 0],
+          forward: [0, 0, -1],
+          up: [0, 1, 0],
+        },
+        calibration,
+        nowNs: ns + 1_000_000,
+      })
+    );
+  }
+  assert.equal(
+    duckIntents.some((intent) => intent.type === 'head' && intent.duck),
+    true
+  );
+  assert.equal(
+    duckIntents.some((intent) => intent.type === 'punch' || intent.type === 'uppercut'),
+    false
+  );
+
+  const wide = strikesOf(line([0.05, 1.22, -0.12], [0.33, 1.34, -0.2], 5));
+  assert.equal(
+    wide.some((intent) => intent.type === 'uppercut' && intent.hand === 'right'),
+    true,
+    '0.28 m of lateral travel still fits the widened uppercut'
+  );
+  const tooWide = strikesOf(line([0.05, 1.22, -0.12], [0.41, 1.34, -0.18], 5));
+  assert.equal(
+    tooWide.some((intent) => intent.type === 'uppercut' || intent.type === 'punch'),
+    false
+  );
 });
 
 test('QuestArenaSession dispatches targeted OpenXR haptics, live combatHud, dodge feedback, and handles haptic errors safely', () => {
@@ -1722,7 +2191,13 @@ test('QuestArenaSession dispatches targeted OpenXR haptics, live combatHud, dodg
   };
   let liveHeadState = {
     sample: currentHead,
-    calibration: { origin: [...calOrigin], yaw: calYaw, posture: 'standing', source: 'solo', entry: 1 },
+    calibration: {
+      origin: [...calOrigin],
+      yaw: calYaw,
+      posture: 'standing',
+      source: 'solo',
+      entry: 1,
+    },
     recentering: false,
     refEpoch,
     referenceResets: 0,
@@ -1754,9 +2229,13 @@ test('QuestArenaSession dispatches targeted OpenXR haptics, live combatHud, dodg
   );
   session.solo();
   const s = session.getSnapshot();
-  for (const a of ['arena', 'blue', 'red']) session.assetLoaded(s.lease, s.token, s.placementVersion, a);
+  for (const a of ['arena', 'blue', 'red'])
+    session.assetLoaded(s.lease, s.token, s.placementVersion, a);
   session.ready();
-  for (let i = 0; i < 120; i++) fc.stepFrame(20);
+  for (let i = 0; i < 280; i++) {
+    fc.stepFrame(20);
+    if (session.getSnapshot().stage === 'fighting') break;
+  }
   assert.equal(session.getSnapshot().presentation, 'eyes');
   assert.ok(session.getSnapshot().combatHud, 'eyes presentation exposes live combatHud');
 
@@ -1781,19 +2260,28 @@ test('QuestArenaSession dispatches targeted OpenXR haptics, live combatHud, dodg
   const snapZ = [-0.15, -0.25, -0.4, -0.45, -0.35, -0.22, -0.15];
   for (const z of snapZ) pushGrips([-0.2, 1.28, z], [0.2, 1.28, -0.15]);
   for (let i = 0; i < 45; i++) pushGrips([-0.2, 1.28, -0.15], [0.2, 1.28, -0.15]);
-  assert.ok(hapticsLog.some((h) => h.handMask === 1), 'left hand haptic actuated on left hit');
+  assert.ok(
+    hapticsLog.some((h) => h.handMask === 1),
+    'left hand haptic actuated on left hit'
+  );
   assert.ok(session.getSnapshot().combatHud.opponentHealth < 100);
 
   // Throw right-hand snap punch -> Right haptic fires (mask 2).
   for (const z of snapZ) pushGrips([-0.2, 1.28, -0.15], [0.2, 1.28, z]);
   for (let i = 0; i < 45; i++) pushGrips([-0.2, 1.28, -0.15], [0.2, 1.28, -0.15]);
-  assert.ok(hapticsLog.some((h) => h.handMask === 2), 'right hand haptic actuated on right hit');
+  assert.ok(
+    hapticsLog.some((h) => h.handMask === 2),
+    'right hand haptic actuated on right hit'
+  );
 
   // Verify HUD builder output is within QuestPanel compositor bounds across combat/presenting/finished stages (H3, L1).
   const spec = buildQuestCombatHud(session.getSnapshot().combatHud);
   assert.ok(spec.ops.length >= 1 && spec.ops.length <= 160);
   assert.ok(spec.widthM <= 2 && spec.heightM <= 2);
-  const pose = questCombatHudPose(liveHeadState.calibration, session.getSnapshot().combatHud.redBearingOffsetDeg);
+  const pose = questCombatHudPose(
+    liveHeadState.calibration,
+    session.getSnapshot().combatHud.redBearingOffsetDeg
+  );
   assert.equal(pose.pose.length, 7);
   // Medium #1: local pose agrees with calibrated world pose when rotated 180 deg, and clamps bearing to +-75 deg.
   const localClamped = questCombatHudLocalPose(120);
@@ -1811,15 +2299,44 @@ test('QuestArenaSession dispatches targeted OpenXR haptics, live combatHud, dodg
     playerHealth: 70,
     opponentHealth: 0,
   });
-  assert.ok(presentingKo.ops.some((op) => op.op === 'text' && /KNOCKOUT/.test(op.text)));
-  assert.equal(presentingKo.ops.some((op) => op.op === 'text' && /DRAW/.test(op.text)), false);
+  assert.equal(presentingKo.heightPx, 260);
+  assert.ok(presentingKo.ops.some((op) => op.op === 'text' && op.text.includes('You')));
+  assert.ok(presentingKo.ops.some((op) => op.op === 'text' && op.text.includes('CPU')));
+  assert.equal(
+    presentingKo.ops.some((op) => op.op === 'text' && /KNOCKOUT/.test(op.text)),
+    false
+  );
+  assert.equal(
+    presentingKo.ops.some((op) => op.op === 'text' && /DRAW/.test(op.text)),
+    false
+  );
   const countdownHud = buildQuestCombatHud({
     ...session.getSnapshot().combatHud,
     stage: 'countdown',
+    countdownActive: true,
+    roundNumber: 1,
+    announcement: { id: 'round-1', key: 'round1' },
     evadeStatus: 'armed',
     event: null,
   });
-  assert.ok(countdownHud.ops.some((op) => op.op === 'text' && /GET READY/.test(op.text)));
+  assert.equal(countdownHud.expanded, true);
+  assert.equal(countdownHud.heightPx, 1080);
+  assert.ok(countdownHud.ops.some((op) => op.op === 'text' && /Round 1/.test(op.text)));
+  const indicatorHud = buildQuestCombatHud({
+    ...session.getSnapshot().combatHud,
+    fightIndicatorsEnabled: true,
+  });
+  assert.equal(indicatorHud.heightPx, 480);
+  assert.ok(indicatorHud.ops.length <= 160);
+  assert.ok(
+    indicatorHud.ops.some(
+      (op) =>
+        op.op === 'text' &&
+        /IN RANGE|STEP CLOSER|UPPERCUT READY|INCOMING ATTACK|WATCH THE WINDUP|DODGE READY|DODGE COOLDOWN|EVADING|RETURN TO CENTER|RESET DODGE|DODGE UNAVAILABLE|DASH READY \(A\)|GUARD UP|STAMINA RECHARGING/.test(
+          op.text
+        )
+    )
+  );
 
   // Haptic callback throwing must never crash session frame advance.
   shouldThrowHaptic = true;
@@ -1849,9 +2366,13 @@ test('QuestArenaSession dispatches targeted OpenXR haptics, live combatHud, dodg
   hapticsLog.length = 0;
   cpuSession.solo();
   const cs = cpuSession.getSnapshot();
-  for (const a of ['arena', 'blue', 'red']) cpuSession.assetLoaded(cs.lease, cs.token, cs.placementVersion, a);
+  for (const a of ['arena', 'blue', 'red'])
+    cpuSession.assetLoaded(cs.lease, cs.token, cs.placementVersion, a);
   cpuSession.ready();
-  for (let i = 0; i < 120; i++) fc.stepFrame(20);
+  for (let i = 0; i < 280; i++) {
+    fc.stepFrame(20);
+    if (cpuSession.getSnapshot().stage === 'fighting') break;
+  }
   const stepCpuFight = (yHead = 1.5, dtMs = 20) => {
     headT += dtMs;
     nowNs += dtMs * 1_000_000;
@@ -1883,10 +2404,22 @@ test('QuestArenaSession dispatches targeted OpenXR haptics, live combatHud, dodg
     }
   }
   assert.equal(sawTookHit, true, 'CPU punch landing fires took-hit HUD event');
-  assert.ok(hapticsLog.some((h) => h.handMask === 3), 'incoming CPU hit fires bilateral mask=3 haptic');
+  assert.ok(
+    hapticsLog.some((h) => h.handMask === 3),
+    'incoming CPU hit fires bilateral mask=3 haptic'
+  );
 
-  // Wait for hitstun/stagger to clear, then smoothly duck beneath incoming CPU punch and verify DODGED! event.
-  for (let i = 0; i < 35; i++) stepCpuFight(1.5, 20);
+  // Wait for the next readable punch windup, then duck under that swing.
+  let sawWindup = false;
+  for (let i = 0; i < 120; i++) {
+    stepCpuFight(1.5, 20);
+    const telegraph = cpuSession.getMatch().getQuestCombatTelemetry().redTelegraph;
+    if (telegraph?.kind === 'punch') {
+      sawWindup = true;
+      break;
+    }
+  }
+  assert.equal(sawWindup, true, 'CPU shows a punch windup before the dodge');
   let sawDodged = false;
   for (let i = 0; i < 5; i++) stepCpuFight(1.5 - (i + 1) * 0.04, 20);
   for (let i = 0; i < 45; i++) {
@@ -1931,7 +2464,10 @@ test('QuestArenaSession dispatches targeted OpenXR haptics, live combatHud, dodg
     if (typeof st === 'number') observedStamina.add(st);
   }
   unsubH2();
-  assert.ok(subPublishes < 18, `HUD quantization keeps publishes sparse (${subPublishes} across 46 ticks)`);
+  assert.ok(
+    subPublishes < 18,
+    `HUD quantization keeps publishes sparse (${subPublishes} across 46 ticks)`
+  );
   for (const val of observedStamina) {
     assert.ok(val % 5 === 0 || val < 5, `stamina ${val} must be quantized to 5-unit buckets`);
   }
@@ -1940,4 +2476,80 @@ test('QuestArenaSession dispatches targeted OpenXR haptics, live combatHud, dodg
   assert.equal(cpuSession.getSnapshot().combatHud?.evadeStatus, 'armed');
 
   cpuSession.dispose();
+});
+
+test('left-hand jabs register while the right hand is held in guard', () => {
+  const { QUEST_COMBAT_GESTURE_THRESHOLDS } = require('../src/features/quest-vr/quest-gesture.ts');
+  const classifier = createQuestGestureClassifier({
+    poseSource: 'grip',
+    thresholds: QUEST_COMBAT_GESTURE_THRESHOLDS,
+    followLiveHead: true,
+    frame: { yaw: 180, origin: [0, 1.5, 0] },
+  });
+  const right = [0.14, 1.38, -0.26];
+  const lefts = [
+    [-0.14, 1.38, -0.2],
+    [-0.14, 1.38, -0.36],
+    [-0.14, 1.38, -0.35],
+  ];
+  const timesMs = [10, 20, 55];
+  const intents = [];
+  lefts.forEach((left, index) => {
+    const ns = timesMs[index] * 1_000_000;
+    intents.push(
+      ...classifier.push({
+        sample: makeGripCombatSample({
+          seq: 15000 + index,
+          capturedNs: ns,
+          leftGripPos: left,
+          rightGripPos: right,
+        }),
+        status: 'live',
+        head: { t: timesMs[index], position: [0, 1.5, 0], forward: [0, 0, -1], up: [0, 1, 0] },
+        nowNs: ns + 1_000_000,
+      })
+    );
+  });
+  assert.equal(classifier.snapshot().guard, false, 'formal guard has not latched yet');
+  assert.equal(
+    intents.some((intent) => intent.type === 'punch' && intent.hand === 'left'),
+    true,
+    'a full left jab that settles inside 0.36 m is not swallowed'
+  );
+});
+
+test('compact jabs from guard survive the slow completion sample for either hand', () => {
+  const { QUEST_COMBAT_GESTURE_THRESHOLDS } = require('../src/features/quest-vr/quest-gesture.ts');
+  for (const hand of ['left', 'right']) {
+    const classifier = createQuestGestureClassifier({
+      poseSource: 'grip',
+      thresholds: QUEST_COMBAT_GESTURE_THRESHOLDS,
+      followLiveHead: true,
+      frame: { yaw: 180, origin: [0, 1.5, 0] },
+    });
+    const intents = [];
+    const timesMs = [10, 30, 50, 85];
+    const punchZ = [-0.2, -0.26, -0.325, -0.32];
+    punchZ.forEach((z, index) => {
+      const ns = timesMs[index] * 1_000_000;
+      intents.push(
+        ...classifier.push({
+          sample: makeGripCombatSample({
+            seq: 16000 + index,
+            capturedNs: ns,
+            leftGripPos: [-0.14, 1.38, hand === 'left' ? z : -0.26],
+            rightGripPos: [0.14, 1.38, hand === 'right' ? z : -0.26],
+          }),
+          status: 'live',
+          head: { t: timesMs[index], position: [0, 1.5, 0], forward: [0, 0, -1], up: [0, 1, 0] },
+          nowNs: ns + 1_000_000,
+        })
+      );
+    });
+    assert.equal(
+      intents.filter((intent) => intent.type === 'punch' && intent.hand === hand).length,
+      1,
+      `${hand} compact jab should register once`
+    );
+  }
 });

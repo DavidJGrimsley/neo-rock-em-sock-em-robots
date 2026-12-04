@@ -19,6 +19,17 @@ function duration(clip: string) {
   return entry.durationSeconds;
 }
 type Pose = FighterView & { elapsed: number; applied: boolean; lift: number };
+/** KO presentation timing. Defaults are the phone AR and multiplayer values. */
+export interface ArenaPresentationRules {
+  victoryRepeats: number;
+  victoryFinisher?: boolean;
+  hiddenVictor?: FighterId;
+  koHoldSeconds?: number;
+  /** Celebration seconds before `done`. The clip still finishes and settles to idle. */
+  victoryRevealSeconds?: number;
+  launchDuration: number;
+  settleDuration: number;
+}
 
 /** Presentation time starts when the renderer applies a command, never when a packet arrives. */
 export class ArenaPresentation {
@@ -26,11 +37,21 @@ export class ArenaPresentation {
   private sequence = -1;
   private poses: Record<FighterId, Pose>;
   private victoryPlays = 0;
+  private koHold = 0;
+  private celebration = 0;
   private readonly victoryRepeats: number;
+  private readonly rules: ArenaPresentationRules;
+  private readonly hiddenVictor: boolean;
 
-  constructor(knockout: Knockout, fighters: Record<FighterId, FighterView>) {
+  constructor(
+    knockout: Knockout,
+    fighters: Record<FighterId, FighterView>,
+    rules: ArenaPresentationRules = ARENA_RULES
+  ) {
     this.knockout = knockout;
-    this.victoryRepeats = knockout.matchVictory ? ARENA_RULES.victoryRepeats : 1;
+    this.rules = rules;
+    this.hiddenVictor = knockout.outcome !== 'draw' && rules.hiddenVictor === knockout.outcome;
+    this.victoryRepeats = this.hiddenVictor ? 0 : knockout.matchVictory ? rules.victoryRepeats : 1;
     this.poses = {
       blue: this.initial('blue', fighters.blue),
       red: this.initial('red', fighters.red),
@@ -67,11 +88,28 @@ export class ArenaPresentation {
     }
   }
   get done() {
+    if (this.revealed()) return true;
     return (
-      (this.knockout.outcome === 'draw' || this.victoryPlays === this.victoryRepeats) &&
+      (this.knockout.outcome === 'draw' ||
+        (this.hiddenVictor
+          ? this.victoryPlays === -1
+          : this.victoryPlays === this.victoryRepeats)) &&
       Object.values(this.poses).every(
         (pose) => pose.applied && (pose.mode === 'idle' || pose.mode === 'defeated')
       )
+    );
+  }
+  /** A visible winner has celebrated long enough for results while the loser stays down. */
+  private revealed() {
+    const reveal = this.rules.victoryRevealSeconds;
+    const winnerId = this.knockout.outcome;
+    if (reveal === undefined || winnerId === 'draw' || this.hiddenVictor) return false;
+    const loser = this.poses[winnerId === 'blue' ? 'red' : 'blue'];
+    return (
+      this.victoryPlays > 0 &&
+      this.celebration + 1e-7 >= reveal &&
+      loser.applied &&
+      loser.mode === 'defeated'
     );
   }
   private transition(
@@ -100,11 +138,12 @@ export class ArenaPresentation {
       const pose = this.poses[id];
       if (!pose.applied || pose.mode === 'idle' || pose.mode === 'defeated') continue;
       pose.elapsed += dt;
+      if (pose.mode === 'victory' && id === this.knockout.outcome) this.celebration += dt;
       const time =
         pose.mode === 'launch'
-          ? ARENA_RULES.launchDuration
+          ? this.rules.launchDuration
           : pose.mode === 'settling'
-            ? ARENA_RULES.settleDuration
+            ? this.rules.settleDuration
             : duration(pose.clip);
       if (pose.mode === 'launch') {
         pose.lift = launchLift(
@@ -124,7 +163,12 @@ export class ArenaPresentation {
       ) {
         this.victoryPlays++;
         this.transition(pose, 'victory');
-      } else if (pose.mode === 'victory' && pose.clip === 'Victory' && this.knockout.matchVictory) {
+      } else if (
+        pose.mode === 'victory' &&
+        pose.clip === 'Victory' &&
+        this.knockout.matchVictory &&
+        this.rules.victoryFinisher !== false
+      ) {
         this.transition(pose, 'victory', 'VictoryUppercut');
       } else
         this.transition(
@@ -143,6 +187,11 @@ export class ArenaPresentation {
     const winner = this.poses[winnerId];
     const loser = this.poses[winnerId === 'blue' ? 'red' : 'blue'];
     if (winner.mode === 'idle' && winner.applied && loser.mode === 'defeated' && loser.applied) {
+      if (this.hiddenVictor) {
+        this.koHold += dt;
+        if (this.koHold + 1e-7 >= (this.rules.koHoldSeconds ?? 0)) this.victoryPlays = -1;
+        return;
+      }
       this.victoryPlays = 1;
       this.transition(winner, 'victory');
     }

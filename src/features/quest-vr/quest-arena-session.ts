@@ -4,6 +4,7 @@ import {
   ARENA_RULES,
   type AnalogMovement,
   type ArenaAsset,
+  type ArenaAttackOutcome,
   type FighterId,
   type FighterTransform,
 } from '../arena-fighter/arena-controller.ts';
@@ -25,9 +26,12 @@ import {
 } from './quest-gesture.ts';
 import {
   DEFAULT_CALIBRATION,
+  wrap180,
   gameplayHeadPose,
+  questOpenXrPointToArenaContact,
   yawFromForward,
   type Calibration,
+  type RigAnchor,
 } from './quest-head-rig.ts';
 import {
   questHeadTracker,
@@ -55,12 +59,60 @@ import {
   QuestCombatFeedbackStream,
   type QuestCombatFeedbackEvent,
 } from './quest-combat-feedback.ts';
+import * as questTuning from './quest-tuning.ts';
 import {
+  createQuestTutorialController,
+  type QuestTutorialController,
+  type QuestTutorialStepId,
+  type QuestTutorialStepTransition,
+} from './quest-tutorial.ts';
+
+const {
   DEFAULT_QUEST_SETTINGS,
+  normalizeQuestCpuDifficulty,
+  normalizeQuestMovementMode,
   QUEST_TUNING,
+  questCpuRuleOverlay,
   questHapticPatternForFeedback,
-  type QuestUserSettings,
-} from './quest-tuning.ts';
+} = questTuning;
+
+type QuestRounds = 1 | 3 | 5;
+type QuestSessionSettings = questTuning.QuestUserSettings & {
+  rounds: QuestRounds;
+  fightIndicatorsEnabled: boolean;
+};
+type QuestExtendedPreference = questTuning.QuestMovementPreference & {
+  readRounds?: () => unknown;
+  writeRounds?: (rounds: QuestRounds) => void;
+  readFightIndicators?: () => unknown;
+  writeFightIndicators?: (enabled: boolean) => void;
+};
+type QuestExtendedCombatHudState = QuestCombatHudState & {
+  playerStaminaExhausted?: boolean;
+  opponentGuardStamina?: number;
+  opponentGuardMaxStamina?: number;
+  opponentStaminaExhausted?: boolean;
+  totalRounds?: QuestRounds;
+  fightIndicatorsEnabled?: boolean;
+  isTutorial?: boolean;
+  tutorialPrompt?: string | null;
+  tutorialStepLabel?: string | null;
+  tutorialStep?: QuestTutorialStepId | null;
+};
+
+const questTuningRecord = questTuning as Record<string, unknown>;
+function normalizeQuestMatchRoundsSafe(value: unknown): QuestRounds {
+  if (typeof questTuningRecord.normalizeQuestMatchRounds === 'function') {
+    return (questTuningRecord.normalizeQuestMatchRounds as (v: unknown) => QuestRounds)(value);
+  }
+  return value === 1 || value === 3 || value === 5 ? value : 3;
+}
+function normalizeQuestFightIndicatorsSafe(value: unknown): boolean {
+  if (typeof questTuningRecord.normalizeQuestFightIndicators === 'function') {
+    return (questTuningRecord.normalizeQuestFightIndicators as (v: unknown) => boolean)(value);
+  }
+  return value === true;
+}
 
 export const QUEST_ASSET_TIMEOUT_MS = 30_000;
 export const QUEST_READY_SAVED = 'Ready saved. Enter the ring to fight.';
@@ -71,23 +123,24 @@ export const QUEST_LEAVING = 'Leaving the headset…';
  *   `Fight_Arena.glb` inner rope/post edge (`0.22326`), keeping a 180-degree turned
  *   eye anchor (`0.205 + 0.01522 = 0.22022`) inside the ropes while freeing ~0.48 m
  *   of ring space compared to phone AR (`0.175`).
- * - `separation: 0.065`: 1.04 m origin-to-origin at 16x VR scale, putting the
- *   opponent's head front at 0.349 m and head center at 0.595 m ahead of the
- *   wearer's eyes (0.675 m from shoulders) so a natural standing jab reaches
- *   the opponent's face and Stage 06 head/chest targets without leaning, while
- *   still preserving >= 0.149 m eye-to-idle-head clearance at full +0.20 m
- *   forward lean, >= 0.028 m chest-to-guard-glove clearance, >= 0.23 m walking
- *   toe-to-toe clearance, and `Combo_Punch` (`<= 0.114`) / AI reach (`0.095`).
+ * - `separation: 0.090`: origin-to-origin gap. The CPU holds at preferred range
+ *   0.096 ± 0.006, which sits inside punch reach 0.114, so Red closes into
+ *   range instead of camping outside it. Punch contact sweeps use stock
+ *   `Combo_Punch` clips. Quest uppercuts may use `_Q` samples plus
+ *   `uppercutContactPadding`.
+ * - `reach: 0.114` / `uppercutReach: 0.096`.
  * - `stableFacing: true`: keeps player ring/body yaw fixed without opponent-orbit
  *   auto-turning while `QuestArenaSession` translates left-stick inputs into
  *   view-relative horizontal movement from live headset yaw.
  */
 export const QUEST_ARENA_RULES = {
   boundary: 0.205,
-  separation: 0.065,
-  reach: 0.095,
-  uppercutReach: 0.073,
+  separation: 0.09,
+  reach: 0.114,
+  uppercutReach: 0.096,
   uppercutActiveEnd: 0.68,
+  questAttackClipSuffix: '_Q',
+  uppercutContactPadding: 0.016,
   uppercutWindow: QUEST_TUNING.cpu.uppercutWindow,
   cpuPreferredRange: QUEST_TUNING.cpu.preferredRange,
   cpuMinimumRange: QUEST_TUNING.cpu.minimumRange,
@@ -97,7 +150,12 @@ export const QUEST_ARENA_RULES = {
   dashMinimum: 0.01,
   dashDuration: 0.24,
   dashRecovery: 0.25,
-  dashStaminaCost: 0,
+  dashStaminaCost: 30,
+  staminaUnifiedEnabled: true,
+  guardDrain: 0,
+  guardPunchCost: 30,
+  guardRegenDelay: 3.0,
+  guardMinimum: 1,
   headEvasionEnabled: true,
   evadeDuration: 0.75,
   evadeCooldown: 0.35,
@@ -141,10 +199,31 @@ export const QUEST_ARENA_RULES = {
   cpuReaction: QUEST_TUNING.cpu.reaction,
   cpuGuardReaction: QUEST_TUNING.cpu.guardReaction,
   cpuRewardReaction: QUEST_TUNING.cpu.rewardReaction,
+  questImmediateBlueContact: true,
+  questPunchComboChainAt: 0.26,
+  questLiveGloveContact: true,
+  questGloveContactRadius: 0.0125,
+  cpuGuardHoldSeconds: QUEST_TUNING.cpu.guardHoldSeconds ?? 0.8,
+  // First-person Blue cannot see its own victory dance. Hold on the fallen fighter, then results.
+  hiddenVictor: 'blue',
+  koHoldSeconds: 0.35,
+  resultUnlockSeconds: 0.75,
+  // A visible Red win plays one Victory, no finisher, and results after 1.2 s of it. The clip
+  // finishes behind the result card. Phone AR keeps two plays, the finisher, and a 2 s unlock.
+  victoryRepeats: 1,
+  victoryFinisher: false,
+  victoryRevealSeconds: 1.2,
 } as const;
 const sessionLease = 1;
 const MAX_STEP_DT_S = 0.05;
 const MAX_FRAME_DT_S = 0.1;
+const QUEST_MENU_ANCHOR_PAGES: readonly QuestMenuPage[] = [
+  'menu',
+  'settings',
+  'ring',
+  'pause',
+  'result',
+];
 
 export type QuestReadyReason =
   'no-match' | 'loading' | 'started' | 'resumed' | 'rematched' | 'active';
@@ -163,6 +242,7 @@ export interface QuestFighterPresentation {
 export interface QuestArenaView {
   page: QuestMenuPage;
   mode: 'solo' | null;
+  isTutorial?: boolean;
   stage: string | null;
   phase: string | null;
   placed: boolean;
@@ -177,6 +257,10 @@ export interface QuestArenaView {
   paused: boolean;
   appActive: boolean;
   pauseCalibration: Calibration | null;
+  /** Upright yaw-only anchor for every headset menu. Null while no menu is showing. */
+  menuAnchor: Calibration | null;
+  canRematch: boolean;
+  wins: { blue: number; red: number };
   menuVisible: boolean;
   menuButtonAvailable: boolean | null;
   message: string | null;
@@ -195,7 +279,9 @@ export interface QuestArenaView {
   presentation: 'menu' | 'side' | 'eyes';
   introActive: boolean;
   combatHud: QuestCombatHudState | null;
-  settings: QuestUserSettings;
+  settings: QuestSessionSettings;
+  /** False only when a saved preference says the tutorial has not been offered. */
+  tutorialSeen: boolean;
 }
 
 export type QuestHapticTrigger = (
@@ -238,6 +324,13 @@ function isActiveMatchStage(stage: string | null | undefined) {
   );
 }
 
+function requiresMatchTick(snapshot: ReturnType<ArenaMatch['getSnapshot']>) {
+  return (
+    isActiveMatchStage(snapshot.stage) ||
+    (snapshot.stage === 'finished' && (snapshot.countdown > 0 || snapshot.announcement !== null))
+  );
+}
+
 function menuLines(
   page: QuestMenuPage,
   stage: string | null,
@@ -261,12 +354,7 @@ function menuLines(
         : []),
     ];
   }
-  if (stage === 'finished') {
-    if (outcome === 'blue') return ['You won! Select Ready for a rematch.'];
-    if (outcome === 'red') return ['Red Mike won. Select Ready for a rematch.'];
-    if (outcome === 'draw') return ['Draw! Select Ready for a rematch.'];
-    return ['Match finished. Select Ready for a rematch.'];
-  }
+  if (stage === 'finished') return [];
   if (stage === 'fighting')
     return [
       'Fight active. Punch, uppercut when ready, raise both hands to guard, duck or weave, and use the left thumbstick + A to move or dash.',
@@ -280,6 +368,7 @@ export interface QuestArenaHeadSource {
   getSnapshot?: () => { calibration: Calibration };
   subscribeLive?: (listener: (event: QuestHeadLiveEvent) => void) => () => void;
   applyTurnDelta?: (deltaYawDeg: number) => void;
+  reanchorForRound?: (anchor: RigAnchor) => boolean;
 }
 
 function noopHapticTrigger() {
@@ -290,7 +379,8 @@ export function createQuestArenaSession(
   clock: QuestClock = defaultClock,
   headSource: QuestArenaHeadSource = questHeadTracker,
   rulesOverride?: Partial<typeof ARENA_RULES>,
-  initialHapticTrigger: QuestHapticTrigger = noopHapticTrigger
+  initialHapticTrigger: QuestHapticTrigger = noopHapticTrigger,
+  movementPreference?: QuestExtendedPreference
 ) {
   let activeHapticTrigger: QuestHapticTrigger = initialHapticTrigger;
   const nowFn = clock.now ?? (() => Date.now());
@@ -299,6 +389,8 @@ export function createQuestArenaSession(
 
   let match: ArenaMatch | null = null;
   let unsubscribe: (() => void) | null = null;
+  let isTutorial = false;
+  let tutorialController: QuestTutorialController | null = null;
   let page: QuestMenuPage = 'menu';
   let presentation: 'menu' | 'side' | 'eyes' = 'menu';
   let intro: {
@@ -334,16 +426,94 @@ export function createQuestArenaSession(
     menuAvailable: null,
   };
   let turnTriggerState: QuestTurnTriggerState = { snapArmed: false };
+  let hasFocusedLiveSample = false;
+  let bothHandsLostSinceMs: number | null = null;
+  let focusLatchGeneration: number | null = null;
+  let awaitingPausePoseRefresh = false;
+  let roundAnchorRoundId: number | null = null;
+  let roundAnchorSettled = false;
+  let roundAnchorResets = 0;
+  let syncingRoundAnchor = false;
   let lastActionSample: QuestInputSample | null = null;
   let locomotionNeedsNeutral = false;
   let paused = false;
   let pauseCalibration: Calibration | null = null;
-  let settings: QuestUserSettings = { ...DEFAULT_QUEST_SETTINGS };
+  let menuAnchor: Calibration | null = null;
+  let lastValidMenuYaw: number | null = null;
+  let anchoredMenuPage: QuestMenuPage | null = null;
+  let awaitingMenuAnchorRefresh = false;
+  const defaultSettings = DEFAULT_QUEST_SETTINGS as questTuning.QuestUserSettings &
+    Partial<QuestSessionSettings>;
+  let settings: QuestSessionSettings = {
+    ...defaultSettings,
+    rounds: normalizeQuestMatchRoundsSafe(defaultSettings.rounds),
+    fightIndicatorsEnabled: normalizeQuestFightIndicatorsSafe(
+      defaultSettings.fightIndicatorsEnabled
+    ),
+    cpuDifficulty: normalizeQuestCpuDifficulty(defaultSettings.cpuDifficulty),
+  };
+  try {
+    settings.movementMode = normalizeQuestMovementMode(movementPreference?.read());
+  } catch {
+    // Missing or corrupt native preferences must never prevent entering the arena.
+  }
+  try {
+    if (typeof movementPreference?.readRounds === 'function') {
+      settings.rounds = normalizeQuestMatchRoundsSafe(movementPreference.readRounds());
+    }
+  } catch {
+    // Missing or corrupt native preferences must never prevent entering the arena.
+  }
+  try {
+    if (typeof movementPreference?.readFightIndicators === 'function') {
+      settings.fightIndicatorsEnabled = normalizeQuestFightIndicatorsSafe(
+        movementPreference.readFightIndicators()
+      );
+    }
+  } catch {
+    // Missing or corrupt native preferences must never prevent entering the arena.
+  }
+  try {
+    if (typeof movementPreference?.readCpuDifficulty === 'function') {
+      settings.cpuDifficulty = normalizeQuestCpuDifficulty(movementPreference.readCpuDifficulty());
+    }
+  } catch {
+    settings.cpuDifficulty = 'easy';
+  }
+  let tutorialSeen = true;
+  try {
+    if (typeof movementPreference?.readTutorialSeen === 'function') {
+      const read = movementPreference.readTutorialSeen();
+      // A missing native method returns undefined. Only a real boolean counts,
+      // so unit tests without the preference keep the unseen offer hidden.
+      if (typeof read === 'boolean') tutorialSeen = read;
+    }
+  } catch {
+    tutorialSeen = true;
+  }
   let damageTintOpacity = 0;
-  let damageTintFadePerSecond = 0;
+  let damageVignette: {
+    phase: 'rise' | 'hold' | 'fade' | 'launch';
+    phaseMs: number;
+    riseFrom: number;
+    peak: number;
+    holdMs: number;
+    fadeMs: number;
+  } | null = null;
   const feedbackStream = new QuestCombatFeedbackStream();
   const feedbackListeners = new Set<(event: QuestCombatFeedbackEvent) => void>();
   let view: QuestArenaView = emptyView();
+  if (computeMenuVisible(null)) {
+    const openedHead = readHeadState();
+    rememberHorizontalYaw(openedHead);
+    // A fresh open may look straight down and still uses calibration yaw.
+    // A stale sample must not lock the menu; the first upright pose latches later.
+    if (isHeadSampleFresh(openedHead) && openedHead.sample) {
+      menuAnchor = captureUprightMenuAnchor(openedHead);
+      anchoredMenuPage = page;
+    }
+    view = emptyView();
+  }
   const listeners = new Set<() => void>();
   const frameListeners = new Set<(dtSeconds: number) => void>();
 
@@ -407,6 +577,7 @@ export function createQuestArenaSession(
   });
   let desiredGuardHeld = false;
   let guardNeedsPhysicalRelease = false;
+  let prevBlueExhausted = false;
   let latestInputNowNs: number | null | undefined = undefined;
   let lastProcessedLiveKey: {
     generation: number;
@@ -421,6 +592,93 @@ export function createQuestArenaSession(
   let activeHudEvent: QuestCombatHudEvent | null = null;
   let hudEventExpiresAt = 0;
   let lastEvadeKind: 'duck' | 'weave' | null = null;
+  let seenOutcomeId = 0;
+  const reportedOutcomeResolutions = new Set<number>();
+  let finisherDiagnostics: {
+    roundId: number;
+    lastReportSecond: number;
+    firstOutcomeId: number;
+    reportedOutcomes: Set<number>;
+    samples: number;
+    openSamples: number;
+    lastInput: Record<string, unknown> | null;
+    leftMinY: number;
+    leftMaxY: number;
+    rightMinY: number;
+    rightMaxY: number;
+  } | null = null;
+
+  function logFinisherState(activeMatch: ArenaMatch) {
+    const snap = activeMatch.getSnapshot();
+    if (snap.finisherRemaining <= 0 && !finisherDiagnostics) return;
+    const telemetry = activeMatch.getQuestCombatTelemetry();
+    if (snap.finisherRemaining > 0 && !finisherDiagnostics) {
+      const outcomes = activeMatch.getAttackOutcomes(0);
+      finisherDiagnostics = {
+        roundId: snap.roundId,
+        lastReportSecond: -1,
+        firstOutcomeId: Math.max(0, ...outcomes.map((outcome) => outcome.id)),
+        reportedOutcomes: new Set(),
+        samples: 0,
+        openSamples: 0,
+        lastInput: null,
+        leftMinY: Infinity,
+        leftMaxY: -Infinity,
+        rightMinY: Infinity,
+        rightMaxY: -Infinity,
+      };
+      console.warn(
+        '[QuestFinisher] started',
+        JSON.stringify({
+          roundId: snap.roundId,
+          distance: telemetry.distance,
+          uppercutReach: telemetry.uppercutReach,
+        })
+      );
+    }
+    const diagnostic = finisherDiagnostics;
+    if (!diagnostic) return;
+    for (const outcome of activeMatch.getAttackOutcomes(diagnostic.firstOutcomeId)) {
+      if (outcome.fighter !== 'blue' || diagnostic.reportedOutcomes.has(outcome.id)) continue;
+      if (outcome.resolution === 'pending') continue;
+      diagnostic.reportedOutcomes.add(outcome.id);
+      console.warn('[QuestFinisher] outcome', JSON.stringify(outcome));
+    }
+    if (snap.finisherRemaining <= 0 || snap.roundId !== diagnostic.roundId) {
+      console.warn(
+        '[QuestFinisher] ended',
+        JSON.stringify({
+          stage: snap.stage,
+          opponentMode: snap.red.mode,
+          samples: diagnostic.samples,
+          openSamples: diagnostic.openSamples,
+        })
+      );
+      finisherDiagnostics = null;
+      return;
+    }
+    const second = Math.floor(5 - snap.finisherRemaining);
+    if (second === diagnostic.lastReportSecond) return;
+    diagnostic.lastReportSecond = second;
+    const travel = (min: number, max: number) =>
+      Number.isFinite(min) && Number.isFinite(max) ? Math.round((max - min) * 1000) / 1000 : null;
+    console.warn(
+      '[QuestFinisher] status',
+      JSON.stringify({
+        remaining: Math.round(snap.finisherRemaining * 100) / 100,
+        distance: telemetry.distance,
+        uppercutReach: telemetry.uppercutReach,
+        playerMode: snap.blue.mode,
+        uppercutReady: snap.blue.uppercutReady,
+        canUppercut: snap.blue.canUppercut,
+        samples: diagnostic.samples,
+        openSamples: diagnostic.openSamples,
+        lastInput: diagnostic.lastInput,
+        leftVerticalTravelM: travel(diagnostic.leftMinY, diagnostic.leftMaxY),
+        rightVerticalTravelM: travel(diagnostic.rightMinY, diagnostic.rightMaxY),
+      })
+    );
+  }
 
   function emitHudEvent(
     kind: QuestCombatHudEventKind,
@@ -442,13 +700,30 @@ export function createQuestArenaSession(
     }
   }
 
+  function quantizeHudStamina(stamina: number, max: number, exhausted: boolean): number {
+    if (stamina <= 0) return 0;
+    if (exhausted && stamina < max) {
+      return Math.max(0, Math.min(max - 5, Math.floor(stamina / 5) * 5));
+    }
+    if (stamina < 5) return Math.ceil(stamina);
+    return Math.min(max, Math.round(stamina / 5) * 5);
+  }
+
   function buildCombatHud(
     snapshot: ReturnType<ArenaMatch['getSnapshot']>
   ): QuestCombatHudState | null {
-    if (!match || presentation !== 'eyes') return null;
+    if (!match) return null;
+    if (snapshot.stage !== 'countdown' && presentation !== 'eyes') return null;
     const telemetry = match.getQuestCombatTelemetry();
     const blue = snapshot.blue;
     const red = snapshot.red;
+    const blueExt = blue as typeof blue & { staminaExhausted?: boolean };
+    const redExt = red as typeof red & { staminaExhausted?: boolean };
+    const telExt = telemetry as typeof telemetry & {
+      blueStaminaExhausted?: boolean;
+      redStaminaExhausted?: boolean;
+      redGuardStamina?: number;
+    };
     const evadeStatus: QuestEvadeHudStatus = !telemetry.headEvasionEnabled
       ? 'unavailable'
       : telemetry.evadeOutOfBounds
@@ -465,14 +740,32 @@ export function createQuestArenaSession(
       telemetry.redAttacking && !telemetry.redAttacking.hitChecked
         ? { kind: telemetry.redAttacking.kind, hand: telemetry.redAttacking.hand }
         : null;
-    const quantizedStamina =
-      blue.guardStamina <= 0
-        ? 0
-        : blue.guardStamina < 5
-          ? Math.ceil(blue.guardStamina)
-          : Math.min(telemetry.guardCapacity, Math.round(blue.guardStamina / 5) * 5);
+    const playerStaminaExhausted = Boolean(
+      blueExt.staminaExhausted ?? telExt.blueStaminaExhausted ?? blue.guardState === 'exhausted'
+    );
+    const opponentStaminaExhausted = Boolean(
+      redExt.staminaExhausted ?? telExt.redStaminaExhausted ?? red.guardState === 'exhausted'
+    );
+    const opponentRawStamina =
+      typeof telExt.redGuardStamina === 'number' ? telExt.redGuardStamina : red.guardStamina;
+    const quantizedStamina = quantizeHudStamina(
+      blue.guardStamina,
+      telemetry.guardCapacity,
+      playerStaminaExhausted
+    );
+    const quantizedOpponentStamina = quantizeHudStamina(
+      opponentRawStamina,
+      telemetry.guardCapacity,
+      opponentStaminaExhausted
+    );
+    const tutorialHud =
+      isTutorial && tutorialController ? tutorialController.getHudState(blue.punchProgress) : null;
+    const effectivePunchProgress =
+      isTutorial && tutorialHud?.step === 'punch-combo'
+        ? tutorialHud.punchComboCount
+        : blue.punchProgress;
 
-    return {
+    const hudState: QuestExtendedCombatHudState = {
       stage: snapshot.stage,
       outcome: snapshot.outcome,
       playerHealth: blue.health,
@@ -482,15 +775,19 @@ export function createQuestArenaSession(
       playerGuardMaxStamina: telemetry.guardCapacity,
       playerGuardState: blue.guardState,
       playerGuardHeld: blue.guardHeld,
-      playerPunchProgress: blue.punchProgress,
-      playerUppercutReady: blue.uppercutReady,
+      playerStaminaExhausted,
+      playerPunchProgress: effectivePunchProgress,
+      playerUppercutReady: snapshot.finisherRemaining > 0 || blue.uppercutReady,
       playerUppercutWindowRemaining: Math.ceil(Math.max(0, blue.uppercutWindowRemaining) * 4) / 4,
-      opponentHealth: red.health,
+      opponentHealth: snapshot.finisherRemaining > 0 ? 0 : red.health,
       opponentMaxHealth: telemetry.maxHealth,
       opponentGuardState: red.guardState,
+      opponentGuardStamina: quantizedOpponentStamina,
+      opponentGuardMaxStamina: telemetry.guardCapacity,
+      opponentStaminaExhausted,
       opponentMode: red.mode,
       opponentAiState: telemetry.redAiState,
-      inPunchRange: telemetry.distance <= telemetry.reach + 0.002,
+      inPunchRange: telemetry.distance <= telemetry.reach,
       inUppercutRange: telemetry.distance <= telemetry.uppercutReach + 0.002,
       evadeStatus,
       evadeKind: lastEvadeKind,
@@ -506,7 +803,24 @@ export function createQuestArenaSession(
           }
         : null,
       event: activeHudEvent,
+      finisherRemaining: Math.ceil(snapshot.finisherRemaining * 4) / 4,
+      announcement: snapshot.announcement
+        ? { id: snapshot.announcement.id, key: snapshot.announcement.key }
+        : null,
+      countdown: snapshot.countdown,
+      roundNumber: snapshot.announcement?.key.startsWith('round')
+        ? Number(snapshot.announcement.key.slice(5))
+        : snapshot.matchRound,
+      wins: { blue: snapshot.wins.blue, red: snapshot.wins.red },
+      totalRounds: snapshot.rounds,
+      fightIndicatorsEnabled: settings.fightIndicatorsEnabled,
+      isTutorial,
+      tutorialStepLabel: tutorialHud?.stepLabel ?? null,
+      tutorialPrompt: tutorialHud?.prompt ?? null,
+      tutorialStep: tutorialHud?.step ?? null,
+      countdownActive: snapshot.stage === 'countdown',
     };
+    return hudState as QuestCombatHudState;
   }
 
   function computeMenuVisible(stage: string | null) {
@@ -522,6 +836,7 @@ export function createQuestArenaSession(
     return {
       page,
       mode: null,
+      isTutorial: false,
       stage: null,
       phase: null,
       placed: false,
@@ -536,6 +851,9 @@ export function createQuestArenaSession(
       paused,
       appActive,
       pauseCalibration: null,
+      menuAnchor,
+      canRematch: false,
+      wins: { blue: 0, red: 0 },
       menuVisible: computeMenuVisible(null),
       menuButtonAvailable: pauseTriggerState.menuAvailable,
       message: null,
@@ -553,6 +871,7 @@ export function createQuestArenaSession(
       introActive: intro !== null,
       combatHud: null,
       settings,
+      tutorialSeen,
     };
   }
 
@@ -682,6 +1001,63 @@ export function createQuestArenaSession(
     gestureClassifier.updateFrame(nextFrame);
   }
 
+  function rememberHorizontalYaw(head: QuestHeadStateSnapshot) {
+    const sample = head.sample;
+    if (!sample || !isHeadSampleFresh(head)) return;
+    const yaw = yawFromForward(sample.forward);
+    if (yaw !== null) lastValidMenuYaw = yaw;
+  }
+
+  function captureUprightMenuAnchor(
+    head: QuestHeadStateSnapshot,
+    requireFresh = true
+  ): Calibration {
+    const baseCal = fullCalibrationFromHeadState(head) ?? DEFAULT_CALIBRATION;
+    const sample = head.sample;
+    const sampleOk =
+      !!sample &&
+      Number.isFinite(sample.t) &&
+      Array.isArray(sample.position) &&
+      sample.position.length >= 3 &&
+      sample.position.slice(0, 3).every(Number.isFinite) &&
+      (!requireFresh || isHeadSampleFresh(head));
+    const lookYaw = sampleOk && sample ? yawFromForward(sample.forward) : null;
+    if (lookYaw !== null) lastValidMenuYaw = lookYaw;
+    const yaw = lookYaw ?? lastValidMenuYaw ?? baseCal.yaw;
+    const origin = sampleOk && sample ? sample.position : baseCal.origin;
+    return {
+      ...baseCal,
+      origin: [origin[0], origin[1], origin[2]],
+      yaw,
+    };
+  }
+
+  function menuAnchorVisible(stage: string | null) {
+    return computeMenuVisible(stage) && QUEST_MENU_ANCHOR_PAGES.includes(page);
+  }
+
+  function syncDisplayedMenuAnchor() {
+    const stage = match?.getSnapshot().stage ?? null;
+    if (!menuAnchorVisible(stage)) {
+      menuAnchor = null;
+      anchoredMenuPage = null;
+      awaitingMenuAnchorRefresh = false;
+      return;
+    }
+    if (menuAnchor !== null && anchoredMenuPage === page) return;
+    const head = readHeadState();
+    rememberHorizontalYaw(head);
+    const sample = head.sample;
+    const uprightYaw = sample && isHeadSampleFresh(head) ? yawFromForward(sample.forward) : null;
+    if (uprightYaw === null) {
+      // Stale or non-upright fallback must not lock this page's card in place.
+      if (anchoredMenuPage !== page) menuAnchor = null;
+      return;
+    }
+    menuAnchor = captureUprightMenuAnchor(head);
+    anchoredMenuPage = page;
+  }
+
   function capturePauseCalibration(head: QuestHeadStateSnapshot): Calibration {
     const baseCal = fullCalibrationFromHeadState(head) ?? DEFAULT_CALIBRATION;
     const lookYaw = head.sample ? yawFromForward(head.sample.forward) : null;
@@ -714,7 +1090,7 @@ export function createQuestArenaSession(
     locomotion = { advance: 0, strafe: 0, active: false, magnitude: 0 };
     turnTriggerState = { snapArmed: false };
     pauseTriggerState = { ...pauseTriggerState, armed: false };
-    damageTintOpacity = 0;
+    clearDamageVignette();
     activeHudEvent = null;
     lastEvadeKind = null;
     neutralizeDash();
@@ -761,6 +1137,18 @@ export function createQuestArenaSession(
     );
   }
 
+  function syncBlueExhaustionLatch(snap: ReturnType<ArenaMatch['getSnapshot']> | undefined) {
+    if (!snap) return;
+    const blueExt = snap.blue as typeof snap.blue & { staminaExhausted?: boolean };
+    const isGuardExhausted = snap.blue.guardState === 'exhausted';
+    const isStaminaExhausted = Boolean(blueExt.staminaExhausted);
+    const exhaustedNow = isGuardExhausted || isStaminaExhausted;
+    if (exhaustedNow && !prevBlueExhausted && (desiredGuardHeld || isGuardExhausted)) {
+      guardNeedsPhysicalRelease = true;
+    }
+    prevBlueExhausted = exhaustedNow;
+  }
+
   function evaluateCombatForSample(
     sample: QuestInputSample | null,
     status: QuestInputStatus,
@@ -771,10 +1159,36 @@ export function createQuestArenaSession(
     syncGestureFrame(head);
     const snap = match?.getSnapshot();
     const combatOpen = isCombatInputGateOpen(snap, head, sample, status, nowNs);
-    if (isDuplicateLiveSample && combatOpen && match && snap) {
-      if (snap.blue.guardState === 'exhausted') {
-        guardNeedsPhysicalRelease = true;
+    if (finisherDiagnostics && snap?.finisherRemaining && !isDuplicateLiveSample) {
+      finisherDiagnostics.samples++;
+      if (combatOpen) finisherDiagnostics.openSamples++;
+      finisherDiagnostics.lastInput = {
+        status,
+        focused: sample?.focused ?? false,
+        actionsReady: sample?.actionsReady ?? false,
+        fresh: isInputFreshForCombat(sample, nowNs),
+        trackedGrip: sample ? hasTrackedCombatGrip(sample) : false,
+        recentering: recenterNeutral || head.recentering === true,
+        sampleEpoch: sample?.refEpoch ?? null,
+        headEpoch: head.refEpoch ?? null,
+        menuFocused,
+        paused,
+      };
+      for (const hand of ['left', 'right'] as const) {
+        const grip = sample?.[hand].grip;
+        const y = grip?.tracking === 'tracked' ? grip.position?.[1] : undefined;
+        if (typeof y !== 'number' || !Number.isFinite(y)) continue;
+        if (hand === 'left') {
+          finisherDiagnostics.leftMinY = Math.min(finisherDiagnostics.leftMinY, y);
+          finisherDiagnostics.leftMaxY = Math.max(finisherDiagnostics.leftMaxY, y);
+        } else {
+          finisherDiagnostics.rightMinY = Math.min(finisherDiagnostics.rightMinY, y);
+          finisherDiagnostics.rightMaxY = Math.max(finisherDiagnostics.rightMaxY, y);
+        }
       }
+    }
+    if (isDuplicateLiveSample && combatOpen && match && snap) {
+      syncBlueExhaustionLatch(snap);
       if (
         desiredGuardHeld &&
         !guardNeedsPhysicalRelease &&
@@ -789,6 +1203,7 @@ export function createQuestArenaSession(
     }
     if (!combatOpen || !sample) {
       lastProcessedLiveKey = null;
+      match?.clearQuestGlovePoses();
     } else {
       lastProcessedLiveKey = {
         generation: sample.generation,
@@ -796,6 +1211,48 @@ export function createQuestArenaSession(
         seq: sample.seq,
         capturedNs: sample.capturedNs,
       };
+      const cal = fullCalibrationFromHeadState(head);
+      if (
+        cal &&
+        match &&
+        snap &&
+        typeof sample.refEpoch === 'number' &&
+        typeof head.refEpoch === 'number' &&
+        sample.refEpoch === head.refEpoch &&
+        head.recentering !== true &&
+        !recenterNeutral
+      ) {
+        const blueAnchor = match.getTransform('blue');
+        for (const [sampleKey, handCode] of [
+          ['left', 'L'],
+          ['right', 'R'],
+        ] as const) {
+          const grip = sample[sampleKey]?.grip;
+          if (
+            grip &&
+            grip.tracking === 'tracked' &&
+            grip.positionTracked !== false &&
+            grip.positionValid !== false &&
+            grip.position &&
+            grip.position.length >= 3
+          ) {
+            const pt = questOpenXrPointToArenaContact(
+              [grip.position[0], grip.position[1], grip.position[2]],
+              cal,
+              blueAnchor
+            );
+            match.recordQuestGlovePose(
+              handCode,
+              pt,
+              sample.capturedNs,
+              snap.roundId,
+              sample.refEpoch
+            );
+          }
+        }
+      } else {
+        match?.clearQuestGlovePoses();
+      }
     }
     const freshHead = head.sample && isHeadSampleFresh(head) ? head.sample : null;
     const intents = gestureClassifier.push({
@@ -812,9 +1269,7 @@ export function createQuestArenaSession(
       match?.setHeadEvasion(null, snap?.roundId);
       return;
     }
-    if (snap.blue.guardState === 'exhausted') {
-      guardNeedsPhysicalRelease = true;
-    }
+    syncBlueExhaustionLatch(snap);
     for (const intent of intents) {
       if (intent.type === 'guard') {
         desiredGuardHeld = intent.held;
@@ -827,44 +1282,32 @@ export function createQuestArenaSession(
       } else if (intent.type === 'punch' || intent.type === 'uppercut') {
         const hand: 'L' | 'R' = intent.hand === 'left' ? 'L' : 'R';
         const latest = match.getSnapshot();
-        const telemetry = match.getQuestCombatTelemetry();
         const accepted = match.attack(intent.type, latest.roundId, hand);
-        if (accepted) {
-          const reqReach = intent.type === 'uppercut' ? telemetry.uppercutReach : telemetry.reach;
-          if (telemetry.distance > reqReach + 0.004) {
-            emitHudEvent('out-of-range', 'OUT OF RANGE — STEP CLOSER', 'warning', 0.9);
-          }
-        } else if (intent.type === 'uppercut' && !latest.blue.uppercutReady) {
-          emitHudEvent(
-            'uppercut-not-ready',
-            `UPPERCUT LOCKED (${latest.blue.punchProgress}/3 HITS)`,
-            'warning',
-            0.9
+        if (latest.finisherRemaining > 0) {
+          const telemetry = match.getQuestCombatTelemetry();
+          console.warn(
+            '[QuestFinisher] gesture',
+            JSON.stringify({
+              kind: intent.type,
+              hand,
+              accepted,
+              remaining: latest.finisherRemaining,
+              distance: telemetry.distance,
+              uppercutReach: telemetry.uppercutReach,
+              playerMode: latest.blue.mode,
+              canUppercut: latest.blue.canUppercut,
+            })
           );
-        } else if (
-          desiredGuardHeld ||
-          ((latest.blue.guardHeld ||
-            latest.blue.guardState === 'holding' ||
-            latest.blue.guardState === 'raising') &&
-            dispatchedGuardHeld)
-        ) {
-          emitHudEvent('drop-guard', 'LOWER HANDS TO PUNCH', 'warning', 0.85);
-        } else if (
-          latest.blue.defenseLockRemaining > 0 ||
-          latest.blue.guardRecoveryRemaining > 0 ||
-          latest.blue.punchRecoveryRemaining > 0 ||
-          latest.blue.punchRestRemaining > 0
-        ) {
-          emitHudEvent('recovering', 'STAGGERED / RECOVERING', 'warning', 0.75);
         }
+        syncAttackOutcomeHud(match);
         publish();
       }
     }
     if (desiredGuardHeld && !guardNeedsPhysicalRelease) {
       const latestSnap = match.getSnapshot();
-      if (latestSnap.blue.guardState === 'exhausted') {
-        guardNeedsPhysicalRelease = true;
-      } else if (
+      syncBlueExhaustionLatch(latestSnap);
+      if (
+        !guardNeedsPhysicalRelease &&
         !latestSnap.blue.guardHeld &&
         latestSnap.blue.canBlock &&
         !latestSnap.blue.pendingBlock
@@ -904,10 +1347,26 @@ export function createQuestArenaSession(
     }
   }
 
+  function movementReference() {
+    if (settings.movementMode === 'view-relative') return { mode: settings.movementMode };
+    const body = match?.getTransform('blue');
+    const bearing = match?.getQuestCombatTelemetry().bearingToRed;
+    return {
+      mode: settings.movementMode,
+      opponentYawRelative: body && bearing !== undefined ? wrap180(bearing - body.yaw) : undefined,
+    };
+  }
+
+  /**
+   * `observeOnly`: a sample that aged past the combat freshness limit inside a live catch-up
+   * batch (JS poll stalled while native kept sampling). It still records A releases/presses so a
+   * press made during the stall is not lost, but it never starts or cancels a dash.
+   */
   function evaluateDashForSample(
     sample: QuestInputSample | null,
     status: QuestInputStatus,
-    head: QuestHeadLocomotionState & { referenceResets?: number }
+    head: QuestHeadLocomotionState & { referenceResets?: number },
+    observeOnly = false
   ) {
     const inActiveFight =
       !paused && !locomotionNeedsNeutral && match?.getSnapshot().stage === 'fighting';
@@ -919,17 +1378,21 @@ export function createQuestArenaSession(
       appActive,
       recenterNeutral,
       head,
+      observeOnly,
+      // The controller keeps every rule: stamina, cooldown, attack/guard state, collisions.
+      tryDash: (direction) =>
+        match !== null && match.dash(direction, match.getSnapshot().roundId) === true,
+      ...movementReference(),
     });
     dashTriggerState = evalResult.nextState;
     if (evalResult.neutralized) {
       if (match?.cancelDash()) notifyFrame(0);
-    } else if (evalResult.triggered && evalResult.direction && match) {
-      match.dash(evalResult.direction, match.getSnapshot().roundId);
     }
   }
 
   function recomputeLocomotion() {
     const head = readHeadState();
+    rememberHorizontalYaw(head);
     const resets =
       typeof head.referenceResets === 'number' ? head.referenceResets : lastReferenceResets;
     if (resets !== lastReferenceResets) {
@@ -968,6 +1431,7 @@ export function createQuestArenaSession(
         menuFocused,
         appActive,
         head,
+        ...movementReference(),
       });
     }
     applyLocomotionToMatch(head);
@@ -997,10 +1461,23 @@ export function createQuestArenaSession(
         recenterNeutral = true;
         recenterSampleT = head.sample?.t ?? null;
         recenterInputSeq = latestInput.sample?.seq ?? null;
-        if (paused) pauseCalibration = capturePauseCalibration(head);
+        rememberHorizontalYaw(head);
+        const menuShown = menuAnchorVisible(match?.getSnapshot().stage ?? null);
+        if (menuShown) {
+          menuAnchor = captureUprightMenuAnchor(head, false);
+          anchoredMenuPage = page;
+        }
+        if (paused && isHeadSampleFresh(head)) pauseCalibration = capturePauseCalibration(head);
+        const orientSnap = match?.getSnapshot();
+        if (orientSnap && !paused && !menuShown) syncRoundOrientation(orientSnap);
       }
       neutralizeCombatGestures(head);
-      if (paused) publish();
+      if (
+        paused ||
+        (event === 'recenter' && menuAnchorVisible(match?.getSnapshot().stage ?? null))
+      ) {
+        publish();
+      }
     } else if (event === 'turn') {
       updateGestureFrameForTurn(head);
     } else if (event === 'calibrate') {
@@ -1013,10 +1490,74 @@ export function createQuestArenaSession(
     recomputeLocomotion();
   });
 
+  function resetRoundCarryState() {
+    locomotion = { advance: 0, strafe: 0, active: false, magnitude: 0 };
+    locomotionNeedsNeutral = true;
+    bodyTracker = createQuestFirstPersonBodyTrackerState();
+    desiredGuardHeld = false;
+    guardNeedsPhysicalRelease = false;
+    prevBlueExhausted = false;
+    dispatchedGuardHeld = false;
+    dispatchedGuardRoundId = null;
+    dashTriggerState = { armed: false };
+    match?.cancelDash();
+    turnTriggerState = { snapArmed: false };
+    activeHudEvent = null;
+    hudEventExpiresAt = 0;
+    lastEvadeKind = null;
+    clearDamageVignette();
+    feedbackStream.reset();
+    seenOutcomeId = match?.getAttackOutcomes().at(-1)?.id ?? 0;
+    reportedOutcomeResolutions.clear();
+    neutralizeCombatGestures();
+    const roundId = match?.getSnapshot().roundId;
+    if (roundId !== undefined) {
+      match?.setAnalogMovement({ advance: 0, strafe: 0 }, roundId);
+      match?.setHeadEvasion(null, roundId);
+    }
+  }
+
+  function syncRoundOrientation(
+    snapshot: ReturnType<ArenaMatch['getSnapshot']> | null | undefined
+  ) {
+    if (syncingRoundAnchor || disposed || !snapshot || paused || leaving) return;
+    if (snapshot.stage !== 'countdown' || snapshot.roundId < 2) return;
+    syncingRoundAnchor = true;
+    try {
+      if (roundAnchorRoundId !== snapshot.roundId) {
+        roundAnchorRoundId = snapshot.roundId;
+        roundAnchorSettled = false;
+        roundAnchorResets = readHeadState().referenceResets ?? 0;
+        resetRoundCarryState();
+      }
+      const resets = readHeadState().referenceResets ?? 0;
+      if (resets !== roundAnchorResets) {
+        roundAnchorResets = resets;
+        roundAnchorSettled = false;
+      }
+      if (roundAnchorSettled) return;
+      const reanchor = headSource.reanchorForRound;
+      if (typeof reanchor !== 'function' || !match) return;
+      const blue = match.getTransform('blue');
+      const blueSpawn: RigAnchor = { x: blue.x, z: blue.z, yaw: blue.yaw };
+      roundAnchorSettled = reanchor(blueSpawn) === true;
+    } finally {
+      syncingRoundAnchor = false;
+    }
+  }
+
   function publish() {
     const snapshot = match?.getSnapshot();
+    if (snapshot?.stage === 'finished' && page !== 'result') {
+      page = 'result';
+      pauseCalibration = capturePauseCalibration(readHeadState());
+      locomotionNeedsNeutral = true;
+      locomotion = { advance: 0, strafe: 0, active: false, magnitude: 0 };
+      dashTriggerState = { armed: false };
+    }
     if (snapshot?.stage === 'paused' && !paused) {
       paused = true;
+      bothHandsLostSinceMs = null;
       page = 'pause';
       intro = null;
       pauseCalibration = capturePauseCalibration(readHeadState());
@@ -1024,6 +1565,10 @@ export function createQuestArenaSession(
       neutralizePausedInput();
       notifyFrame(0);
     }
+    if (snapshot?.stage === 'finished' || page === 'result') clearDamageVignette();
+    rememberHorizontalYaw(readHeadState());
+    syncDisplayedMenuAnchor();
+    if (!paused) syncRoundOrientation(snapshot);
     if (
       !match ||
       !snapshot ||
@@ -1058,6 +1603,7 @@ export function createQuestArenaSession(
         ? {
             page,
             mode: 'solo',
+            isTutorial,
             stage: snapshot.stage,
             phase: snapshot.phase,
             placed: snapshot.placed,
@@ -1072,6 +1618,9 @@ export function createQuestArenaSession(
             paused,
             appActive,
             pauseCalibration,
+            menuAnchor,
+            canRematch: snapshot.canRematch,
+            wins: { blue: snapshot.wins.blue, red: snapshot.wins.red },
             menuVisible: computeMenuVisible(snapshot.stage),
             menuButtonAvailable: pauseTriggerState.menuAvailable,
             message: snapshot.message,
@@ -1099,6 +1648,7 @@ export function createQuestArenaSession(
             introActive: intro !== null,
             combatHud: paused || page === 'pause' ? null : buildCombatHud(snapshot),
             settings,
+            tutorialSeen,
           }
         : emptyView();
 
@@ -1177,6 +1727,67 @@ export function createQuestArenaSession(
     frameListeners.forEach((listener) => listener(dtSeconds));
   }
 
+  function syncAttackOutcomeHud(activeMatch: ArenaMatch) {
+    const outcomes = activeMatch.getAttackOutcomes(0);
+    const snap = activeMatch.getSnapshot();
+    const telemetry = activeMatch.getQuestCombatTelemetry();
+    const tutorialHud =
+      isTutorial && tutorialController
+        ? tutorialController.getHudState(snap.blue.punchProgress)
+        : null;
+    const progress =
+      isTutorial && tutorialHud?.step === 'punch-combo'
+        ? tutorialHud.punchComboCount
+        : snap.blue.punchProgress;
+    for (const outcome of outcomes) {
+      if (outcome.fighter !== 'blue') continue;
+      if (outcome.id > seenOutcomeId && outcome.queueStatus === 'dropped') {
+        seenOutcomeId = outcome.id;
+        reportedOutcomeResolutions.add(outcome.id);
+        if (outcome.dropReason === 'uppercut-locked') {
+          emitHudEvent(
+            'uppercut-not-ready',
+            `UPPERCUT LOCKED (${progress}/3 HITS)`,
+            'warning',
+            0.9
+          );
+        } else if (outcome.dropReason === 'guard-held') {
+          emitHudEvent('drop-guard', 'LOWER HANDS TO PUNCH', 'warning', 0.85);
+        } else if (
+          outcome.dropReason === 'staggered' ||
+          outcome.dropReason === 'recovery' ||
+          outcome.dropReason === 'rest'
+        ) {
+          emitHudEvent('recovering', 'STAGGERED / RECOVERING', 'warning', 0.75);
+        }
+        continue;
+      }
+      if (outcome.id > seenOutcomeId) {
+        seenOutcomeId = outcome.id;
+      }
+      if (outcome.resolution === 'missed' && !reportedOutcomeResolutions.has(outcome.id)) {
+        reportedOutcomeResolutions.add(outcome.id);
+        const reqReach = outcome.kind === 'uppercut' ? telemetry.uppercutReach : telemetry.reach;
+        const missDistance = outcome.distanceAtResolution ?? telemetry.distance;
+        if (missDistance > reqReach + 0.004) {
+          emitHudEvent('out-of-range', 'OUT OF RANGE — STEP CLOSER', 'warning', 0.9);
+        }
+      }
+    }
+    if (reportedOutcomeResolutions.size > 64) {
+      reportedOutcomeResolutions.clear();
+      for (const entry of outcomes) {
+        if (entry.resolution !== 'pending') reportedOutcomeResolutions.add(entry.id);
+      }
+    }
+  }
+
+  function applyTutorialTransition(transition: QuestTutorialStepTransition | null) {
+    if (!transition) return;
+    emitHudEvent('hit', transition.hudMessage, 'positive', 1.2);
+    triggerHapticSafe(3, 0.45, 50);
+  }
+
   function dispatchCombatFeedback(events: readonly QuestCombatFeedbackEvent[]) {
     for (const evt of events) {
       const haptic = questHapticPatternForFeedback(evt.kind, evt.hand, evt.defender, evt.heavy);
@@ -1205,7 +1816,7 @@ export function createQuestArenaSession(
           emitHudEvent('guard-break', 'CPU GUARD BROKEN!', 'positive', 1.1);
         } else {
           emitHudEvent('player-guard-break', 'GUARD BROKEN!', 'danger', 1.15);
-          flashDamage(QUEST_TUNING.damageVignette.guardBreakOpacity);
+          flashDamage(QUEST_TUNING.damageVignette.guardBreakOpacity, true);
         }
       } else if (evt.kind === 'PLAYER_RECEIVED_HIT' || evt.kind === 'HEAVY_STAGGER') {
         emitHudEvent('took-hit', uppercut ? 'HIT BY UPPERCUT!' : 'TOOK HIT!', 'danger', 1.0);
@@ -1220,6 +1831,10 @@ export function createQuestArenaSession(
         emitHudEvent('dodged', 'DODGED! COUNTER READY!', 'info', 0.95);
       }
 
+      if (isTutorial && tutorialController && match && match.getSnapshot().stage === 'fighting') {
+        applyTutorialTransition(tutorialController.onFeedback(evt, match));
+      }
+
       for (const listener of feedbackListeners) {
         try {
           listener(evt);
@@ -1230,10 +1845,119 @@ export function createQuestArenaSession(
     }
   }
 
-  function flashDamage(opacity: number) {
-    if (!settings.damageTintEnabled || opacity < damageTintOpacity) return;
-    damageTintOpacity = opacity;
-    damageTintFadePerSecond = opacity / (QUEST_TUNING.damageVignette.fadeDurationMs / 1000);
+  function clearDamageVignette() {
+    damageTintOpacity = 0;
+    damageVignette = null;
+  }
+
+  function smoothstep01(t: number) {
+    const u = Math.max(0, Math.min(1, t));
+    return u * u * (3 - 2 * u);
+  }
+
+  function flashDamage(opacity: number, heavy = false) {
+    if (!settings.damageTintEnabled || !(opacity > 0) || damageVignette?.phase === 'launch') return;
+    const spec = QUEST_TUNING.damageVignette;
+    const current = damageTintOpacity;
+    const peak = Math.max(current, opacity);
+    const useHeavyTiming = heavy || peak > spec.ordinaryOpacity + 1e-4;
+    const windows = {
+      holdMs: useHeavyTiming ? spec.heavyHoldDurationMs : spec.holdDurationMs,
+      fadeMs: useHeavyTiming ? spec.heavyFadeDurationMs : spec.fadeDurationMs,
+    };
+    if (current + 1e-4 >= peak) {
+      damageVignette = {
+        phase: 'hold',
+        phaseMs: 0,
+        riseFrom: current,
+        peak,
+        holdMs: windows.holdMs,
+        fadeMs: windows.fadeMs,
+      };
+      damageTintOpacity = current;
+      return;
+    }
+    damageVignette = {
+      phase: 'rise',
+      phaseMs: 0,
+      riseFrom: current,
+      peak,
+      holdMs: windows.holdMs,
+      fadeMs: windows.fadeMs,
+    };
+  }
+
+  function syncDamageVignetteLaunch(airborne: boolean) {
+    if (!settings.damageTintEnabled) return;
+    if (!airborne) {
+      if (damageVignette?.phase === 'launch') damageVignette.phase = 'fade';
+      return;
+    }
+    if (damageVignette?.phase === 'launch') return;
+    const { heavyOpacity, heavyFadeDurationMs } = QUEST_TUNING.damageVignette;
+    const peak = Math.max(damageTintOpacity, heavyOpacity);
+    damageTintOpacity = peak;
+    damageVignette = {
+      phase: 'launch',
+      phaseMs: 0,
+      riseFrom: peak,
+      peak,
+      holdMs: 0,
+      fadeMs: heavyFadeDurationMs,
+    };
+  }
+
+  function advanceDamageVignette(dtSeconds: number) {
+    if (!damageVignette || !(dtSeconds > 0)) return;
+    let ms = dtSeconds * 1000;
+    const riseMs = QUEST_TUNING.damageVignette.riseDurationMs;
+    while (damageVignette && damageVignette.phase !== 'launch' && ms > 1e-4) {
+      const env = damageVignette;
+      if (env.phase === 'rise') {
+        const dur = Math.max(0, riseMs);
+        if (dur <= 0) {
+          damageTintOpacity = env.peak;
+          env.phase = 'hold';
+          env.phaseMs = 0;
+          continue;
+        }
+        const step = Math.min(ms, Math.max(0, dur - env.phaseMs));
+        env.phaseMs += step;
+        ms -= step;
+        damageTintOpacity =
+          env.riseFrom + (env.peak - env.riseFrom) * smoothstep01(env.phaseMs / dur);
+        if (env.phaseMs + 1e-4 >= dur) {
+          damageTintOpacity = env.peak;
+          env.phase = 'hold';
+          env.phaseMs = 0;
+        }
+      } else if (env.phase === 'hold') {
+        const dur = Math.max(0, env.holdMs);
+        const step = Math.min(ms, Math.max(0, dur - env.phaseMs));
+        env.phaseMs += step;
+        ms -= step;
+        damageTintOpacity = env.peak;
+        if (env.phaseMs + 1e-4 >= dur) {
+          env.phase = 'fade';
+          env.phaseMs = 0;
+        }
+      } else {
+        const dur = Math.max(0, env.fadeMs);
+        if (dur <= 0) {
+          clearDamageVignette();
+          break;
+        }
+        const step = Math.min(ms, Math.max(0, dur - env.phaseMs));
+        env.phaseMs += step;
+        ms -= step;
+        damageTintOpacity = env.peak * (1 - smoothstep01(env.phaseMs / dur));
+        if (env.phaseMs + 1e-4 >= dur) clearDamageVignette();
+      }
+    }
+  }
+
+  function tickMatch(active: ArenaMatch, activeToken: number, dt: number) {
+    active.tick(activeToken, dt, { holdRoundCue: intro !== null });
   }
 
   function advanceSessionDt(token: number, rawDtSeconds: number) {
@@ -1245,12 +1969,12 @@ export function createQuestArenaSession(
       const stepDt = Math.min(MAX_STEP_DT_S, remaining);
       remaining -= stepDt;
       hudClockS += stepDt;
-      if (damageTintOpacity > 0) {
-        damageTintOpacity = Math.max(0, damageTintOpacity - damageTintFadePerSecond * stepDt);
-      }
+      advanceDamageVignette(stepDt);
       if (activeHudEvent && hudClockS >= hudEventExpiresAt) {
         activeHudEvent = null;
       }
+      const orientSnap = match?.getSnapshot();
+      if (orientSnap) syncRoundOrientation(orientSnap);
       const head = recomputeLocomotion();
       if (
         settings.turnMode === 'smooth' &&
@@ -1280,7 +2004,7 @@ export function createQuestArenaSession(
         }
       }
       const before = match?.getTransform('blue') ?? null;
-      match?.tick(token, stepDt);
+      if (match) tickMatch(match, token, stepDt);
       if (match) {
         const impacts = match.takeImpacts().map(({ fighter, impact }) => ({
           ...impact,
@@ -1294,9 +2018,30 @@ export function createQuestArenaSession(
         if (events.length > 0) {
           dispatchCombatFeedback(events);
         }
+        syncAttackOutcomeHud(match);
+        logFinisherState(match);
+        if (
+          isTutorial &&
+          tutorialController &&
+          !paused &&
+          appActive &&
+          match.getSnapshot().stage === 'fighting'
+        ) {
+          applyTutorialTransition(
+            tutorialController.step({
+              match,
+              dtSeconds: stepDt,
+              locomotionMagnitude: locomotion.magnitude,
+              isDashing: match.round.isDashing('blue'),
+            })
+          );
+        }
       }
       const after = match?.getTransform('blue') ?? null;
       const snapshot = match?.getSnapshot();
+      if (appActive && !paused && snapshot && isActiveMatchStage(snapshot.stage)) {
+        syncDamageVignetteLaunch(snapshot.blue.mode === 'launch' || (after?.lift ?? 0) > 0.002);
+      }
       const bodyActive = isBodyLocomotionActive(snapshot, head);
       let forwardSpeed = 0;
       let leftSpeed = 0;
@@ -1329,7 +2074,7 @@ export function createQuestArenaSession(
   function finishLoopStep() {
     if (!match) return;
     const snap = match.getSnapshot();
-    if (!isActiveMatchStage(snap.stage) || !appActive) {
+    if (!requiresMatchTick(snap) || !appActive) {
       stopLoop();
       if (intro) {
         intro = null;
@@ -1361,7 +2106,7 @@ export function createQuestArenaSession(
 
   function startLoop() {
     if (disposed || !match || !appActive || loopRunning) return;
-    if (!isActiveMatchStage(match.getSnapshot().stage)) return;
+    if (!requiresMatchTick(match.getSnapshot())) return;
     loopRunning = true;
     lastFrameMs = nowFn();
     if (!externalFrameDriver) {
@@ -1376,6 +2121,8 @@ export function createQuestArenaSession(
     unsubscribe = null;
     match?.dispose();
     match = null;
+    isTutorial = false;
+    tutorialController = null;
     page = 'menu';
     presentation = 'menu';
     intro = null;
@@ -1398,11 +2145,22 @@ export function createQuestArenaSession(
       menuAvailable: pauseTriggerState.menuAvailable,
     };
     turnTriggerState = { snapArmed: false };
+    hasFocusedLiveSample = false;
+    bothHandsLostSinceMs = null;
+    focusLatchGeneration = null;
+    awaitingPausePoseRefresh = false;
+    roundAnchorRoundId = null;
+    roundAnchorSettled = false;
+    roundAnchorResets = 0;
     locomotionNeedsNeutral = false;
-    damageTintOpacity = 0;
+    clearDamageVignette();
     feedbackStream.reset();
+    seenOutcomeId = 0;
+    finisherDiagnostics = null;
+    reportedOutcomeResolutions.clear();
     desiredGuardHeld = false;
     guardNeedsPhysicalRelease = false;
+    prevBlueExhausted = false;
     dispatchedGuardHeld = false;
     dispatchedGuardRoundId = null;
     lastProcessedLiveKey = null;
@@ -1431,7 +2189,7 @@ export function createQuestArenaSession(
   }
 
   function tryStartReadyMatch(): QuestReadyResult {
-    if (disposed || !match || leaving) {
+    if (disposed || !match || leaving || !appActive) {
       return { called: false, started: false, reason: 'no-match' };
     }
     const snap = match.getSnapshot();
@@ -1439,11 +2197,14 @@ export function createQuestArenaSession(
       if (snap.canReady) {
         const started = match.ready();
         if (started) {
+          if (isTutorial && tutorialController) {
+            tutorialController.attach(match);
+          }
+          beginViewpointIntro();
           const token = match.getSessionToken();
-          if (token !== null) match.tick(token, 1 / 60);
+          if (token !== null) tickMatch(match, token, 1 / 60);
           acknowledged = true;
           readyQueued = false;
-          beginViewpointIntro();
           startLoop();
           notifyFrame();
           return { called: true, started: true, reason: 'started' };
@@ -1457,13 +2218,22 @@ export function createQuestArenaSession(
       return { called: true, started: true, reason: 'resumed' };
     }
     if (snap.stage === 'finished' && snap.canRematch) {
+      if (isTutorial && tutorialController) {
+        tutorialController.reset(match);
+      }
       const started = match.rematch();
       if (started) {
+        if (isTutorial && tutorialController) {
+          tutorialController.attach(match);
+        }
         const token = match.getSessionToken();
-        if (token !== null) match.tick(token, 1 / 60);
+        if (token !== null) tickMatch(match, token, 1 / 60);
         acknowledged = true;
         readyQueued = false;
         spawnRoundKey = '';
+        page = 'ring';
+        pauseCalibration = null;
+        neutralizePausedInput();
         beginViewpointIntro();
         startLoop();
         notifyFrame();
@@ -1488,9 +2258,11 @@ export function createQuestArenaSession(
     if (!match.resume()) return false;
     neutralizePausedInput();
     const token = match.getSessionToken();
-    if (token !== null) match.tick(token, 1 / 60);
+    if (token !== null) tickMatch(match, token, 1 / 60);
     paused = false;
+    bothHandsLostSinceMs = null;
     pauseCalibration = null;
+    awaitingPausePoseRefresh = false;
     page = 'ring';
     menuFocused = false;
     acknowledged = true;
@@ -1498,6 +2270,68 @@ export function createQuestArenaSession(
     beginViewpointIntro();
     startLoop();
     notifyFrame(0);
+    publish();
+    return true;
+  }
+
+  function startRingMatch(rounds: QuestRounds, tutorialMode: boolean) {
+    if (disposed || leaving || page !== 'menu') return false;
+    const matchRules = tutorialMode
+      ? {
+          ...QUEST_ARENA_RULES,
+          ...rulesOverride,
+          cpuEnabled: false,
+          cpuFirstDelay: 1.4,
+          cpuRecovery: 2.2,
+          cpuRecoveryWindow: 2.2,
+          cpuGuardChance: 0.2,
+          cpuRetreatChance: 0.2,
+          punchDamage: 6,
+          uppercutDamage: 10,
+        }
+      : {
+          ...QUEST_ARENA_RULES,
+          ...questCpuRuleOverlay(settings.cpuDifficulty),
+          ...rulesOverride,
+        };
+    const created = new ArenaMatch(
+      'solo',
+      rounds,
+      undefined,
+      matchRules as Partial<typeof ARENA_RULES>,
+      undefined,
+      undefined,
+      !tutorialMode
+    );
+    unsubscribe = created.subscribe(() => publish());
+    const token = created.attachSession(sessionLease);
+    // Immersive VRActivity is already playable orientation and virtual ring; never assert AR tracking/placement.
+    created.setLandscape(true);
+    created.setVirtualReady(token, true);
+    created.setAppActive(appActive);
+    if (created.round.hasNormalTracking() || created.getSnapshot().placed) {
+      throw new Error('Solo setup asserted tracking or an AR placement.');
+    }
+    lease += 1;
+    match = created;
+    isTutorial = tutorialMode;
+    tutorialController = tutorialMode ? createQuestTutorialController() : null;
+    tutorialController?.attach(created);
+    tutorialSeen = true;
+    try {
+      movementPreference?.writeTutorialSeen?.(true);
+    } catch {
+      // A failed preference write must not block the match.
+    }
+    page = 'ring';
+    presentation = 'side';
+    intro = null;
+    lastReady = null;
+    acknowledged = false;
+    readyQueued = false;
+    spawnRoundKey = '';
+    spawnTransforms = null;
+    armAssetTimeout();
     publish();
     return true;
   }
@@ -1524,9 +2358,59 @@ export function createQuestArenaSession(
     getMatch: () => match,
     getSettings: () => ({ ...settings }),
     getDamageTintOpacity: () => damageTintOpacity,
-    updateSettings(partial: Partial<QuestUserSettings>) {
-      settings = { ...settings, ...partial };
-      if (!settings.damageTintEnabled) damageTintOpacity = 0;
+    updateSettings(partial: Partial<QuestSessionSettings>) {
+      const previousMode = settings.movementMode;
+      const previousRounds = settings.rounds;
+      const previousIndicators = settings.fightIndicatorsEnabled;
+      const previousDifficulty = settings.cpuDifficulty;
+      settings = {
+        ...settings,
+        ...partial,
+        movementMode: normalizeQuestMovementMode(partial.movementMode ?? previousMode),
+        rounds: normalizeQuestMatchRoundsSafe(
+          partial.rounds !== undefined ? partial.rounds : previousRounds
+        ),
+        fightIndicatorsEnabled: normalizeQuestFightIndicatorsSafe(
+          partial.fightIndicatorsEnabled !== undefined
+            ? partial.fightIndicatorsEnabled
+            : previousIndicators
+        ),
+        cpuDifficulty: normalizeQuestCpuDifficulty(
+          partial.cpuDifficulty !== undefined ? partial.cpuDifficulty : previousDifficulty
+        ),
+      };
+      if (settings.movementMode !== previousMode) {
+        locomotionNeedsNeutral = true;
+        neutralizeDash();
+        recomputeLocomotion();
+        try {
+          movementPreference?.write(settings.movementMode);
+        } catch {
+          // Keep the current-session setting if native storage is unavailable.
+        }
+      }
+      if (settings.rounds !== previousRounds) {
+        try {
+          movementPreference?.writeRounds?.(settings.rounds);
+        } catch {
+          // Keep the current-session setting if native storage is unavailable.
+        }
+      }
+      if (settings.fightIndicatorsEnabled !== previousIndicators) {
+        try {
+          movementPreference?.writeFightIndicators?.(settings.fightIndicatorsEnabled);
+        } catch {
+          // Keep the current-session setting if native storage is unavailable.
+        }
+      }
+      if (settings.cpuDifficulty !== previousDifficulty) {
+        try {
+          movementPreference?.writeCpuDifficulty?.(settings.cpuDifficulty);
+        } catch {
+          // Keep the current-session setting if native storage is unavailable.
+        }
+      }
+      if (!settings.damageTintEnabled) clearDamageVignette();
       if (partial.turnMode) turnTriggerState = { snapArmed: false };
       publish();
       return { ...settings };
@@ -1551,33 +2435,10 @@ export function createQuestArenaSession(
     isEvading: (): boolean => match?.round.isEvading('blue') ?? false,
     getMatchSnapshot: () => match?.getSnapshot() ?? null,
     solo() {
-      if (disposed || leaving || page !== 'menu') return false;
-      const created = new ArenaMatch('solo', 3, undefined, {
-        ...QUEST_ARENA_RULES,
-        ...rulesOverride,
-      });
-      unsubscribe = created.subscribe(() => publish());
-      const token = created.attachSession(sessionLease);
-      // Immersive VRActivity is already playable orientation and virtual ring; never assert AR tracking/placement.
-      created.setLandscape(true);
-      created.setVirtualReady(token, true);
-      created.setAppActive(appActive);
-      if (created.round.hasNormalTracking() || created.getSnapshot().placed) {
-        throw new Error('Solo setup asserted tracking or an AR placement.');
-      }
-      lease += 1;
-      match = created;
-      page = 'ring';
-      presentation = 'side';
-      intro = null;
-      lastReady = null;
-      acknowledged = false;
-      readyQueued = false;
-      spawnRoundKey = '';
-      spawnTransforms = null;
-      armAssetTimeout();
-      publish();
-      return true;
+      return startRingMatch(settings.rounds, false);
+    },
+    tutorial() {
+      return startRingMatch(1, true);
     },
     ready() {
       const result = tryStartReadyMatch();
@@ -1600,6 +2461,8 @@ export function createQuestArenaSession(
     ) {
       const isBatchLive = Boolean(batch && batch.length > 0 && status === 'live');
       const samples = isBatchLive ? batch! : [sample];
+      const batchNewestFresh =
+        isBatchLive && isInputFreshForCombat(samples[samples.length - 1] ?? null, nowNs);
       latestInputNowNs = nowNs;
       for (const nextSample of samples) {
         if (recenterNeutral) {
@@ -1629,6 +2492,76 @@ export function createQuestArenaSession(
         if (fresh && nextSample) lastActionSample = nextSample;
         const inputStatus = status === 'live' && !fresh ? 'stale' : status;
         latestInput = { sample: nextSample, status: inputStatus };
+        const sampleGeneration =
+          nextSample && typeof nextSample.generation === 'number' ? nextSample.generation : null;
+        if (sampleGeneration !== null && sampleGeneration !== focusLatchGeneration) {
+          focusLatchGeneration = sampleGeneration;
+          hasFocusedLiveSample = false;
+        }
+        if (inputStatus === 'live' && nextSample?.focused === true) hasFocusedLiveSample = true;
+        const stageNow = match?.getSnapshot().stage ?? null;
+        const bothControllersLost =
+          nextSample?.left.tracking === 'lost' && nextSample?.right.tracking === 'lost';
+        if (!bothControllersLost || paused || leaving || !isActiveMatchStage(stageNow)) {
+          bothHandsLostSinceMs = null;
+        } else if (inputStatus === 'live' && hasFocusedLiveSample) {
+          if (bothHandsLostSinceMs === null) {
+            bothHandsLostSinceMs = nowFn();
+          } else if (nowFn() - bothHandsLostSinceMs >= 1500) {
+            bothHandsLostSinceMs = null;
+            if (pauseActiveMatch()) continue;
+          }
+        }
+        const metaPause =
+          inputStatus === 'unfocused' &&
+          hasFocusedLiveSample &&
+          !paused &&
+          !leaving &&
+          isActiveMatchStage(stageNow);
+        if (metaPause) pauseActiveMatch();
+        if (inputStatus === 'unfocused' && menuAnchorVisible(match?.getSnapshot().stage ?? null)) {
+          awaitingMenuAnchorRefresh = true;
+        }
+        if (inputStatus === 'unfocused' && paused) {
+          awaitingPausePoseRefresh = true;
+          continue;
+        }
+        if (
+          awaitingMenuAnchorRefresh &&
+          inputStatus === 'live' &&
+          nextSample?.focused === true &&
+          menuAnchorVisible(match?.getSnapshot().stage ?? null)
+        ) {
+          const refreshHead = readHeadState();
+          const epochsMatch =
+            typeof nextSample.refEpoch !== 'number' ||
+            typeof refreshHead.refEpoch !== 'number' ||
+            nextSample.refEpoch === refreshHead.refEpoch;
+          if (epochsMatch && isHeadSampleFresh(refreshHead)) {
+            rememberHorizontalYaw(refreshHead);
+            menuAnchor = captureUprightMenuAnchor(refreshHead);
+            anchoredMenuPage = page;
+            awaitingMenuAnchorRefresh = false;
+            publish();
+          }
+        }
+        if (
+          paused &&
+          awaitingPausePoseRefresh &&
+          inputStatus === 'live' &&
+          nextSample?.focused === true
+        ) {
+          const refreshHead = readHeadState();
+          const epochsMatch =
+            typeof nextSample.refEpoch !== 'number' ||
+            typeof refreshHead.refEpoch !== 'number' ||
+            nextSample.refEpoch === refreshHead.refEpoch;
+          if (epochsMatch && isHeadSampleFresh(refreshHead)) {
+            pauseCalibration = capturePauseCalibration(refreshHead);
+            awaitingPausePoseRefresh = false;
+            publish();
+          }
+        }
         if (
           locomotionNeedsNeutral &&
           !duplicateActionSample &&
@@ -1637,12 +2570,17 @@ export function createQuestArenaSession(
           inputStatus === 'live' &&
           nextSample?.focused &&
           nextSample.actionsReady &&
+          nextSample.left.tracking !== 'lost' &&
           nextSample.left.thumbstick.active &&
           Math.hypot(nextSample.left.thumbstick.x, nextSample.left.thumbstick.y) <=
             QUEST_STICK_DEADZONE
         )
           locomotionNeedsNeutral = false;
         const head = recomputeLocomotion();
+        const anchorBefore = menuAnchor;
+        const anchoredBefore = anchoredMenuPage;
+        syncDisplayedMenuAnchor();
+        if (menuAnchor !== anchorBefore || anchoredMenuPage !== anchoredBefore) publish();
         const prevMenuAvailable = pauseTriggerState.menuAvailable;
         const currentStage = match?.getSnapshot().stage ?? null;
         const canTogglePause =
@@ -1679,12 +2617,24 @@ export function createQuestArenaSession(
             snapAngleDeg: settings.snapTurnAngleDeg,
           });
           turnTriggerState = turnEval.nextState;
-          if (turnEval.deltaYawDeg !== 0) {
+          // Smooth yaw is integrated only in advanceSessionDt. setInputState omits dt.
+          if (settings.turnMode !== 'smooth' && turnEval.deltaYawDeg !== 0) {
             headSource.applyTurnDelta?.(turnEval.deltaYawDeg);
             updateGestureFrameForTurn(readHeadState());
           }
         }
-        if (!duplicateActionSample) evaluateDashForSample(nextSample, inputStatus, head);
+        if (!duplicateActionSample) {
+          // A late sample in a live batch whose newest sample is fresh is backlog, not a dead
+          // source: it must not disarm A or cancel a dash in flight.
+          const lateInLiveBatch =
+            isBatchLive && inputStatus === 'stale' && batchNewestFresh && nextSample !== null;
+          evaluateDashForSample(
+            nextSample,
+            lateInLiveBatch ? 'live' : inputStatus,
+            head,
+            lateInLiveBatch
+          );
+        }
         evaluateCombatForSample(
           nextSample,
           inputStatus,
@@ -1725,7 +2675,7 @@ export function createQuestArenaSession(
         notifyFrame(0);
       } else if (readyQueued && match.getSnapshot().canReady) {
         lastReady = tryStartReadyMatch();
-      } else if (isActiveMatchStage(match.getSnapshot().stage)) {
+      } else if (requiresMatchTick(match.getSnapshot())) {
         startLoop();
       }
       publish();
@@ -1748,6 +2698,9 @@ export function createQuestArenaSession(
     getBodyClip() {
       return bodyTracker.clip;
     },
+    getAttackOutcomes(sinceId = 0): ArenaAttackOutcome[] {
+      return match ? match.getAttackOutcomes(sinceId) : [];
+    },
     animationApplied(id: FighterId, animationId: number) {
       match?.animationApplied(id, animationId);
     },
@@ -1755,7 +2708,8 @@ export function createQuestArenaSession(
       activeHapticTrigger = trigger ?? noopHapticTrigger;
     },
     back() {
-      if (disposed || leaving || (page !== 'ring' && page !== 'pause')) return 'menu' as const;
+      if (disposed || leaving || (page !== 'ring' && page !== 'pause' && page !== 'result'))
+        return 'menu' as const;
       releaseMatch();
       publish();
       return 'menu' as const;

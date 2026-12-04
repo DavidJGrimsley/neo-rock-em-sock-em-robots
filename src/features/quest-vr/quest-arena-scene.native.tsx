@@ -1,5 +1,6 @@
 import {
   memo,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -40,10 +41,12 @@ import type { QuestFirstPersonBodyClip } from './quest-first-person-body.ts';
 import {
   QUEST_INTRO_COVER_DISTANCE_M,
   menuFrame,
+  questFirstPersonBodyTransform,
   questHeadCoverPose,
   questIntroRig,
   stanceMarkerRingLocal,
   wrap180,
+  yawFromForward,
   type Calibration,
   type RigAnchor,
 } from './quest-head-rig.ts';
@@ -57,18 +60,26 @@ import {
 import { questDiagLayerMaterials } from './quest-diagnostics-layout.ts';
 import {
   buildQuestCombatHud,
+  questAnnouncementText,
   questCombatHudViewPose,
   type QuestCombatHudState,
 } from './quest-combat-hud.ts';
 import { useQuestArenaAudio } from './quest-arena-audio.native.ts';
-import { QUEST_TUNING, type QuestUserSettings } from './quest-tuning.ts';
+import {
+  QUEST_TUNING,
+  type QuestCpuDifficulty,
+  type QuestMovementMode,
+  type QuestUserSettings,
+} from './quest-tuning.ts';
 import {
   createQuestMenuCompositor,
+  questMenuLayerMaskMaterial,
   questMenuLayerMaterials,
   questMenuLayerNotice,
   questMenuLayerVisible,
   questMenuPanelPose,
   questMenuTitlePose,
+  questOptionsPanelPose,
   type QuestMenuLayerSnapshot,
 } from './quest-menu-compositor.ts';
 import { questMenuFileUri, resolveQuestMenuAssetFile } from './quest-menu-asset-uri.ts';
@@ -77,17 +88,29 @@ import { questMenuLayer } from './quest-menu-layer.ts';
 import {
   QUEST_MENU_ALERT_SHIFT_M,
   QUEST_MENU_POSE,
+  QUEST_OPTIONS_POSE,
+  QUEST_OPTIONS_SIZE,
   QUEST_TITLE_POSE,
   QUEST_TITLE_SIZE,
   QUEST_TITLE_TEXTURE,
   buildQuestMenu,
   buildQuestMenuTitle,
+  buildQuestOptionsPanel,
+  buildQuestOutcomeTitle,
+  questOutcomePhrase,
   questMenuButtonFrame,
   questMenuButtons,
   questMenuCardMetrics,
+  questMenuCardShiftM,
+  questMenuTitleShiftM,
+  questOptionsButtonFrame,
+  questOptionsButtons,
+  readQuestOptionFields,
+  wrapQuestMenuLines,
   type QuestMenuAction,
   type QuestMenuButton,
   type QuestMenuFonts,
+  type QuestMenuMessages,
   type QuestMenuPage,
   type QuestMenuPosture,
   type QuestMenuTitles,
@@ -132,6 +155,66 @@ const menuTitleModules = {
   rock: require('../../../assets/arena/ui/quest-lettering/rock.png') as number,
   robots: require('../../../assets/arena/ui/quest-lettering/robots.png') as number,
 };
+
+type QuestLetteringRegistry = {
+  QUEST_LETTERING_MODULES: Record<string, number>;
+  QUEST_LETTERING_ASPECT: Record<string, number>;
+};
+
+function loadQuestLetteringRegistry(): QuestLetteringRegistry | null {
+  try {
+    // Static string so Metro bundles the registry. Scene tests that mock require() keep working.
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const loaded = require('./quest-lettering-assets.ts') as QuestLetteringRegistry | undefined;
+    if (!loaded?.QUEST_LETTERING_MODULES || !loaded.QUEST_LETTERING_ASPECT) return null;
+    return loaded;
+  } catch {
+    return null;
+  }
+}
+
+const questLetteringRegistry = loadQuestLetteringRegistry();
+
+type QuestHudIconRegistry = {
+  QUEST_HUD_ICON_MODULES: Record<string, number>;
+};
+
+function loadQuestHudIconRegistry(): QuestHudIconRegistry | null {
+  try {
+    // Static string so Metro bundles the icons. Scene tests that mock require() keep working.
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const loaded = require('./quest-hud-icons.ts') as QuestHudIconRegistry | undefined;
+    if (!loaded?.QUEST_HUD_ICON_MODULES) return null;
+    return loaded;
+  } catch {
+    return null;
+  }
+}
+
+const questHudIconRegistry = loadQuestHudIconRegistry();
+
+/** One flag restores the sky diagnostics panel and releases the diagnostics quad. */
+export const QUEST_DEVELOPER_VIEW_ENABLED = false;
+
+type QuestInputOptionNative = {
+  readMatchRounds?: () => unknown;
+  writeMatchRounds?: (rounds: 1 | 3 | 5) => void;
+  readFightIndicators?: () => unknown;
+  writeFightIndicators?: (enabled: boolean) => void;
+  readCpuDifficulty?: () => unknown;
+  writeCpuDifficulty?: (difficulty: QuestCpuDifficulty) => boolean;
+  readTutorialSeen?: () => unknown;
+  writeTutorialSeen?: (seen: boolean) => void;
+  openDiagnostics?: () => number;
+  drawDiagnostics?: (owner: number, specJson: string) => void;
+  invalidateDiagnostics?: (owner: number) => void;
+  statusDiagnostics?: (owner: number) => number;
+  hideDiagnostics?: (owner: number) => void;
+};
+
+function questInputOptionNative(): QuestInputOptionNative | null {
+  return questInputNative as QuestInputOptionNative | null;
+}
 
 function initialAssetRef(moduleId: number): string | null {
   try {
@@ -183,6 +266,7 @@ const LOOPING_CLIPS = new Set([
   'Run',
   'RunFast',
   'DefeatedLoop',
+  'HitFrontDazed',
   'BlockHold',
   'BlockAdvance',
   'BlockStrafeLeft',
@@ -229,9 +313,11 @@ ViroMaterials.createMaterials({
     readsFromDepthBuffer: false,
     writesToDepthBuffer: false,
   },
-  // VR-safe peripheral damage edge vignette (never occludes center FOV).
+  // Peripheral damage vignette. The texture keeps #dc2626 on clear texels too,
+  // so bilinear filtering does not darken the transparent center.
   questDamageTint: {
-    diffuseColor: '#dc2626',
+    diffuseTexture: require('../../../assets/arena/quest/quest-damage-vignette.png'),
+    diffuseColor: '#ffffff',
     lightingModel: 'Constant',
     blendMode: 'Alpha',
     cullMode: 'None',
@@ -311,6 +397,8 @@ interface SyncedTransformCache {
   stanceYaw?: number;
   blueNode?: ViroNode | null;
   blue?: FighterTransform;
+  blueBodyPosition?: Vec3Tuple;
+  blueBodyYaw?: number;
   redNode?: ViroNode | null;
   red?: FighterTransform;
 }
@@ -428,6 +516,56 @@ function stanceCenterForPresentation(
     : stanceMarkerRingLocal(anchor);
 }
 
+/** Live horizontal look. A vertical gaze keeps the last readable yaw; a missing sample uses the calibrated yaw. */
+function resolveLiveHeadYaw(calibration: Calibration): number {
+  const head = questHeadTracker.getLiveHeadState?.();
+  const forward = head?.sample?.forward;
+  if (forward) {
+    const yaw = yawFromForward(forward);
+    if (yaw !== null && Number.isFinite(yaw)) return yaw;
+    // Looking straight down has no horizontal forward. Keep the current body yaw.
+    if (typeof head?.lastValidYaw === 'number' && Number.isFinite(head.lastValidYaw)) {
+      return head.lastValidYaw;
+    }
+  }
+  return Number.isFinite(calibration.yaw) ? calibration.yaw : 0;
+}
+
+function blueRigAnchor(
+  blue: { x: number; z: number; yaw: number; lift?: number },
+  presentation: string
+): RigAnchor {
+  return {
+    x: blue.x,
+    z: blue.z,
+    yaw: blue.yaw,
+    lift: presentation === 'eyes' ? blue.lift : 0,
+  };
+}
+
+function blueNodePose(
+  anchor: RigAnchor,
+  calibration: Calibration,
+  presentation: 'menu' | 'side' | 'eyes'
+) {
+  // Head yaw follows the body only in the in-headset view. Menu, side, and result
+  // lobby poses stay on the ring anchor so a glance does not spin Blue.
+  if (presentation === 'eyes') {
+    const body = questFirstPersonBodyTransform(
+      anchor,
+      calibration,
+      resolveLiveHeadYaw(calibration)
+    );
+    const position: Vec3Tuple = [body.position[0], body.position[1], body.position[2]];
+    const rotation: Vec3Tuple = [body.rotation[0], body.rotation[1], body.rotation[2]];
+    return { position, rotation, yaw: rotation[1] };
+  }
+  const lift = typeof anchor.lift === 'number' && Number.isFinite(anchor.lift) ? anchor.lift : 0;
+  const position: Vec3Tuple = [anchor.x, fighterY + lift, anchor.z];
+  const rotation: Vec3Tuple = [0, anchor.yaw, 0];
+  return { position, rotation, yaw: anchor.yaw };
+}
+
 function publishQuestRigState(
   session: QuestArenaSession,
   cache: SyncedTransformCache,
@@ -439,8 +577,9 @@ function publishQuestRigState(
   const cal =
     questHeadTracker.getLiveHeadState?.().calibration ?? questHeadTracker.getSnapshot().calibration;
   const snap = session.getSnapshot();
-  const anchor: RigAnchor = { x: live.blue.x, z: live.blue.z, yaw: live.blue.yaw };
+  const anchor = blueRigAnchor(live.blue, snap.presentation);
   const rig = questIntroRig(cal, anchor, session.getRigBlend());
+  const blueBody = blueNodePose(anchor, cal, snap.presentation);
   const stanceCenter = stanceCenterForPresentation(anchor, snap.presentation);
   const stancePosition: Vec3Tuple = [
     stanceCenter[0],
@@ -448,7 +587,7 @@ function publishQuestRigState(
     stanceCenter[2],
   ];
 
-  const calTurnJump = cache.calYaw !== undefined && Math.abs(wrap180(cal.yaw - cache.calYaw)) >= 5;
+  const calTurnJump = cache.calYaw !== undefined && Math.abs(wrap180(cal.yaw - cache.calYaw)) >= 12;
   const canDifferentiate =
     allowExtrapolation &&
     !calTurnJump &&
@@ -461,7 +600,8 @@ function publishQuestRigState(
     cache.stancePosition !== undefined &&
     cache.stanceYaw !== undefined &&
     cache.red !== undefined &&
-    cache.blue !== undefined;
+    cache.blueBodyPosition !== undefined &&
+    cache.blueBodyYaw !== undefined;
 
   let rigVx = 0;
   let rigVy = 0;
@@ -484,7 +624,7 @@ function publishQuestRigState(
     const prevRig = cache.rigPosition!;
     const prevStance = cache.stancePosition!;
     const prevRed = cache.red!;
-    const prevBlue = cache.blue!;
+    const prevBlue = cache.blueBodyPosition!;
 
     const rigDx = rig.position[0] - prevRig[0];
     const rigDy = rig.position[1] - prevRig[1];
@@ -501,10 +641,10 @@ function publishQuestRigState(
     const redDz = live.red.z - prevRed.z;
     const redDyaw = wrap180(live.red.yaw - prevRed.yaw);
 
-    const blueDx = live.blue.x - prevBlue.x;
-    const blueDy = live.blue.lift - prevBlue.lift;
-    const blueDz = live.blue.z - prevBlue.z;
-    const blueDyaw = wrap180(live.blue.yaw - prevBlue.yaw);
+    const blueDx = blueBody.position[0] - prevBlue[0];
+    const blueDy = blueBody.position[1] - prevBlue[1];
+    const blueDz = blueBody.position[2] - prevBlue[2];
+    const blueDyaw = wrap180(blueBody.yaw - cache.blueBodyYaw!);
 
     const continuous =
       Math.hypot(rigDx, rigDy, rigDz) <= QUEST_RIG_MAX_STEP_EXTRAP_M &&
@@ -562,13 +702,13 @@ function publishQuestRigState(
     redVz,
     live.red.yaw,
     redYawRate,
-    live.blue.x,
-    fighterY + live.blue.lift,
-    live.blue.z,
+    blueBody.position[0],
+    blueBody.position[1],
+    blueBody.position[2],
     blueVx,
     blueVy,
     blueVz,
-    live.blue.yaw,
+    blueBody.yaw,
     blueYawRate,
   ]);
 
@@ -580,6 +720,8 @@ function publishQuestRigState(
   cache.stanceYaw = anchor.yaw;
   cache.red = { ...live.red };
   cache.blue = { ...live.blue };
+  cache.blueBodyPosition = blueBody.position;
+  cache.blueBodyYaw = blueBody.yaw;
 }
 
 function syncQuestRingTransforms(
@@ -598,9 +740,11 @@ function syncQuestRingTransforms(
   if (!live) return;
   const cal =
     questHeadTracker.getLiveHeadState?.().calibration ?? questHeadTracker.getSnapshot().calibration;
-  const anchor: RigAnchor = { x: live.blue.x, z: live.blue.z, yaw: live.blue.yaw };
+  const snap = session.getSnapshot();
+  const anchor = blueRigAnchor(live.blue, snap.presentation);
   const rig = questIntroRig(cal, anchor, session.getRigBlend());
-  const stanceCenter = stanceCenterForPresentation(anchor, session.getSnapshot().presentation);
+  const blueBody = blueNodePose(anchor, cal, snap.presentation);
+  const stanceCenter = stanceCenterForPresentation(anchor, snap.presentation);
   const stancePosition: Vec3Tuple = [
     stanceCenter[0],
     stanceCenter[1] + stanceRingLift,
@@ -661,34 +805,99 @@ function syncQuestRingTransforms(
     }
   }
 
-  const syncFighter = (
-    id: FighterId,
-    nodeRef: RefObject<ViroNode | null>,
-    nodeKey: 'blueNode' | 'redNode'
-  ) => {
-    const node = nodeRef.current;
-    if (!node) return;
-    const cur = live[id];
-    const prev = cache[id];
-    const sameNode = cache[nodeKey] === node;
+  const blueNode = nodes.blueNode.current;
+  if (blueNode) {
+    const sameNode = cache.blueNode === blueNode;
+    const posChanged = !sameNode || !sameVec3(cache.blueBodyPosition, blueBody.position);
+    const yawChanged = !sameNode || cache.blueBodyYaw !== blueBody.yaw;
+    if (posChanged || yawChanged) {
+      pushNodeTransform(
+        nodes.blueNode,
+        posChanged ? blueBody.position : null,
+        yawChanged ? blueBody.rotation : null
+      );
+      cache.blueNode = blueNode;
+      cache.blue = { ...live.blue };
+      cache.blueBodyPosition = blueBody.position;
+      cache.blueBodyYaw = blueBody.yaw;
+    }
+  }
+
+  const redNode = nodes.redNode.current;
+  if (redNode) {
+    const cur = live.red;
+    const prev = cache.red;
+    const sameNode = cache.redNode === redNode;
     const posChanged =
       !sameNode || !prev || prev.x !== cur.x || prev.z !== cur.z || prev.lift !== cur.lift;
     const yawChanged = !sameNode || !prev || prev.yaw !== cur.yaw;
     if (posChanged || yawChanged) {
       pushNodeTransform(
-        nodeRef,
+        nodes.redNode,
         posChanged ? [cur.x, fighterY + cur.lift, cur.z] : null,
         yawChanged ? [0, cur.yaw, 0] : null
       );
-      cache[nodeKey] = node;
-      cache[id] = { ...cur };
+      cache.redNode = redNode;
+      cache.red = { ...cur };
     }
-  };
-  syncFighter('blue', nodes.blueNode, 'blueNode');
-  syncFighter('red', nodes.redNode, 'redNode');
+  }
 }
 
-function QuestFighter({
+// Scene tests stub React without useCallback. The app uses the real hook.
+const useFighterCallback: typeof useCallback =
+  typeof useCallback === 'function' ? useCallback : (((fn: never) => fn) as typeof useCallback);
+
+// Out-of-bounds and other scene renders must not rebuild the GLB mid-clip.
+function questFighterPropsEqual(
+  prev: {
+    id: FighterId;
+    lease: number;
+    token: number | null;
+    placementVersion: number | null;
+    session: QuestArenaSession;
+    nodeRef: RefObject<ViroNode | null>;
+    modelRef: RefObject<Viro3DObject | null>;
+    bodyModelRef?: RefObject<Viro3DObject | null>;
+    viroTag: string;
+    initialPosition: Vec3Tuple;
+    initialRotation: Vec3Tuple;
+    visible?: boolean;
+    bodyVisible?: boolean;
+  },
+  next: {
+    id: FighterId;
+    lease: number;
+    token: number | null;
+    placementVersion: number | null;
+    session: QuestArenaSession;
+    nodeRef: RefObject<ViroNode | null>;
+    modelRef: RefObject<Viro3DObject | null>;
+    bodyModelRef?: RefObject<Viro3DObject | null>;
+    viroTag: string;
+    initialPosition: Vec3Tuple;
+    initialRotation: Vec3Tuple;
+    visible?: boolean;
+    bodyVisible?: boolean;
+  }
+) {
+  return (
+    prev.id === next.id &&
+    prev.lease === next.lease &&
+    prev.token === next.token &&
+    prev.placementVersion === next.placementVersion &&
+    prev.session === next.session &&
+    prev.nodeRef === next.nodeRef &&
+    prev.modelRef === next.modelRef &&
+    prev.bodyModelRef === next.bodyModelRef &&
+    prev.viroTag === next.viroTag &&
+    prev.visible === next.visible &&
+    prev.bodyVisible === next.bodyVisible &&
+    sameVec3(prev.initialPosition, next.initialPosition) &&
+    sameVec3(prev.initialRotation, next.initialRotation)
+  );
+}
+
+const QuestFighter = memo(function QuestFighter({
   id,
   lease,
   token,
@@ -717,6 +926,14 @@ function QuestFighter({
   visible?: boolean;
   bodyVisible?: boolean;
 }) {
+  const onLoadEnd = useFighterCallback(() => {
+    if (token === null || placementVersion === null) return;
+    session.assetLoaded(lease, token, placementVersion, id);
+  }, [id, lease, placementVersion, session, token]);
+  const onError = useFighterCallback(() => {
+    if (token === null || placementVersion === null) return;
+    session.assetFailed(lease, token, placementVersion, id);
+  }, [id, lease, placementVersion, session, token]);
   if (token === null || placementVersion === null) return null;
   // The blue node stays explicitly visible so the headless body can render.
   // Patch 0004 already moves this tag. The original skinned model stays loaded
@@ -738,8 +955,8 @@ function QuestFighter({
         visible={visible}
         // Viro picks the nearest bounding box, so scenery never takes a menu ray.
         ignoreEventHandling
-        onLoadEnd={() => session.assetLoaded(lease, token, placementVersion, id)}
-        onError={() => session.assetFailed(lease, token, placementVersion, id)}
+        onLoadEnd={onLoadEnd}
+        onError={onError}
       />
       {id === 'blue' ? (
         <Viro3DObject
@@ -754,7 +971,7 @@ function QuestFighter({
       ) : null}
     </ViroNode>
   );
-}
+}, questFighterPropsEqual);
 
 function eyeArmBody(session: QuestArenaSession): QuestArmBody | null {
   const live = session.getLiveTransforms();
@@ -1051,13 +1268,7 @@ const QuestIntroCover = memo(function QuestIntroCover({
   );
 });
 
-const damageEdgeMaterials = ['questDamageTint'];
-const damageEdgeBars: readonly { position: Vec3Tuple; width: number; height: number }[] = [
-  { position: [0, 0.25, 0], width: 0.72, height: 0.14 },
-  { position: [0, -0.25, 0], width: 0.72, height: 0.14 },
-  { position: [-0.31, 0, 0], width: 0.14, height: 0.56 },
-  { position: [0.31, 0, 0], width: 0.14, height: 0.56 },
-];
+const damageVignetteMaterials = ['questDamageTint'];
 
 const QuestDamageVignette = memo(function QuestDamageVignette({
   session,
@@ -1065,8 +1276,7 @@ const QuestDamageVignette = memo(function QuestDamageVignette({
   session: QuestArenaSession;
 }) {
   const nodeRef = useRef<ViroNode | null>(null);
-  const quadRefs = useRef<(ViroQuad | null)[]>([null, null, null, null]);
-  const visibleRef = useRef(false);
+  const quadRef = useRef<ViroQuad | null>(null);
   const lastOpacityRef = useRef(-1);
 
   useEffect(() => {
@@ -1075,49 +1285,30 @@ const QuestDamageVignette = memo(function QuestDamageVignette({
       if (!node) return;
       const opacity = session.getDamageTintOpacity?.() ?? 0;
       const visible = opacity > 0.005;
-      const sample = visible ? questHeadTracker.getLiveHeadState().sample : null;
-      const pose = visible && sample ? questHeadCoverPose(sample, 0.35) : null;
-      if (!visible || !pose) {
-        if (visibleRef.current) {
-          visibleRef.current = false;
-          lastOpacityRef.current = 0;
-          setNativeNodeProps(node, { visible: false });
-        }
-        return;
-      }
-      pushNodeTransform(nodeRef, [...pose.position], [...pose.rotation]);
-      if (!visibleRef.current) {
-        visibleRef.current = true;
-        setNativeNodeProps(node, { visible: true });
-      }
-      if (Math.abs(opacity - lastOpacityRef.current) >= 0.005) {
-        lastOpacityRef.current = opacity;
-        for (const quad of quadRefs.current) {
-          setNativeNodeProps(quad, { opacity });
-        }
-      }
+      const sample = questHeadTracker.getLiveHeadState?.()?.sample ?? null;
+      const pose = sample ? questHeadCoverPose(sample, 2.0) : null;
+      // Viro 3.0.3 uploads the vignette texture only while the node stays visible.
+      if (pose) pushNodeTransform(nodeRef, [...pose.position], [...pose.rotation]);
+      const nextOpacity = visible && pose ? opacity : 0;
+      if (Math.abs(nextOpacity - lastOpacityRef.current) < 0.005) return;
+      lastOpacityRef.current = nextOpacity;
+      setNativeNodeProps(quadRef.current, { opacity: nextOpacity });
     };
     sync();
     return session.onFrame(sync);
   }, [session]);
 
   return (
-    <ViroNode ref={nodeRef} position={introCoverPosition} visible={false}>
-      {damageEdgeBars.map((bar, index) => (
-        <ViroQuad
-          key={index}
-          ref={(el) => {
-            quadRefs.current[index] = el;
-          }}
-          position={bar.position}
-          width={bar.width}
-          height={bar.height}
-          materials={damageEdgeMaterials}
-          renderingOrder={950}
-          opacity={0}
-          ignoreEventHandling
-        />
-      ))}
+    <ViroNode ref={nodeRef} position={introCoverPosition} visible={true}>
+      <ViroQuad
+        ref={quadRef}
+        width={6.0}
+        height={5.6}
+        materials={damageVignetteMaterials}
+        renderingOrder={950}
+        opacity={0}
+        ignoreEventHandling
+      />
     </ViroNode>
   );
 });
@@ -1194,6 +1385,9 @@ function QuestRing({
   redModelRef,
   showOriginal,
   showBody,
+  sceneVisible,
+  blueVisible,
+  redVisible,
 }: {
   lease: number;
   token: number | null;
@@ -1210,6 +1404,9 @@ function QuestRing({
   redModelRef: RefObject<Viro3DObject | null>;
   showOriginal: boolean;
   showBody: boolean;
+  sceneVisible: boolean;
+  blueVisible: boolean;
+  redVisible: boolean;
 }) {
   if (token === null || placementVersion === null) return null;
   return (
@@ -1219,7 +1416,8 @@ function QuestRing({
       viroTag="quest-rig-outer"
       position={initialPose.rigPosition}
       rotation={initialPose.rigRotation}
-      scale={initialPose.rigScale}>
+      scale={initialPose.rigScale}
+      visible={sceneVisible}>
       <ViroQuad
         rotation={[-90, 0, 0]}
         width={1.4}
@@ -1255,8 +1453,8 @@ function QuestRing({
         viroTag="quest-blue-node"
         initialPosition={initialPose.bluePosition}
         initialRotation={initialPose.blueRotation}
-        visible={showOriginal}
-        bodyVisible={showBody}
+        visible={showOriginal && blueVisible}
+        bodyVisible={showBody && blueVisible}
       />
       <QuestFighter
         id="red"
@@ -1269,6 +1467,7 @@ function QuestRing({
         viroTag="quest-red-node"
         initialPosition={initialPose.redPosition}
         initialRotation={initialPose.redRotation}
+        visible={redVisible}
       />
     </ViroNode>
   );
@@ -1277,14 +1476,20 @@ function QuestRing({
 function QuestMenuFallbackButtons({
   buttons,
   hasMessages,
+  frameFor,
 }: {
   buttons: QuestMenuButton[];
-  hasMessages: boolean;
+  hasMessages: QuestMenuMessages;
+  frameFor?: (button: QuestMenuButton) => {
+    position: [number, number, number];
+    width: number;
+    height: number;
+  };
 }) {
   return (
     <>
       {buttons.map((button) => {
-        const buttonFrame = questMenuButtonFrame(button, hasMessages);
+        const buttonFrame = frameFor ? frameFor(button) : questMenuButtonFrame(button, hasMessages);
         const dark = button.action === 'back' || button.action === 'posture';
         return (
           <ViroNode
@@ -1338,11 +1543,17 @@ function QuestMenuText({
 function QuestMenuFocus({
   button,
   hasMessages,
+  frameFor,
 }: {
   button: QuestMenuButton;
-  hasMessages: boolean;
+  hasMessages: QuestMenuMessages;
+  frameFor?: (button: QuestMenuButton) => {
+    position: [number, number, number];
+    width: number;
+    height: number;
+  };
 }) {
-  const frame = questMenuButtonFrame(button, hasMessages);
+  const frame = frameFor ? frameFor(button) : questMenuButtonFrame(button, hasMessages);
   const width = frame.width + focusPad * 2;
   const height = frame.height + focusPad * 2;
   const edges: [number, number, number, number][] = [
@@ -1376,11 +1587,15 @@ function QuestMenu({
   lines,
   layer,
   titleLayer,
+  optionsLayer,
   combatHud,
   settings,
   hover,
   onPress,
   onHover,
+  outcomePhrase = null,
+  cuePhrase = null,
+  canRematch,
 }: {
   page: QuestMenuPage;
   menuVisible: boolean;
@@ -1390,9 +1605,13 @@ function QuestMenu({
   lines: string[];
   layer: QuestMenuLayerSnapshot;
   titleLayer: QuestMenuLayerSnapshot;
+  optionsLayer: QuestMenuLayerSnapshot;
   combatHud: QuestCombatHudState | null;
   settings?: QuestUserSettings;
   hover: QuestMenuAction | null;
+  outcomePhrase?: string | null;
+  cuePhrase?: string | null;
+  canRematch?: boolean;
   onPress: (action: QuestMenuAction, clickState: number, source: unknown) => void;
   onHover: (action: QuestMenuAction, hovering: boolean, source: unknown) => void;
 }) {
@@ -1402,24 +1621,81 @@ function QuestMenu({
   const layerOn = questMenuLayerVisible(layer.mode);
   const titleOn = questMenuLayerVisible(titleLayer.mode);
   const fallbackNotice = layerOn ? '' : questMenuLayerNotice(layer);
-  const fallbackText = [fallbackNotice, ...lines].filter(Boolean).join('\n');
-  const hasMessages = layerOn ? lines.length > 0 : fallbackText.length > 0;
-  const cardPose = hasMessages
-    ? {
-        position: [
-          basePose.position[0],
-          basePose.position[1] + QUEST_MENU_ALERT_SHIFT_M,
-          basePose.position[2],
-        ] as [number, number, number],
-        rotation: basePose.rotation,
-      }
-    : basePose;
-  const card = questMenuCardMetrics(hasMessages);
-  const buttons = questMenuButtons(page, { acknowledged, posture, hasMessages, settings });
+  const compositorLines =
+    typeof wrapQuestMenuLines === 'function'
+      ? wrapQuestMenuLines(lines)
+      : lines.map((line) => line.trim()).filter(Boolean);
+  const rawFallbackLines = layerOn ? [] : [fallbackNotice, ...lines].filter(Boolean);
+  const fallbackLines =
+    typeof wrapQuestMenuLines === 'function'
+      ? wrapQuestMenuLines(rawFallbackLines)
+      : rawFallbackLines;
+  const fallbackText = fallbackLines.join('\n');
+  const hasAnyMessages = layerOn ? compositorLines.length > 0 : fallbackLines.length > 0;
+  const messageLines = layerOn ? compositorLines.length : fallbackLines.length;
+  const cardShiftM =
+    typeof questMenuCardShiftM === 'function'
+      ? questMenuCardShiftM(messageLines)
+      : hasAnyMessages
+        ? QUEST_MENU_ALERT_SHIFT_M
+        : 0;
+  const cardPose =
+    cardShiftM > 0
+      ? {
+          position: [
+            basePose.position[0],
+            basePose.position[1] + cardShiftM,
+            basePose.position[2],
+          ] as [number, number, number],
+          rotation: basePose.rotation,
+        }
+      : basePose;
+  const cardArg: QuestMenuMessages =
+    typeof questMenuCardShiftM === 'function' ? messageLines : hasAnyMessages;
+  const card = questMenuCardMetrics(cardArg);
+  const buttons = questMenuButtons(page, {
+    acknowledged,
+    posture,
+    hasMessages: cardArg,
+    settings,
+    canRematch,
+  });
   const hovered = buttons.find((button) => button.action === hover) ?? null;
+  const optionsPose = menuVisible && page === 'menu' ? QUEST_OPTIONS_POSE?.[page] : undefined;
+  const optionsButtons =
+    optionsPose && typeof questOptionsButtons === 'function'
+      ? questOptionsButtons({ posture, settings })
+      : [];
+  const optionsLayerOn = Boolean(optionsLayer && questMenuLayerVisible(optionsLayer.mode));
+  const optionsHovered = optionsButtons.find((button) => button.action === hover) ?? null;
   const textWidth = card.widthM * 0.9;
-  const textHeight = 0.2;
-  const titlePose = QUEST_TITLE_POSE[page];
+  const clampedLines = Math.min(4, Math.max(0, messageLines));
+  const textHeight = Math.max(0.056, clampedLines * 0.0375 + 0.02);
+  const textCenterY = card.heightM / 2 - (0.0375 + clampedLines * 0.01875);
+  const baseTitlePose = QUEST_TITLE_POSE[page];
+  const titleShiftM =
+    typeof questMenuTitleShiftM === 'function'
+      ? questMenuTitleShiftM(page, messageLines)
+      : page !== 'ring' && hasAnyMessages
+        ? QUEST_MENU_ALERT_SHIFT_M * 2
+        : 0;
+  const maskMaterialName =
+    typeof questMenuLayerMaskMaterial === 'function'
+      ? questMenuLayerMaskMaterial(messageLines)
+      : hasAnyMessages
+        ? 'questMenuLayerMaskAlert'
+        : 'questMenuLayerMask';
+  const titlePose =
+    titleShiftM > 0
+      ? {
+          position: [
+            baseTitlePose.position[0],
+            baseTitlePose.position[1] + titleShiftM,
+            baseTitlePose.position[2],
+          ] as [number, number, number],
+          rotation: baseTitlePose.rotation,
+        }
+      : baseTitlePose;
   const titleSize = QUEST_TITLE_SIZE[page];
   const showFallbackCombatHud = !menuVisible && !titleOn && Boolean(combatHud);
   const fallbackHudTexts = combatHud ? (
@@ -1459,7 +1735,22 @@ function QuestMenu({
   }
 
   if (showFallbackCombatHud) {
-    return <QuestViewHudFallback>{fallbackHudTexts}</QuestViewHudFallback>;
+    return (
+      <QuestViewHudFallback>
+        {fallbackHudTexts}
+        {cuePhrase ? (
+          <ViroText
+            text={cuePhrase}
+            position={[0, -0.36, 0]}
+            scale={textScale}
+            width={1.28 / TEXT_SCALE}
+            height={0.22 / TEXT_SCALE}
+            style={fallbackTitleMainStyle}
+            ignoreEventHandling
+          />
+        ) : null}
+      </QuestViewHudFallback>
+    );
   }
 
   return (
@@ -1484,6 +1775,19 @@ function QuestMenu({
           />
         </ViroNode>
       ) : null}
+      {!titleOn && menuVisible && page === 'result' && outcomePhrase ? (
+        <ViroNode position={titlePose.position} rotation={titlePose.rotation}>
+          <ViroText
+            text={outcomePhrase}
+            position={[0, 0, 0]}
+            scale={textScale}
+            width={titleSize.widthM / TEXT_SCALE}
+            height={titleSize.heightM / TEXT_SCALE}
+            style={outcomePhrase === 'You Lost' ? fallbackTitleNeoStyle : fallbackTitleMainStyle}
+            ignoreEventHandling
+          />
+        </ViroNode>
+      ) : null}
       {menuVisible ? (
         <ViroNode position={cardPose.position} rotation={cardPose.rotation}>
           {layerOn ? (
@@ -1491,7 +1795,7 @@ function QuestMenu({
             <ViroQuad
               width={card.widthM}
               height={card.heightM}
-              materials={[hasMessages ? 'questMenuLayerMaskAlert' : 'questMenuLayerMask']}
+              materials={[maskMaterialName]}
               renderingOrder={-100}
               ignoreEventHandling
             />
@@ -1508,15 +1812,76 @@ function QuestMenu({
                   text={fallbackText}
                   width={textWidth}
                   height={textHeight}
-                  y={card.heightM / 2 - 0.12}
+                  y={textCenterY}
                 />
               ) : null}
-              <QuestMenuFallbackButtons buttons={buttons} hasMessages={hasMessages} />
+              <QuestMenuFallbackButtons buttons={buttons} hasMessages={cardArg} />
             </>
           )}
-          {hovered ? <QuestMenuFocus button={hovered} hasMessages={hasMessages} /> : null}
+          {hovered ? <QuestMenuFocus button={hovered} hasMessages={cardArg} /> : null}
           {buttons.map((button) => {
-            const buttonFrame = questMenuButtonFrame(button, hasMessages);
+            const buttonFrame = questMenuButtonFrame(button, cardArg);
+            return (
+              <ViroQuad
+                key={`hit-${button.action}`}
+                position={buttonFrame.position}
+                width={buttonFrame.width}
+                height={buttonFrame.height}
+                materials={['questMenuHit']}
+                onClickState={(clickState: number, _position: unknown, source: unknown) =>
+                  onPress(button.action, clickState, source)
+                }
+                onHover={(isHovering: boolean, _position: unknown, source: unknown) =>
+                  onHover(button.action, isHovering, source)
+                }
+              />
+            );
+          })}
+        </ViroNode>
+      ) : null}
+      {optionsPose && QUEST_OPTIONS_SIZE ? (
+        <ViroNode position={optionsPose.position} rotation={optionsPose.rotation}>
+          {optionsLayerOn ? (
+            <ViroQuad
+              width={QUEST_OPTIONS_SIZE.widthM}
+              height={QUEST_OPTIONS_SIZE.heightM}
+              materials={['questOptionsLayerMask']}
+              renderingOrder={-100}
+              ignoreEventHandling
+            />
+          ) : (
+            <>
+              <ViroQuad
+                width={QUEST_OPTIONS_SIZE.widthM}
+                height={QUEST_OPTIONS_SIZE.heightM}
+                materials={['questMenuBacking']}
+                ignoreEventHandling
+              />
+              <ViroText
+                text="Options"
+                position={[0, QUEST_OPTIONS_SIZE.heightM * 0.32, 0.004]}
+                scale={textScale}
+                width={QUEST_OPTIONS_SIZE.widthM / TEXT_SCALE}
+                height={0.08 / TEXT_SCALE}
+                style={fallbackTitleMainStyle}
+                ignoreEventHandling
+              />
+              <QuestMenuFallbackButtons
+                buttons={optionsButtons}
+                hasMessages={false}
+                frameFor={questOptionsButtonFrame}
+              />
+            </>
+          )}
+          {optionsHovered ? (
+            <QuestMenuFocus
+              button={optionsHovered}
+              hasMessages={false}
+              frameFor={questOptionsButtonFrame}
+            />
+          ) : null}
+          {optionsButtons.map((button) => {
+            const buttonFrame = questOptionsButtonFrame(button);
             return (
               <ViroQuad
                 key={`hit-${button.action}`}
@@ -1540,7 +1905,41 @@ function QuestMenu({
 }
 
 export default function QuestArenaScene() {
-  const [session] = useState(() => createQuestArenaSession(undefined, questHeadTracker));
+  const [session] = useState(() => {
+    const movementPreference = {
+      read: () => questInputNative?.readMovementMode?.(),
+      write: (mode: QuestMovementMode) => {
+        if (!questInputNative?.writeMovementMode?.(mode)) {
+          console.warn(
+            '[Quest] Movement preference could not be saved; native rebuild may be required.'
+          );
+        }
+      },
+      readRounds: () => questInputOptionNative()?.readMatchRounds?.(),
+      writeRounds: (rounds: 1 | 3 | 5) => {
+        questInputOptionNative()?.writeMatchRounds?.(rounds);
+      },
+      readFightIndicators: () => questInputOptionNative()?.readFightIndicators?.(),
+      writeFightIndicators: (enabled: boolean) => {
+        questInputOptionNative()?.writeFightIndicators?.(enabled);
+      },
+      readCpuDifficulty: () => questInputOptionNative()?.readCpuDifficulty?.(),
+      writeCpuDifficulty: (difficulty: QuestCpuDifficulty) => {
+        questInputOptionNative()?.writeCpuDifficulty?.(difficulty);
+      },
+      readTutorialSeen: () => questInputOptionNative()?.readTutorialSeen?.(),
+      writeTutorialSeen: (seen: boolean) => {
+        questInputOptionNative()?.writeTutorialSeen?.(seen);
+      },
+    };
+    return createQuestArenaSession(
+      undefined,
+      questHeadTracker,
+      undefined,
+      undefined,
+      movementPreference
+    );
+  });
   const view = useSyncExternalStore(session.subscribe, session.getSnapshot);
   const tracker = useSyncExternalStore(questHeadTracker.subscribe, questHeadTracker.getSnapshot);
   const [compositor] = useState(() =>
@@ -1584,8 +1983,42 @@ export default function QuestArenaScene() {
       { enabled: questMenuLayer.get() === 'compositor' }
     )
   );
+  const [optionsCompositor] = useState(() =>
+    createQuestMenuCompositor(
+      {
+        available: () => {
+          const native = questInputOptionNative();
+          return (
+            typeof native?.openDiagnostics === 'function' &&
+            typeof native?.drawDiagnostics === 'function' &&
+            typeof native?.statusDiagnostics === 'function' &&
+            typeof native?.hideDiagnostics === 'function'
+          );
+        },
+        open: () => {
+          const native = questInputOptionNative();
+          if (!native?.openDiagnostics) {
+            throw new Error('Quest input options layer is not linked.');
+          }
+          return native.openDiagnostics();
+        },
+        draw: (owner, spec) => questInputOptionNative()?.drawDiagnostics?.(owner, spec),
+        invalidate: (owner) => questInputOptionNative()?.invalidateDiagnostics?.(owner),
+        status: (owner) => questInputOptionNative()?.statusDiagnostics?.(owner) ?? -1,
+        hide: (owner) => questInputOptionNative()?.hideDiagnostics?.(owner),
+        log: (level, message) => logMenu(level, `options ${message}`),
+      },
+      {
+        enabled: !QUEST_DEVELOPER_VIEW_ENABLED && questMenuLayer.get() === 'compositor',
+      }
+    )
+  );
   const layer = useSyncExternalStore(compositor.subscribe, compositor.getSnapshot);
   const titleLayer = useSyncExternalStore(titleCompositor.subscribe, titleCompositor.getSnapshot);
+  const optionsLayer = useSyncExternalStore(
+    optionsCompositor.subscribe,
+    optionsCompositor.getSnapshot
+  );
   const [input] = useState(createSceneQuestInputSource);
   const [markerPipeline, setMarkerPipeline] = useState<'render-thread' | 'js-fallback'>(
     'render-thread'
@@ -1599,6 +2032,26 @@ export default function QuestArenaScene() {
     rock: initialAssetRef(menuTitleModules.rock),
     robots: initialAssetRef(menuTitleModules.robots),
   }));
+  const [iconUris, setIconUris] = useState<Record<string, string>>(() => {
+    const modules = questHudIconRegistry?.QUEST_HUD_ICON_MODULES;
+    if (!modules) return {};
+    const seeded: Record<string, string> = {};
+    for (const [key, moduleId] of Object.entries(modules)) {
+      const uri = initialAssetRef(moduleId);
+      if (uri) seeded[key] = uri;
+    }
+    return seeded;
+  });
+  const [letteringUris, setLetteringUris] = useState<Record<string, string>>(() => {
+    const modules = questLetteringRegistry?.QUEST_LETTERING_MODULES;
+    if (!modules) return {};
+    const seeded: Record<string, string> = {};
+    for (const [phrase, moduleId] of Object.entries(modules)) {
+      const uri = initialAssetRef(moduleId);
+      if (uri) seeded[phrase] = uri;
+    }
+    return seeded;
+  });
   const [hover, setHover] = useState<QuestMenuAction | null>(null);
   const press = useRef<QuestPressState>({ down: new Set() });
   const hoverSources = useRef(new Map<QuestMenuAction, Set<number>>());
@@ -1612,11 +2065,24 @@ export default function QuestArenaScene() {
   const syncedTransformsRef = useRef<SyncedTransformCache>({});
   const rigSyncActive = useMemo(() => questRigSyncAvailable(), []);
   const appActiveRef = useRef(true);
+  // Last live OpenXR session generation. A new generation means the renderer
+  // replaced the session, so the quad layers have to be uploaded again.
+  const lastLiveGenRef = useRef(0);
   const appliedAnimationsRef = useRef<
-    Record<FighterId, { id: number; name: string; loop: boolean }>
+    Record<
+      FighterId,
+      {
+        model: Viro3DObject | null;
+        lease: number;
+        id: number;
+        name: string;
+        loop: boolean;
+        run: boolean;
+      }
+    >
   >({
-    blue: { id: Number.NaN, name: 'IdleAggro', loop: true },
-    red: { id: Number.NaN, name: 'IdleAggro', loop: true },
+    blue: { model: null, lease: -1, id: Number.NaN, name: 'IdleAggro', loop: true, run: false },
+    red: { model: null, lease: -1, id: Number.NaN, name: 'IdleAggro', loop: true, run: false },
   });
   const appliedBodyAnimationRef = useRef<{
     model: Viro3DObject | null;
@@ -1629,13 +2095,24 @@ export default function QuestArenaScene() {
     run: false,
     interruptible: true,
   });
+  const pendingFighterAnimationFramesRef = useRef<Record<FighterId, unknown | null>>({
+    blue: null,
+    red: null,
+  });
+  const fighterAnimationEpochRef = useRef<Record<FighterId, number>>({ blue: 0, red: 0 });
+  const fighterResumePendingRef = useRef<Record<FighterId, boolean>>({
+    blue: false,
+    red: false,
+  });
   const lastLogAt = useRef(0);
   const posture = tracker.calibration.posture;
   const calibration = tracker.calibration;
   const menuCalibration =
-    (view.page === 'pause' || view.paused) && view.pauseCalibration
+    view.menuAnchor ??
+    ((view.page === 'pause' || view.page === 'result' || view.paused) && view.pauseCalibration
       ? view.pauseCalibration
-      : calibration;
+      : calibration);
+  const resultPresented = view.page !== 'result' || view.menuAnchor !== null;
 
   const initialRingPose = useMemo<InitialRingPose | null>(() => {
     if (
@@ -1646,8 +2123,18 @@ export default function QuestArenaScene() {
     ) {
       return null;
     }
-    const anchor: RigAnchor = tracker.anchor ?? view.transforms.blue;
+    const placed = tracker.anchor ?? view.transforms.blue;
+    const anchor = blueRigAnchor(
+      {
+        x: placed.x,
+        z: placed.z,
+        yaw: placed.yaw,
+        lift: view.transforms.blue.lift,
+      },
+      view.presentation
+    );
     const rig = questIntroRig(calibration, anchor, session.getRigBlend());
+    const blueBody = blueNodePose(anchor, calibration, view.presentation);
     const stanceCenter = stanceCenterForPresentation(anchor, view.presentation);
     return {
       key: `${view.lease}:${view.token}:${view.placementVersion}`,
@@ -1656,12 +2143,8 @@ export default function QuestArenaScene() {
       rigScale: [rig.scale, rig.scale, rig.scale],
       stancePosition: [stanceCenter[0], stanceCenter[1] + stanceRingLift, stanceCenter[2]],
       stanceRotation: [0, anchor.yaw, 0],
-      bluePosition: [
-        view.transforms.blue.x,
-        fighterY + view.transforms.blue.lift,
-        view.transforms.blue.z,
-      ],
-      blueRotation: [0, view.transforms.blue.yaw, 0],
+      bluePosition: blueBody.position,
+      blueRotation: blueBody.rotation,
       redPosition: [
         view.transforms.red.x,
         fighterY + view.transforms.red.lift,
@@ -1675,10 +2158,11 @@ export default function QuestArenaScene() {
   }, [session, view.lease, view.mode, view.placementVersion, view.token, view.transforms]);
 
   const menuVisible = view.menuVisible ?? view.presentation !== 'eyes';
+  const inputState = useSyncExternalStore(input.subscribe, input.getSnapshot);
   useQuestArenaAudio(
     session,
     session.getMatch?.() ?? null,
-    view.appActive !== false && !view.leaving && !view.paused,
+    view.appActive !== false && !view.leaving && !view.paused && inputState?.status !== 'unfocused',
     menuVisible && view.page === 'menu',
     view.settings
   );
@@ -1708,9 +2192,14 @@ export default function QuestArenaScene() {
     if (failureMessage) lines.push(failureMessage);
     if (tracker.outOfBounds) lines.push('Outside bounds: return toward the stance ring center.');
     if (view.page === 'settings') {
-      lines.push('Choose a volume, damage tint, or turning mode.');
-    } else if (view.page === 'pause' || view.stage === 'paused') {
+      lines.push(
+        'Movement: View-relative follows your gaze. Opponent-relative approaches or circles your rival.'
+      );
+    } else if (view.page === 'pause' || view.stage === 'paused' || view.stage === 'finished') {
       lines.push(...view.lines);
+    }
+    if (view.page === 'menu' && view.tutorialSeen === false && lines.length === 0) {
+      lines.push('First time? Select Tutorial to learn the ropes.');
     }
     return lines;
   }, [
@@ -1722,6 +2211,7 @@ export default function QuestArenaScene() {
     view.lines,
     view.page,
     view.stage,
+    view.tutorialSeen,
   ]);
 
   const developerLines = useMemo(() => {
@@ -1731,16 +2221,43 @@ export default function QuestArenaScene() {
     return lines;
   }, [failureMessage, view.leaving, view.lines, view.message]);
 
+  const outcomePhrase =
+    view.page === 'result' && typeof questOutcomePhrase === 'function'
+      ? questOutcomePhrase(view.outcome, view.wins)
+      : null;
+  const announcementPhrase =
+    view.combatHud && typeof questAnnouncementText === 'function'
+      ? questAnnouncementText(view.combatHud)
+      : null;
+  const cueArtworkPhrase =
+    announcementPhrase &&
+    (announcementPhrase.startsWith('Round ') ||
+      announcementPhrase === 'Ready' ||
+      announcementPhrase === 'Fight!' ||
+      announcementPhrase === 'You Lost' ||
+      announcementPhrase === 'Draw' ||
+      announcementPhrase.startsWith('You Win '))
+      ? announcementPhrase
+      : null;
+
   // Pose, panel and hit targets all follow the requested screen at once.
   const inputKey = `${view.page}:${view.acknowledged}:${view.menuVisible}:${view.appActive}`;
   const inputKeyRef = useRef(inputKey);
+  const optionActions =
+    typeof questOptionsButtons === 'function' && view.page === 'menu'
+      ? questOptionsButtons({ posture, settings: view.settings })
+      : [];
   const visibleHover =
     view.menuVisible &&
-    questMenuButtons(view.page, {
-      acknowledged: view.acknowledged,
-      posture,
-      hasMessages: menuLines.length > 0,
-    }).some((button) => button.action === hover)
+    [
+      ...questMenuButtons(view.page, {
+        acknowledged: view.acknowledged,
+        posture,
+        hasMessages: menuLines.length > 0,
+        settings: view.settings,
+      }),
+      ...optionActions,
+    ].some((button) => button.action === hover)
       ? hover
       : null;
   // Hover is not part of the panel image; only page, text, posture and fonts are.
@@ -1751,16 +2268,48 @@ export default function QuestArenaScene() {
         posture,
         fonts,
         settings: view.settings,
+        canRematch: view.canRematch,
       }),
-    [fonts, menuLines, posture, view.acknowledged, view.page, view.settings]
+    [fonts, menuLines, posture, view.acknowledged, view.canRematch, view.page, view.settings]
   );
-  const titleModel = useMemo(() => buildQuestMenuTitle({ titles, fonts }), [fonts, titles]);
+  const titleModel = useMemo(() => {
+    if (view.page === 'result' && outcomePhrase && typeof buildQuestOutcomeTitle === 'function') {
+      return buildQuestOutcomeTitle({
+        phrase: outcomePhrase,
+        uri: letteringUris[outcomePhrase] ?? null,
+        aspect: questLetteringRegistry?.QUEST_LETTERING_ASPECT[outcomePhrase] ?? null,
+        fonts,
+      });
+    }
+    return buildQuestMenuTitle({ titles, fonts });
+  }, [fonts, letteringUris, outcomePhrase, titles, view.page]);
+  const optionsPanel = useMemo(
+    () =>
+      typeof buildQuestOptionsPanel === 'function' && view.page === 'menu'
+        ? buildQuestOptionsPanel({ posture, settings: view.settings, fonts })
+        : null,
+    [fonts, posture, view.page, view.settings]
+  );
   const combatHudModel = useMemo(
     () =>
-      view.presentation === 'eyes' && view.combatHud
-        ? buildQuestCombatHud(view.combatHud, fonts)
+      view.combatHud && (view.presentation === 'eyes' || view.stage === 'countdown')
+        ? buildQuestCombatHud(view.combatHud, fonts, {
+            cueUri: cueArtworkPhrase ? (letteringUris[cueArtworkPhrase] ?? null) : null,
+            cueAspect: cueArtworkPhrase
+              ? (questLetteringRegistry?.QUEST_LETTERING_ASPECT[cueArtworkPhrase] ?? null)
+              : null,
+            icons: iconUris,
+          })
         : null,
-    [fonts, view.combatHud, view.presentation]
+    [
+      cueArtworkPhrase,
+      fonts,
+      iconUris,
+      letteringUris,
+      view.combatHud,
+      view.presentation,
+      view.stage,
+    ]
   );
   const panelLabel = `${view.page} ack=${view.acknowledged} ${posture}`;
 
@@ -1778,6 +2327,22 @@ export default function QuestArenaScene() {
   }, [session]);
 
   useEffect(() => {
+    questHeadTracker.setRefSpaceEpochSource(() => questPanelNative?.refSpaceEpoch?.() ?? 0);
+    questRuntime.sceneMounted();
+    input.start();
+    return () => {
+      input.stop();
+      if (rigSyncActive) questInputNative?.clearRigState?.();
+      questHeadTracker.dispose();
+      session.dispose();
+      compositor.dispose();
+      optionsCompositor.dispose();
+      titleCompositor.dispose();
+      questRuntime.sceneUnmounted();
+    };
+  }, [compositor, input, optionsCompositor, rigSyncActive, session, titleCompositor]);
+
+  useEffect(() => {
     const hasMenuHover = () => {
       for (const s of hoverSources.current.values()) {
         if (s.size > 0) return true;
@@ -1785,6 +2350,22 @@ export default function QuestArenaScene() {
       return false;
     };
     const stopInput = input.onSample((sample, status, batch) => {
+      if (status === 'live') {
+        const reported = (batch as { generation?: unknown } | undefined)?.generation;
+        const gen = typeof reported === 'number' ? reported : input.getLiveState?.().generation;
+        if (typeof gen === 'number' && gen > 0) {
+          if (
+            lastLiveGenRef.current > 0 &&
+            gen !== lastLiveGenRef.current &&
+            appActiveRef.current
+          ) {
+            compositor.replay();
+            optionsCompositor.replay();
+            titleCompositor.replay();
+          }
+          lastLiveGenRef.current = gen;
+        }
+      }
       if (status === 'live' && sample?.focused) {
         const hadPress = press.current.down.size > 0;
         for (const [source, hand] of [
@@ -1834,6 +2415,7 @@ export default function QuestArenaScene() {
       appActiveRef.current = active;
       if (!active) {
         compositor.hide();
+        optionsCompositor.hide();
         titleCompositor.hide();
       }
       session.setAppActive(active);
@@ -1847,30 +2429,15 @@ export default function QuestArenaScene() {
       stopFrames();
       stopInput();
     };
-  }, [compositor, input, rigSyncActive, session, titleCompositor]);
-
-  useEffect(() => {
-    questHeadTracker.setRefSpaceEpochSource(() => questPanelNative?.refSpaceEpoch?.() ?? 0);
-    questRuntime.sceneMounted();
-    input.start();
-    return () => {
-      input.stop();
-      if (rigSyncActive) questInputNative?.clearRigState?.();
-      questHeadTracker.dispose();
-      session.dispose();
-      compositor.dispose();
-      titleCompositor.dispose();
-      questRuntime.sceneUnmounted();
-    };
-  }, [compositor, input, rigSyncActive, session, titleCompositor]);
+  }, [compositor, input, optionsCompositor, rigSyncActive, session, titleCompositor]);
 
   useEffect(() => {
     if (view.mode !== 'solo') {
       if (rigSyncActive) questInputNative?.clearRigState?.();
       syncedTransformsRef.current = {};
       appliedAnimationsRef.current = {
-        blue: { id: Number.NaN, name: 'IdleAggro', loop: true },
-        red: { id: Number.NaN, name: 'IdleAggro', loop: true },
+        blue: { model: null, lease: -1, id: Number.NaN, name: 'IdleAggro', loop: true, run: false },
+        red: { model: null, lease: -1, id: Number.NaN, name: 'IdleAggro', loop: true, run: false },
       };
       appliedBodyAnimationRef.current = {
         model: null,
@@ -1905,41 +2472,156 @@ export default function QuestArenaScene() {
   ]);
 
   useEffect(() => {
-    if (view.mode !== 'solo' || !view.fighters) return;
+    const cancelFighterAnimationFrame = (id: FighterId) => {
+      fighterAnimationEpochRef.current[id] += 1;
+      const handle = pendingFighterAnimationFramesRef.current[id];
+      if (handle == null) return;
+      cancelScheduledAnimationFrame(handle);
+      pendingFighterAnimationFramesRef.current[id] = null;
+    };
+
+    if (view.mode !== 'solo' || !view.fighters) {
+      cancelFighterAnimationFrame('blue');
+      cancelFighterAnimationFrame('red');
+      return;
+    }
     const fighters = view.fighters;
     const run = view.animationsRunning;
-    const pendingFrames: unknown[] = [];
+    const lease = view.lease;
 
     for (const [id, modelRef] of [
       ['blue', blueModelRef],
       ['red', redModelRef],
     ] as const) {
       const model = modelRef.current;
-      if (!model) continue;
+      if (!model) {
+        fighterResumePendingRef.current[id] = false;
+        cancelFighterAnimationFrame(id);
+        continue;
+      }
       const applied = appliedAnimationsRef.current[id];
       const { clip, animationId } = fighters[id];
       const loop = LOOPING_CLIPS.has(clip);
+      const sameClip = applied.id === animationId && applied.name === clip;
+      if (
+        applied.model === model &&
+        applied.lease === lease &&
+        sameClip &&
+        applied.loop === loop &&
+        applied.run === run
+      ) {
+        continue;
+      }
+
+      const resumePending = fighterResumePendingRef.current[id];
+      // Re-run, model/lease change, and pause all drop a queued clip switch.
+      cancelFighterAnimationFrame(id);
+      fighterResumePendingRef.current[id] = false;
+
       if (!run) {
+        if (
+          !resumePending &&
+          applied.model === model &&
+          applied.lease === lease &&
+          applied.run === false
+        ) {
+          continue;
+        }
         writeFighterAnimation(model, {
           name: applied.name,
           loop: applied.loop,
           run: false,
           interruptible: false,
         });
+        appliedAnimationsRef.current[id] = { ...applied, model, lease, run: false };
         continue;
       }
-      // Viro 3.0.3 resumes the old executable when paused; resume first, then apply clip change.
-      writeFighterAnimation(model, { name: clip, loop, run: true, interruptible: false });
-      if (applied.id === animationId) continue;
-      const handle = scheduleAnimationFrame(() => {
-        writeFighterAnimation(model, { name: clip, loop, run: true, interruptible: true });
-        appliedAnimationsRef.current[id] = { id: animationId, name: clip, loop };
+
+      if (applied.run === true && applied.model === model && applied.lease === lease && !sameClip) {
+        writeFighterAnimation(model, {
+          name: clip,
+          loop,
+          run: true,
+          interruptible: true,
+        });
+        appliedAnimationsRef.current[id] = {
+          model,
+          lease,
+          id: animationId,
+          name: clip,
+          loop,
+          run: true,
+        };
         session.animationApplied(id, animationId);
-      });
-      pendingFrames.push(handle);
+        continue;
+      }
+
+      if (sameClip) {
+        writeFighterAnimation(model, { name: clip, loop, run: true, interruptible: false });
+        appliedAnimationsRef.current[id] = {
+          model,
+          lease,
+          id: animationId,
+          name: clip,
+          loop,
+          run: true,
+        };
+        continue;
+      }
+
+      if (!applied.run) {
+        // Viro 3.0.3 accepts a new clip only after a separate resume commit.
+        writeFighterAnimation(model, {
+          name: applied.name,
+          loop: applied.loop,
+          run: true,
+          interruptible: false,
+        });
+        const epoch = fighterAnimationEpochRef.current[id];
+        const nextClip = clip;
+        const nextLoop = loop;
+        const nextId = animationId;
+        const nextLease = lease;
+        fighterResumePendingRef.current[id] = true;
+        pendingFighterAnimationFramesRef.current[id] = scheduleAnimationFrame(() => {
+          pendingFighterAnimationFramesRef.current[id] = null;
+          if (fighterAnimationEpochRef.current[id] !== epoch) return;
+          if (modelRef.current !== model) return;
+          writeFighterAnimation(model, {
+            name: nextClip,
+            loop: nextLoop,
+            run: true,
+            interruptible: true,
+          });
+          appliedAnimationsRef.current[id] = {
+            model,
+            lease: nextLease,
+            id: nextId,
+            name: nextClip,
+            loop: nextLoop,
+            run: true,
+          };
+          fighterResumePendingRef.current[id] = false;
+          session.animationApplied(id, nextId);
+        });
+        continue;
+      }
+
+      writeFighterAnimation(model, { name: clip, loop, run: true, interruptible: false });
+      appliedAnimationsRef.current[id] = {
+        model,
+        lease,
+        id: animationId,
+        name: clip,
+        loop,
+        run: true,
+      };
+      session.animationApplied(id, animationId);
     }
+
     return () => {
-      for (const handle of pendingFrames) cancelScheduledAnimationFrame(handle);
+      cancelFighterAnimationFrame('blue');
+      cancelFighterAnimationFrame('red');
     };
   }, [session, view.animationsRunning, view.fighters, view.lease, view.mode]);
 
@@ -2072,6 +2754,84 @@ export default function QuestArenaScene() {
   }, [fonts.body, fonts.button, titles.neo, titles.rock, titles.robots]);
 
   useEffect(() => {
+    const modules = questHudIconRegistry?.QUEST_HUD_ICON_MODULES;
+    if (!modules) return;
+    let cancelled = false;
+    const resolveAsset = async (moduleId: number) => {
+      const asset = Asset.fromModule(moduleId);
+      return resolveQuestMenuAssetFile(asset, async () => {
+        await asset.downloadAsync();
+        return asset.localUri ?? asset.uri;
+      });
+    };
+    Promise.all(
+      Object.entries(modules).map(async ([key, moduleId]) => {
+        if (iconUris[key]) return [key, iconUris[key]] as const;
+        try {
+          return [key, await resolveAsset(moduleId)] as const;
+        } catch {
+          return [key, null] as const;
+        }
+      })
+    ).then((resolved) => {
+      if (cancelled) return;
+      setIconUris((current) => {
+        let changed = false;
+        const next = { ...current };
+        for (const [key, uri] of resolved) {
+          if (uri && next[key] !== uri) {
+            next[key] = uri;
+            changed = true;
+          }
+        }
+        return changed ? next : current;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [iconUris]);
+
+  useEffect(() => {
+    const modules = questLetteringRegistry?.QUEST_LETTERING_MODULES;
+    if (!modules) return;
+    let cancelled = false;
+    const resolveAsset = async (moduleId: number) => {
+      const asset = Asset.fromModule(moduleId);
+      return resolveQuestMenuAssetFile(asset, async () => {
+        await asset.downloadAsync();
+        return asset.localUri ?? asset.uri;
+      });
+    };
+    Promise.all(
+      Object.entries(modules).map(async ([phrase, moduleId]) => {
+        if (letteringUris[phrase]) return [phrase, letteringUris[phrase]] as const;
+        try {
+          return [phrase, await resolveAsset(moduleId)] as const;
+        } catch {
+          return [phrase, null] as const;
+        }
+      })
+    ).then((resolved) => {
+      if (cancelled) return;
+      setLetteringUris((current) => {
+        let changed = false;
+        const next = { ...current };
+        for (const [phrase, uri] of resolved) {
+          if (uri && next[phrase] !== uri) {
+            next[phrase] = uri;
+            changed = true;
+          }
+        }
+        return changed ? next : current;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [letteringUris]);
+
+  useEffect(() => {
     const now = Date.now();
     if (now - lastLogAt.current < 1000) return;
     lastLogAt.current = now;
@@ -2101,24 +2861,92 @@ export default function QuestArenaScene() {
       compositor.hide();
       return;
     }
+    if (view.page === 'result' && !view.menuAnchor) {
+      compositor.hide();
+      return;
+    }
     compositor.present({
       label: panelLabel,
-      pose: questMenuPanelPose(menuCalibration, view.page, menu.hasMessages).pose,
+      pose: questMenuPanelPose(menuCalibration, view.page, menu.lineCount).pose,
       ops: menu.ops,
       widthPx: menu.widthPx,
       heightPx: menu.heightPx,
       widthM: menu.widthM,
       heightM: menu.heightM,
+      lineCount: menu.lineCount,
     });
-  }, [compositor, menu, menuCalibration, panelLabel, view.appActive, view.menuVisible, view.page]);
+  }, [
+    compositor,
+    menu,
+    menuCalibration,
+    panelLabel,
+    view.appActive,
+    view.menuAnchor,
+    view.menuVisible,
+    view.page,
+  ]);
+
+  useEffect(() => {
+    const page = view.page === 'menu' ? view.page : null;
+    if (
+      !view.menuVisible ||
+      view.appActive === false ||
+      !page ||
+      !optionsPanel ||
+      typeof questOptionsPanelPose !== 'function' ||
+      typeof readQuestOptionFields !== 'function'
+    ) {
+      optionsCompositor.hide();
+      return;
+    }
+    const optionFields = readQuestOptionFields(view.settings);
+    optionsCompositor.present({
+      label: `options ${page} ${posture} ${optionFields.rounds} ind=${
+        optionFields.fightIndicatorsEnabled ? 1 : 0
+      } cpu=${optionFields.cpuDifficulty}`,
+      pose: questOptionsPanelPose(menuCalibration, page).pose,
+      ops: optionsPanel.ops,
+      widthPx: optionsPanel.widthPx,
+      heightPx: optionsPanel.heightPx,
+      widthM: optionsPanel.widthM,
+      heightM: optionsPanel.heightM,
+    });
+  }, [
+    menuCalibration,
+    optionsCompositor,
+    optionsPanel,
+    posture,
+    view.appActive,
+    view.menuVisible,
+    view.page,
+    view.settings,
+  ]);
+
+  useEffect(() => {
+    questInputNative?.setPointersVisible?.(
+      Boolean(view.menuVisible && view.appActive !== false && resultPresented)
+    );
+    return () => {
+      questInputNative?.setPointersVisible?.(false);
+    };
+  }, [resultPresented, view.appActive, view.menuVisible]);
 
   useEffect(() => {
     if (view.introActive || view.paused || view.appActive === false) {
       titleCompositor.hide();
       return;
     }
-    if (!view.menuVisible && view.presentation === 'eyes' && view.combatHud && combatHudModel) {
-      const viewHudPose = questCombatHudViewPose();
+    if (view.page === 'result' && !view.menuAnchor) {
+      titleCompositor.hide();
+      return;
+    }
+    if (
+      !view.menuVisible &&
+      (view.presentation === 'eyes' || view.stage === 'countdown') &&
+      view.combatHud &&
+      combatHudModel
+    ) {
+      const viewHudPose = questCombatHudViewPose(combatHudModel.heightM);
       titleCompositor.present({
         label: 'combat hud',
         pose: viewHudPose.pose,
@@ -2126,7 +2954,7 @@ export default function QuestArenaScene() {
         ops: combatHudModel.ops,
         widthPx: combatHudModel.widthPx,
         heightPx: combatHudModel.heightPx,
-        widthM: viewHudPose.widthM,
+        widthM: combatHudModel.widthM ?? viewHudPose.widthM,
         heightM: viewHudPose.heightM,
       });
       return;
@@ -2138,7 +2966,7 @@ export default function QuestArenaScene() {
     const titleSize = QUEST_TITLE_SIZE[view.page];
     titleCompositor.present({
       label: `title ${view.page}`,
-      pose: questMenuTitlePose(menuCalibration, view.page).pose,
+      pose: questMenuTitlePose(menuCalibration, view.page, menu.lineCount).pose,
       viewLocked: false,
       ops: titleModel.ops,
       widthPx: QUEST_TITLE_TEXTURE.widthPx,
@@ -2148,16 +2976,19 @@ export default function QuestArenaScene() {
     });
   }, [
     combatHudModel,
+    menu.lineCount,
     menuCalibration,
     titleCompositor,
     titleModel,
     view.appActive,
     view.combatHud,
     view.introActive,
+    view.menuAnchor,
     view.menuVisible,
     view.page,
     view.paused,
     view.presentation,
+    view.stage,
   ]);
 
   const lastCombatLogKeyRef = useRef<string>('');
@@ -2187,8 +3018,16 @@ export default function QuestArenaScene() {
         const next = session.getSnapshot();
         if (next.transforms) questHeadTracker.calibrateForSolo(next.transforms.blue);
       }
-    } else if (action === 'ready') session.ready();
-    else if (action === 'resume') session.resume();
+    } else if (action === 'tutorial') {
+      const startTutorial = (session as QuestArenaSession & { tutorial?: () => boolean }).tutorial;
+      if (startTutorial?.()) {
+        const next = session.getSnapshot();
+        if (next.transforms) questHeadTracker.calibrateForSolo(next.transforms.blue);
+      }
+    } else if (action === 'ready') {
+      if (current.page === 'result' && current.canRematch === false) return;
+      session.ready();
+    } else if (action === 'resume') session.resume();
     else if (action === 'settings') session.showPauseSettings(true);
     else if (action === 'pause-done') session.showPauseSettings(false);
     else if (action === 'damage-tint')
@@ -2197,14 +3036,32 @@ export default function QuestArenaScene() {
       session.updateSettings({
         turnMode: current.settings.turnMode === 'snap' ? 'smooth' : 'snap',
       });
+    else if (action === 'movement-mode')
+      session.updateSettings({
+        movementMode:
+          current.settings.movementMode === 'view-relative' ? 'opponent-relative' : 'view-relative',
+      });
     else if (action === 'music-volume' || action === 'sfx-volume') {
       const key = action === 'music-volume' ? 'musicVolume' : 'sfxVolume';
       const volume =
         QUEST_TUNING.audio.volumeLevels.find((level) => level > current.settings[key]) ?? 0;
       session.updateSettings({ [key]: volume });
+    } else if (action === 'rounds-1' || action === 'rounds-3' || action === 'rounds-5') {
+      const rounds = action === 'rounds-1' ? 1 : action === 'rounds-5' ? 5 : 3;
+      session.updateSettings({ rounds });
+      questInputOptionNative()?.writeMatchRounds?.(rounds);
+    } else if (action === 'fight-indicators') {
+      const enabled = !readQuestOptionFields(current.settings).fightIndicatorsEnabled;
+      session.updateSettings({ fightIndicatorsEnabled: enabled });
+      questInputOptionNative()?.writeFightIndicators?.(enabled);
+    } else if (action === 'cpu-easy' || action === 'cpu-normal' || action === 'cpu-hard') {
+      const cpuDifficulty =
+        action === 'cpu-normal' ? 'normal' : action === 'cpu-hard' ? 'hard' : 'easy';
+      session.updateSettings({ cpuDifficulty });
+      questInputOptionNative()?.writeCpuDifficulty?.(cpuDifficulty);
     } else if (action === 'back') session.back();
     else if (action === 'posture') questHeadTracker.cyclePosture();
-    else leave(session);
+    else if (action === 'exit' && current.page === 'menu') leave(session);
   };
 
   const ringOutOfBounds = tracker.outOfBounds;
@@ -2234,20 +3091,27 @@ export default function QuestArenaScene() {
         redModelRef={redModelRef}
         showOriginal={view.presentation !== 'eyes'}
         showBody={view.presentation === 'eyes'}
+        sceneVisible={view.page !== 'result'}
+        blueVisible={!view.paused}
+        redVisible={!view.paused && view.combatHud?.tutorialStep !== 'orientation'}
       />
     );
   }, [
     initialRingPose,
     ringOutOfBounds,
     session,
+    view.combatHud?.tutorialStep,
     view.lease,
     view.mode,
+    view.page,
+    view.paused,
     view.placementVersion,
     view.presentation,
     view.token,
   ]);
 
-  const handsActive = ringElement !== null && view.presentation === 'eyes' && !view.paused;
+  const handsActive =
+    ringElement !== null && view.presentation === 'eyes' && !view.paused && view.page !== 'result';
   const handsElement = useMemo(
     () => <QuestPreviewHands source={input} session={session} active={handsActive} />,
     [handsActive, input, session]
@@ -2270,27 +3134,39 @@ export default function QuestArenaScene() {
       {handsElement}
       {introCoverElement}
       {damageVignetteElement}
-      <QuestInputMarkers source={input} onPipelineChange={setMarkerPipeline} />
-      <QuestDiagnosticsPanel
-        source={input}
-        tracker={tracker}
-        developerLines={developerLines}
-        fonts={fonts}
-        menuLayer={layer}
-        markerPipeline={markerPipeline}
-      />
+      <QuestInputMarkers source={input} onPipelineChange={setMarkerPipeline} enabled={false} />
+      {QUEST_DEVELOPER_VIEW_ENABLED ? (
+        <QuestDiagnosticsPanel
+          source={input}
+          tracker={tracker}
+          developerLines={developerLines}
+          fonts={fonts}
+          menuLayer={layer}
+          markerPipeline={markerPipeline}
+        />
+      ) : null}
       <QuestMenu
         page={view.page}
-        menuVisible={view.menuVisible && view.appActive !== false}
+        menuVisible={view.menuVisible && view.appActive !== false && resultPresented}
         acknowledged={view.acknowledged}
         posture={posture}
         calibration={menuCalibration}
         lines={menuLines}
         layer={layer}
         titleLayer={titleLayer}
-        combatHud={view.presentation === 'eyes' && view.appActive !== false ? view.combatHud : null}
+        optionsLayer={optionsLayer}
+        combatHud={
+          view.appActive !== false &&
+          !view.paused &&
+          (view.presentation === 'eyes' || view.stage === 'countdown')
+            ? view.combatHud
+            : null
+        }
         settings={view.settings}
         hover={visibleHover}
+        outcomePhrase={outcomePhrase}
+        cuePhrase={announcementPhrase}
+        canRematch={view.canRematch}
         onPress={(action, clickState, source) => {
           if (clickState === 2) {
             questTriggerPress(press.current, clickState, source);
